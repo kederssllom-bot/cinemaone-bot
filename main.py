@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from typing import Any
 
@@ -27,6 +28,11 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, Message
 from aiohttp import web
+
+try:
+    import aiogram as _aiogram
+except ImportError:  # pragma: no cover - نادر
+    _aiogram = None  # type: ignore[assignment]
 
 from admin_handlers import router as admin_router
 from admin_handlers import run_backup
@@ -80,6 +86,42 @@ COMMANDS: list[BotCommand] = [
 
 
 # ---------------------------------------------------------------------------
+# التحقق من رمز البوت (متوافق مع جميع إصدارات aiogram)
+# ---------------------------------------------------------------------------
+# ملاحظة مهمة:
+#   أسماء الاستثناءات في aiogram تختلف بين الإصدارات؛ فاستثناء
+#   "TokenValidationError" مثلاً يتوفّر من aiogram 3.25 فصاعداً فقط،
+#   واستيراده من aiogram.utils.token يُسقط التطبيق على الإصدارات الأقدم
+#   (3.24 وما قبلها) بخطأ ImportError. لذلك لا نستورد أي اسم محدّد من
+#   تلك الوحدة، ونستخدم الاستثناء العام Exception في كل مواضع الفحص.
+# ---------------------------------------------------------------------------
+def ensure_valid_token(token: str) -> str:
+    """
+    فحص صيغة رمز البوت قبل إنشاء كائن Bot.
+
+    ترمي استثناءً عاماً (RuntimeError وهو تابع لـ Exception) برسالة عربية
+    واضحة، فيظهر سبب الخطأ في سجل Render بدل انهيار غامض.
+    """
+    cleaned = (token or "").strip()
+    if not cleaned:
+        raise RuntimeError(
+            "BOT_TOKEN غير مضبوط. انسخ ملف .env.example إلى .env "
+            "وضع رمز البوت الذي حصلت عليه من BotFather."
+        )
+    if ":" not in cleaned:
+        raise RuntimeError(
+            "صيغة BOT_TOKEN غير صحيحة: يجب أن يكون بالشكل <رقم_البوت>:<الرمز>."
+        )
+    head, _, tail = cleaned.partition(":")
+    if len(head) < 5 or len(tail) < 20:
+        raise RuntimeError(
+            "رمز البوت يبدو ناقصاً أو مبتوراً. انسخه كاملاً من BotFather "
+            "دون مسافات أو علامات اقتباس."
+        )
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
 # خادم الويب المدمج (aiohttp) — يحوّل البوت إلى Web Service على Render
 # ---------------------------------------------------------------------------
 # الغرض: تشغيلة Bوت عبر Polling داخل حاوية Render تتطلّب أن يستمع
@@ -97,10 +139,23 @@ async def health_handler(request: web.Request) -> web.Response:
 
 
 async def root_handler(request: web.Request) -> web.Response:
-    """صفحة جذرية بسيطة تعرض حالة البوت واسمه."""
+    """
+    صفحة جذرية تعرض حالة البوت ونسخة aiogram ونسخة النشر.
+
+    فائدتها التشخيصية: يخبرك أي إصدار من الكود يعمل فعلياً على الخادم،
+    فيُستبعد الالتباس بين نسخة محلية وأخرى منشورة.
+    """
     username = request.app.get("bot_username") or "CimaPlus TV Bot"
+    version = request.app.get("aiogram_version") or "?"
+    commit = request.app.get("commit") or "local"
+    port = request.app.get("port") or "?"
     return web.Response(
-        text=f"CimaPlus TV Bot is running. @{username}",
+        text=(
+            f"CimaPlus TV Bot is running. @{username}\n"
+            f"aiogram: {version}\n"
+            f"build: {commit}\n"
+            f"port: {port}"
+        ),
         content_type="text/plain",
     )
 
@@ -114,6 +169,9 @@ async def start_web_server(settings: Any, bot_username: str) -> web.AppRunner:
     """
     app = web.Application()
     app["bot_username"] = bot_username
+    app["aiogram_version"] = getattr(_aiogram, "__version__", "?")
+    app["commit"] = os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "local"
+    app["port"] = settings.port
     app.router.add_get("/health", health_handler)
     app.router.add_get("/", root_handler)
 
@@ -174,7 +232,15 @@ async def on_startup(
     await tmdb.start()
     await ai.start()
 
-    me = await bot.get_me()
+    try:
+        me = await bot.get_me()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "تعذّر الاتصال بتيليجرام. تأكد من صحة BOT_TOKEN ومن أن البوت "
+            "ليس موقوفاً: %s",
+            exc,
+        )
+        raise
     runtime["bot_username"] = me.username
     logger.info("البوت يعمل باسم: @%s (المعرّف: %s)", me.username, me.id)
     logger.info("الدور: %s", "ناشر" if settings.is_primary else "خدمة/احتياطي")
@@ -228,14 +294,21 @@ async def on_shutdown(
 # ---------------------------------------------------------------------------
 async def main() -> None:
     """بدء الاستقبال عبر Polling."""
-    if not settings.bot_token:
-        logger.error("BOT_TOKEN غير مضبوط. انسخ .env.example إلى .env واملأ القيم.")
+    # --- التحقق من الرمز قبل إنشاء البوت (استثناء عام، متوافق مع كل الإصدارات) ---
+    try:
+        token = ensure_valid_token(settings.bot_token)
+    except Exception as exc:  # noqa: BLE001 - نعرض الرسالة كما هي
+        logger.error("%s", exc)
         return
 
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode="HTML"),
-    )
+    try:
+        bot = Bot(
+            token=token,
+            default=DefaultBotProperties(parse_mode="HTML"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("تعذّر إنشاء البوت. تأكد من صحة BOT_TOKEN: %s", exc)
+        return
 
     dp = Dispatcher(storage=MemoryStorage())
 
