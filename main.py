@@ -26,7 +26,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, Message
-from aiogram.utils.token import Token
+from aiohttp import web
 
 from admin_handlers import router as admin_router
 from admin_handlers import run_backup
@@ -80,6 +80,56 @@ COMMANDS: list[BotCommand] = [
 
 
 # ---------------------------------------------------------------------------
+# خادم الويب المدمج (aiohttp) — يحوّل البوت إلى Web Service على Render
+# ---------------------------------------------------------------------------
+# الغرض: تشغيلة Bوت عبر Polling داخل حاوية Render تتطلّب أن يستمع
+# التطبيق على منفذ محدَّد (PORT)، وإلا أنهت المنصة الخدمة.
+# مسار /health يرد بـ "OK" ليعمل كفحص حالة (health check) في Render.
+# ---------------------------------------------------------------------------
+async def health_handler(request: web.Request) -> web.Response:
+    """
+    مسار فحص الحالة: يرد بالنص "OK" كنص عادي.
+
+    تستخدمه Render كأ فحص صحة، ويصلح أيضاً للخدمات الدورية التي
+    تمنع إيقاف الخدمة المجانية بعد الخمول.
+    """
+    return web.Response(text="OK", content_type="text/plain")
+
+
+async def root_handler(request: web.Request) -> web.Response:
+    """صفحة جذرية بسيطة تعرض حالة البوت واسمه."""
+    username = request.app.get("bot_username") or "CimaPlus TV Bot"
+    return web.Response(
+        text=f"CimaPlus TV Bot is running. @{username}",
+        content_type="text/plain",
+    )
+
+
+async def start_web_server(settings: Any, bot_username: str) -> web.AppRunner:
+    """
+    تشغيل خادم الويب المدمج وإرجاع مُشغّله (AppRunner) لإيقافه لاحقاً.
+
+    لا يفشل التطبيق إن تعذّر حجز المنفذ: يُسجَّل الخطأ ويُكمل البوت
+    عمله بالـ Polling (مفيد للتشغيل المحلي أو عند تعارض المنفذ).
+    """
+    app = web.Application()
+    app["bot_username"] = bot_username
+    app.router.add_get("/health", health_handler)
+    app.router.add_get("/", root_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, settings.web_host, settings.port)
+    await site.start()
+    logger.info(
+        "خادم الويب يعمل على %s:%s — المسار /health جاهز",
+        settings.web_host,
+        settings.port,
+    )
+    return runner
+
+
+# ---------------------------------------------------------------------------
 # حلقة النسخ الاحتياطي التلقائي
 # ---------------------------------------------------------------------------
 async def backup_loop(bot: Bot, db: Database) -> None:
@@ -109,7 +159,13 @@ async def backup_loop(bot: Bot, db: Database) -> None:
 # ---------------------------------------------------------------------------
 # تجميع التطبيق
 # ---------------------------------------------------------------------------
-async def on_startup(bot: Bot, db: Database, tmdb: TMDBClient, ai: AIAssistant) -> None:
+async def on_startup(
+    bot: Bot,
+    db: Database,
+    tmdb: TMDBClient,
+    ai: AIAssistant,
+    runtime: dict[str, Any],
+) -> None:
     """تهيئة الخدمات بعد بدء التشغيل."""
     settings.ensure_dirs()
 
@@ -119,6 +175,7 @@ async def on_startup(bot: Bot, db: Database, tmdb: TMDBClient, ai: AIAssistant) 
     await ai.start()
 
     me = await bot.get_me()
+    runtime["bot_username"] = me.username
     logger.info("البوت يعمل باسم: @%s (المعرّف: %s)", me.username, me.id)
     logger.info("الدور: %s", "ناشر" if settings.is_primary else "خدمة/احتياطي")
     logger.info("عدد البوتات على أزرار المشاهدة: %d", len(settings.server_bots))
@@ -128,10 +185,39 @@ async def on_startup(bot: Bot, db: Database, tmdb: TMDBClient, ai: AIAssistant) 
     except Exception as exc:  # pragma: no cover - شبكة
         logger.warning("تعذّر ضبط أوامر البوت: %s", exc)
 
+    # --- تشغيل خادم الويب المدمج ---
+    if settings.web_enabled:
+        try:
+            runtime["web_runner"] = await start_web_server(settings, me.username)
+        except OSError as exc:
+            logger.error(
+                "تعذّر تشغيل خادم الويب على المنفذ %s: %s "
+                "(يستمر البوت بالـ Polling)",
+                settings.port,
+                exc,
+            )
+    else:
+        logger.info("خادم الويب المدمج معطّل (WEB_ENABLED=false).")
 
-async def on_shutdown(bot: Bot, db: Database, tmdb: TMDBClient, ai: AIAssistant) -> None:
+
+async def on_shutdown(
+    bot: Bot,
+    db: Database,
+    tmdb: TMDBClient,
+    ai: AIAssistant,
+    runtime: dict[str, Any],
+) -> None:
     """إغلاق الخدمات بأمان."""
     logger.info("جارٍ إغلاق البوت...")
+
+    runner: web.AppRunner | None = runtime.get("web_runner")
+    if runner is not None:
+        try:
+            await runner.cleanup()
+            logger.info("أُوقف خادم الويب.")
+        except Exception as exc:  # pragma: no cover - إيقاف
+            logger.warning("تعذّر إيقاف خادم الويب: %s", exc)
+
     await tmdb.close()
     await ai.close()
     await db.close()
@@ -185,8 +271,9 @@ async def main() -> None:
         logger.exception("خطأ أثناء معالجة التحديث: %s", update)
         return True
 
-    dp.startup.register(on_startup, bot, db, tmdb, ai)
-    dp.shutdown.register(on_shutdown, bot, db, tmdb, ai)
+    runtime: dict[str, Any] = {}
+    dp.startup.register(on_startup, bot, db, tmdb, ai, runtime)
+    dp.shutdown.register(on_shutdown, bot, db, tmdb, ai, runtime)
 
     backup_task: asyncio.Task | None = None
 

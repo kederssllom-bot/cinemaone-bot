@@ -721,6 +721,35 @@ async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     )
 
 
+async def test_web_server() -> None:
+    print("\n[7] خادم الويب المدمج (aiohttp)")
+    import aiohttp
+
+    from main import start_web_server
+
+    port = 8099
+
+    class WebSettings:
+        web_host = "127.0.0.1"
+        web_enabled = True
+        port = 8099
+
+    runner = await start_web_server(WebSettings(), "CimaPlus_TV_Bot")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{port}/health") as response:
+                body = await response.text()
+                check(response.status == 200, "مسار /health يرد بـ 200")
+                check(body.strip() == "OK", "محتوى /health هو النص OK")
+            async with session.get(f"http://127.0.0.1:{port}/") as response:
+                check(response.status == 200, "المسار الجذري / يعمل")
+            async with session.get(f"http://127.0.0.1:{port}/unknown") as response:
+                check(response.status == 404, "المسارات المجهولة ترجع 404")
+    finally:
+        await runner.cleanup()
+    check(True, "إيقاف خادم الويب بنجاح")
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
@@ -741,6 +770,7 @@ async def main() -> int:
         await test_services()
         await test_user_flow(db, bot, tmdb)
         await test_admin_flow(db, bot, tmdb)
+        await test_web_server()
 
         await db.close()
 

@@ -1,0 +1,73 @@
+# ============================================================
+# CimaPlus TV — نشر تلقائي على منصة Render (الخطة المجانية)
+# ============================================================
+# الاستخدام:
+#   1. ارفع هذا الملف إلى مستودع GitHub (تم).
+#   2. في Render: New -> Blueprint -> اختر المستودع -> Apply.
+#   3. Render يقرأ القيم من Environment ويطالبك بإدخال المتغيرات السرّية.
+#
+# ملاحظة مهمة:
+#   خطة Render المجانية تُوقف الخدمة بعد 15 دقيقة من الخمول.
+#   لإبقائها تعمل 24 ساعة، اربط فحصاً دورياً على المسار /health
+#   (UptimeRobot أو CronJob.org كل 5 دقائق).
+# ============================================================
+services:
+  - type: web
+    name: cinemaone-bot
+    runtime: python
+    plan: free
+    pythonVersion: "3.12"
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # --- بيانات البوت ---
+      - key: BOT_TOKEN
+        sync: false          # يُملأ من لوحة Render
+      - key: BOT_ROLE
+        value: primary
+      - key: SERVER_BOTS
+        sync: false          # أسماء البوتات الثلاثة مفصولة بفواصل
+      # --- المالك والقنوات ---
+      - key: ADMIN_ID
+        sync: false
+      - key: MAIN_CHANNEL_ID
+        sync: false
+      - key: ARCHIVE_CHANNEL_ID
+        sync: false
+      # --- TMDB ---
+      - key: TMDB_API_KEY
+        sync: false
+      - key: TMDB_LANGUAGE
+        value: ar
+      - key: TMDB_FALLBACK_LANGUAGE
+        value: en
+      # --- الذكاء الاصطناعي ---
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: gemini-2.0-flash
+      # --- الحماية والتصاريح ---
+      - key: SHORTENER_ENABLED
+        value: "false"
+      - key: SHORTENER_BASE_URL
+        sync: false
+      - key: WATCH_PASS_HOURS
+        value: "24"
+      - key: POINTS_PER_REFERRAL
+        value: "10"
+      - key: POINTS_TO_UNLOCK
+        value: "20"
+      - key: MEDIA_DELETE_AFTER
+        value: "60"
+      # --- النسخ الاحتياطي ---
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_INTERVAL_HOURS
+        value: "24"
+      # --- خادم الويب ---
+      # Render يملأ PORT تلقائياً، وWEBS_ENABLED يبقيه مفعّلاً
+      - key: WEB_ENABLED
+        value: "true"

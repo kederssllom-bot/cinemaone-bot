@@ -125,6 +125,11 @@ class Settings:
     backup_interval_hours: int = 24
     backup_enabled: bool = True
 
+    # --- خادم الويب المدمج (منصة Render / Web Service) ---
+    web_enabled: bool = True
+    web_host: str = "0.0.0.0"
+    port: int = 8080
+
     # --- التخزين ---
     database_path: Path = DEFAULT_DATABASE_PATH
     backup_dir: Path = BACKUP_DIR
@@ -221,6 +226,9 @@ def load_settings() -> Settings:
         backup_dir=Path(_get("BACKUP_DIR", str(BACKUP_DIR))),
         log_dir=Path(_get("LOG_DIR", str(LOG_DIR))),
         allow_reports=_get_bool("ALLOW_REPORTS", True),
+        web_enabled=_get_bool("WEB_ENABLED", True),
+        web_host=_get("WEB_HOST", "0.0.0.0"),
+        port=_get_int("PORT", 8080),
         inline_enabled=_get_bool("INLINE_ENABLED", True),
         channel_rules=_get("CHANNEL_RULES"),
     )
