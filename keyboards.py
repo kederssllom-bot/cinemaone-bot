@@ -1,0 +1,713 @@
+"""
+keyboards.py — طبقة بناء الواجهات (Presentation Layer)
+=====================================================
+كل الأزرار في المشروع تُبنى من هذه الوحدة، مما يضمن:
+
+    * توحيد الشكل بين شاشات الأدمن وشاشات المستخدمين.
+    * استخدام الألوان المدعومة في Bot API 7.0+ :
+        style="danger"  -> أحمر
+        style="success" -> أخضر
+        style="primary" -> أزرق
+    * فصل منطق العرض عن منطق المعالجة (المعالجات في user/admin_handlers).
+
+ملاحظة توافق: خاصية style غير موجودة في إصدارات aiogram الأقدم من 3.7،
+لذلك تمرَّر عبر مُساعد يتحقق من دعمها قبل الاستخدام.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Sequence
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
+from locales import tr
+
+# ---------------------------------------------------------------------------
+# مُساعد الأزرار الملوّنة
+# ---------------------------------------------------------------------------
+def styled_button(
+    text: str,
+    *,
+    url: str | None = None,
+    callback_data: str | None = None,
+    style: str | None = None,
+) -> InlineKeyboardButton:
+    """
+    إنشاء زر مضمّن مع لون اختياري.
+
+    إذا كانت النسخة المُثبَّتة من aiogram لا تدعم حقل style، يُنشأ الزر
+    دون لون بدل أن ينهار التطبيق.
+    """
+    kwargs: dict[str, Any] = {}
+    if url is not None:
+        kwargs["url"] = url
+    if callback_data is not None:
+        kwargs["callback_data"] = callback_data
+    if style:
+        try:
+            return InlineKeyboardButton(text=text, style=style, **kwargs)
+        except TypeError:
+            return InlineKeyboardButton(text=text, **kwargs)
+    return InlineKeyboardButton(text=text, **kwargs)
+
+
+def build_keyboard(rows: Sequence[Sequence[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    """تجميع الصفوف في لوحة أزرار مضمّنة."""
+    return InlineKeyboardMarkup(inline_keyboard=[list(row) for row in rows if row])
+
+
+# ---------------------------------------------------------------------------
+# روابط المشاهدة (السيرفرات الثلاثة)
+# ---------------------------------------------------------------------------
+SERVER_LABELS: tuple[str, ...] = (
+    "🎬 المشاهدة - السيرفر الأساسي",
+    "⚡ المشاهدة - سيرفر احتياطي 1",
+    "🔥 المشاهدة - سيرفر احتياطي 2",
+)
+SERVER_LABELS_EN: tuple[str, ...] = (
+    "🎬 Watch - Primary server",
+    "⚡ Watch - Backup server 1",
+    "🔥 Watch - Backup server 2",
+)
+
+
+def deep_link(username: str, code: str) -> str:
+    """رابط عميق لبدء محادثة مع بوت مع رمز العمل."""
+    return f"https://t.me/{username.lstrip('@')}?start={code}"
+
+
+def resolve_servers(configured: Sequence[str], fallback_username: str | None) -> list[str]:
+    """
+    تجهيز قائمة أسماء البوتات المستخدمة في أزرار المشاهدة.
+
+    إن لم تُضبط SERVER_BOTS، يُستخدم اسم البوت الحالي وحده.
+    """
+    servers = [name.lstrip("@") for name in configured if name and name.strip()]
+    if not servers and fallback_username:
+        servers = [fallback_username.lstrip("@")]
+    return servers
+
+
+def channel_post_keyboard(
+    code: str,
+    servers: Sequence[str],
+    lang: str = "ar",
+) -> InlineKeyboardMarkup:
+    """
+    لوحة أزرار منشور القناة: ثلاثة أزرار حمراء للمشاهدة.
+
+    كل زر يفتح البوت الذي يخصّه مع رمز العمل، فيبدأ تشغيل البوت مباشرةً.
+    """
+    labels = SERVER_LABELS if lang == "ar" else SERVER_LABELS_EN
+    buttons: list[InlineKeyboardButton] = []
+    for index, username in enumerate(servers):
+        label = labels[index] if index < len(labels) else f"▶️ {SERVER_LABELS[0]}"
+        buttons.append(
+            styled_button(
+                label,
+                url=deep_link(username, code),
+                style=STYLE_DANGER,
+            )
+        )
+    return build_keyboard([buttons])
+
+
+# ---------------------------------------------------------------------------
+# اختيار اللغة
+# ---------------------------------------------------------------------------
+def language_keyboard() -> InlineKeyboardMarkup:
+    """أزرار اختيار اللغة عند أول دخول."""
+    return build_keyboard(
+        [
+            [
+                styled_button(tr("lang_ar", "ar"), callback_data="lang:ar", style=STYLE_PRIMARY),
+                styled_button(tr("lang_en", "en"), callback_data="lang:en", style=STYLE_PRIMARY),
+            ]
+        ]
+    )
+
+
+def language_inline_keyboard() -> InlineKeyboardMarkup:
+    """أزرار تغيير اللغة من داخل المحادثة."""
+    return build_keyboard(
+        [
+            [
+                styled_button(tr("lang_ar", "ar"), callback_data="lang:ar", style=STYLE_SUCCESS),
+                styled_button(tr("lang_en", "en"), callback_data="lang:en", style=STYLE_SUCCESS),
+            ]
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# القائمة الرئيسية للمستخدم
+# ---------------------------------------------------------------------------
+def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """القائمة الرئيسية التي تظهر بعد /start."""
+    return build_keyboard(
+        [
+            [
+                styled_button(tr("btn_random", lang), callback_data="menu:random", style=STYLE_PRIMARY),
+                styled_button(tr("btn_continue", lang), callback_data="menu:continue", style=STYLE_PRIMARY),
+            ],
+            [
+                styled_button(tr("btn_catalog", lang), callback_data="menu:catalog", style=STYLE_PRIMARY),
+                styled_button(tr("btn_search", lang), callback_data="menu:search", style=STYLE_PRIMARY),
+            ],
+            [
+                styled_button(tr("btn_my_list", lang), callback_data="menu:list", style=STYLE_SUCCESS),
+                styled_button(tr("btn_request", lang), callback_data="menu:request", style=STYLE_SUCCESS),
+            ],
+            [
+                styled_button(tr("btn_profile", lang), callback_data="menu:profile", style=STYLE_DANGER),
+                styled_button(tr("btn_share", lang), callback_data="menu:share", style=STYLE_DANGER),
+            ],
+            [
+                styled_button(tr("btn_help", lang), callback_data="menu:help"),
+                styled_button(tr("btn_change_lang", lang), callback_data="menu:lang"),
+            ],
+        ]
+    )
+
+
+def home_only_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """زر العودة إلى القائمة الرئيسية فقط."""
+    return build_keyboard(
+        [[styled_button(tr("btn_home", lang), callback_data="menu:home", style=STYLE_PRIMARY)]]
+    )
+
+
+# ---------------------------------------------------------------------------
+# بطاقة العمل
+# ---------------------------------------------------------------------------
+def movie_keyboard(
+    movie_id: int,
+    lang: str,
+    *,
+    in_watchlist: bool = False,
+    has_episodes: bool = True,
+    is_series: bool = False,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة بطاقة العمل: المواسم/الحلقات، التقييم، القائمة، البلاغ، والعودة.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if is_series and has_episodes:
+        rows.append(
+            [
+                styled_button(
+                    tr("btn_seasons", lang),
+                    callback_data=f"mv:{movie_id}:seasons",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+    if has_episodes:
+        rows.append(
+            [
+                styled_button(
+                    tr("btn_episodes", lang),
+                    callback_data=f"mv:{movie_id}:episodes",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            styled_button(tr("btn_rate", lang), callback_data=f"mv:{movie_id}:rate", style=STYLE_SUCCESS),
+        ]
+    )
+    rows.append(
+        [
+            styled_button(
+                tr("btn_remove_list" if in_watchlist else "btn_add_list", lang),
+                callback_data=f"lst:{movie_id}",
+                style=STYLE_SUCCESS if in_watchlist else STYLE_PRIMARY,
+            )
+        ]
+    )
+    rows.append(
+        [
+            styled_button(tr("btn_report", lang), callback_data=f"rep:{movie_id}", style=STYLE_DANGER)
+        ]
+    )
+    rows.append(
+        [
+            styled_button(tr("btn_home", lang), callback_data="menu:home"),
+            styled_button(tr("btn_close", lang), callback_data="menu:home"),
+        ]
+    )
+    return build_keyboard(rows)
+
+
+def seasons_keyboard(movie_id: int, seasons: Sequence[int], lang: str) -> InlineKeyboardMarkup:
+    """أزرار المواسم (تُعرض ثلاثة في كل صف)."""
+    buttons = [
+        styled_button(
+            f"{tr('season_title', lang, season=season)}",
+            callback_data=f"mv:{movie_id}:season:{season}",
+            style=STYLE_PRIMARY,
+        )
+        for season in seasons
+    ]
+    rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+    rows.append([styled_button(tr("btn_back", lang), callback_data=f"mv:{movie_id}")])
+    return build_keyboard(rows)
+
+
+def episodes_keyboard(
+    movie_id: int,
+    season: int,
+    episodes: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    أزرار حلقات الموسم.
+
+    إذا كانت الحلقة متاحة بجودتين فائتين، يفتح الزر قائمة الجودات،
+    وإلا يُرسل الملف مباشرةً.
+    """
+    buttons: list[InlineKeyboardButton] = []
+    for episode in episodes:
+        number = int(episode.get("episode") or 0)
+        quality = str(episode.get("quality") or "720p")
+        label = f"{tr('episode_button', lang, episode=number)} · {quality}"
+        buttons.append(
+            styled_button(
+                label,
+                callback_data=f"mv:{movie_id}:ep:{episode['id']}",
+                style=STYLE_PRIMARY,
+            )
+        )
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    rows.append([styled_button(tr("btn_back", lang), callback_data=f"mv:{movie_id}")])
+    return build_keyboard(rows)
+
+
+def qualities_keyboard(
+    movie_id: int,
+    episode_id: int,
+    qualities: Sequence[str],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """أزرار اختيار الجودة عند تعدّد نسخ الحلقة."""
+    buttons = [
+        styled_button(
+            quality,
+            callback_data=f"mv:{movie_id}:q:{episode_id}:{index}",
+            style=STYLE_PRIMARY,
+        )
+        for index, quality in enumerate(qualities)
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    rows.append([styled_button(tr("btn_back", lang), callback_data=f"mv:{movie_id}")])
+    return build_keyboard(rows)
+
+
+def rating_keyboard(movie_id: int, lang: str) -> InlineKeyboardMarkup:
+    """أزرار التقييم الثلاثة: 🔥 / 👍 / 👎."""
+    return build_keyboard(
+        [
+            [
+                styled_button("🔥", callback_data=f"rate:{movie_id}:f", style=STYLE_DANGER),
+                styled_button("👍", callback_data=f"rate:{movie_id}:l", style=STYLE_SUCCESS),
+                styled_button("👎", callback_data=f"rate:{movie_id}:d", style=STYLE_PRIMARY),
+            ],
+            [styled_button(tr("btn_back", lang), callback_data=f"mv:{movie_id}")],
+        ]
+    )
+
+
+def catalog_keyboard(
+    movies: Sequence[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """صفحة تصفح الأعمال مع أزرار الصفحة التالية/السابقة."""
+    buttons = [
+        styled_button(
+            f"🎬 {(movie.get('title_ar') or movie.get('title_en') or '')}"
+            f" ({movie.get('year') or '—'})",
+            callback_data=f"mv:{movie['id']}",
+            style=STYLE_PRIMARY,
+        )
+        for movie in movies
+    ]
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(styled_button("◀️", callback_data=f"cat:{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(styled_button("▶️", callback_data=f"cat:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
+    return build_keyboard(rows)
+
+
+def watchlist_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:
+    """أزرار قائمة المستخدم."""
+    buttons = [
+        styled_button(
+            f"🔖 {(movie.get('title_ar') or movie.get('title_en') or '')}",
+            callback_data=f"mv:{movie['id']}",
+            style=STYLE_SUCCESS,
+        )
+        for movie in movies
+    ]
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
+    return build_keyboard(rows)
+
+
+# ---------------------------------------------------------------------------
+# نظام التصاريح والنقاط
+# ---------------------------------------------------------------------------
+def pass_keyboard(
+    lang: str,
+    points_needed: int,
+    has_link: bool,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة اختيار طريقة الحصول على تصريح المشاهدة:
+    رابط الاختصار (بلا مقابل) أو نقاط المستخدم.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_link:
+        rows.append(
+            [
+                styled_button(
+                    tr("pass_option_link", lang),
+                    callback_data="pass:link",
+                    style=STYLE_SUCCESS,
+                )
+            ]
+        )
+    rows.append(
+        [
+            styled_button(
+                tr("pass_option_points", lang, points=points_needed),
+                callback_data="pass:points",
+                style=STYLE_DANGER,
+            )
+        ]
+    )
+    rows.append([styled_button(tr("btn_cancel", lang), callback_data="menu:home")])
+    return build_keyboard(rows)
+
+
+# ==========================================================================
+# لوحة الأدمن
+# ==========================================================================
+def admin_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """القائمة الرئيسية للوحة الأدمن."""
+    return build_keyboard(
+        [
+            [
+                styled_button(tr("admin_btn_add", lang), callback_data="adm:add", style=STYLE_PRIMARY),
+            ],
+            [
+                styled_button(
+                    tr("admin_btn_add_episodes", lang),
+                    callback_data="adm:episodes",
+                    style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(tr("admin_btn_custom", lang), callback_data="adm:custom", style=STYLE_SUCCESS),
+            ],
+            [
+                styled_button(tr("admin_btn_requests", lang), callback_data="adm:reqs", style=STYLE_SUCCESS),
+                styled_button(tr("admin_btn_reports", lang), callback_data="adm:reps", style=STYLE_DANGER),
+            ],
+            [
+                styled_button(tr("admin_btn_stats", lang), callback_data="adm:stats", style=STYLE_PRIMARY),
+                styled_button(tr("admin_btn_settings", lang), callback_data="adm:settings", style=STYLE_PRIMARY),
+            ],
+            [
+                styled_button(tr("admin_btn_vip", lang), callback_data="adm:vip", style=STYLE_DANGER),
+                styled_button(tr("admin_btn_backup", lang), callback_data="adm:backup", style=STYLE_SUCCESS),
+            ],
+        ]
+    )
+
+
+def admin_search_results_keyboard(results: Sequence[dict[str, Any]]) -> InlineKeyboardMarkup:
+    """
+    أزرار نتائج بحث TMDB: أقرب 5 نتائج باسمها وسنة الإنتاج.
+
+    كل زر يحمل الوصف المختصر (العنوان + السنة + النوع) في البيانات
+    ليُعرض على الأدمن، بينما يُحفظ الوصف الكامل في FSM.
+    """
+    buttons: list[InlineKeyboardButton] = []
+    for index, result in enumerate(results):
+        title = result.get("title") or result.get("original_title") or "—"
+        year = result.get("year") or "—"
+        kind = "🎬" if result.get("media_type") == "movie" else "📺"
+        buttons.append(
+            styled_button(
+                f"{kind} {title} ({year})",
+                callback_data=f"adm:pick:{index}",
+                style=STYLE_PRIMARY,
+            )
+        )
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_cancel", lang="ar"), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_movie_actions_keyboard(movie_id: int, lang: str) -> InlineKeyboardMarkup:
+    """إجراءات الأدمن بعد اختيار العمل من نتائج البحث."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_btn_add_episodes", lang),
+                    callback_data=f"adm:eps:{movie_id}",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_btn_confirm_publish", lang),
+                    callback_data=f"adm:pub:{movie_id}",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(tr("btn_cancel", lang), callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def admin_publish_preview_keyboard(movie_id: int, lang: str) -> InlineKeyboardMarkup:
+    """أزرار المعاينة قبل النشر."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_btn_edit_text", lang),
+                    callback_data=f"adm:edit:{movie_id}",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_btn_confirm_publish", lang),
+                    callback_data=f"adm:publish:{movie_id}",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(tr("admin_btn_add_episodes", lang), callback_data=f"adm:eps:{movie_id}"),
+            ],
+            [
+                styled_button(tr("btn_cancel", lang), callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def admin_preview_full_keyboard(
+    movie_id: int,
+    code: str,
+    servers: Sequence[str],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة المعاينة الكاملة قبل النشر: أزرار المشاهدة الحمراء الثلاثة
+    (كما ستظهر في القناة) مع أزرار التعديل والتأكيد.
+    """
+    labels = SERVER_LABELS if lang == "ar" else SERVER_LABELS_EN
+    rows: list[list[InlineKeyboardButton]] = []
+
+    watch_buttons = [
+        styled_button(
+            labels[index] if index < len(labels) else labels[0],
+            url=deep_link(username, code),
+            style=STYLE_DANGER,
+        )
+        for index, username in enumerate(servers)
+    ]
+    for button in watch_buttons:
+        rows.append([button])
+
+    rows.append(
+        [
+            styled_button(
+                tr("admin_btn_edit_text", lang),
+                callback_data=f"adm:edit:{movie_id}",
+                style=STYLE_PRIMARY,
+            )
+        ]
+    )
+    rows.append(
+        [
+            styled_button(
+                tr("admin_btn_confirm_publish", lang),
+                callback_data=f"adm:publish:{movie_id}",
+                style=STYLE_SUCCESS,
+            )
+        ]
+    )
+    rows.append(
+        [
+            styled_button(
+                tr("admin_btn_add_episodes", lang),
+                callback_data=f"adm:eps:{movie_id}",
+            )
+        ]
+    )
+    rows.append([styled_button(tr("btn_cancel", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_movies_picker_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:
+    """اختيار عمل منشور لإضافة حلقات إليه."""
+    buttons = [
+        styled_button(
+            f"🎬 {(movie.get('title_ar') or movie.get('title_en') or '')}"
+            f" ({movie.get('year') or '—'})",
+            callback_data=f"adm:selmovie:{movie['id']}",
+            style=STYLE_PRIMARY,
+        )
+        for movie in movies
+    ]
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_cancel", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_custom_buttons_keyboard(
+    buttons_spec: Sequence[tuple[str, str, str]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    معاينة صانع المنشورات مع الأزرار التي حدّدها الأدمن.
+
+    كل عنصر في buttons_spec بالشكل: (النص، الرابط، اللون).
+    """
+    style_map = {"red": STYLE_DANGER, "green": STYLE_SUCCESS, "blue": STYLE_PRIMARY}
+    rows: list[list[InlineKeyboardButton]] = []
+    for label, url, color in buttons_spec:
+        rows.append(
+            [
+                styled_button(
+                    label,
+                    url=url,
+                    style=style_map.get(color.lower(), STYLE_PRIMARY),
+                )
+            ]
+        )
+    rows.append(
+        [
+            styled_button(
+                tr("admin_custom_edit_btn", lang),
+                callback_data="adm:custom_edit",
+                style=STYLE_PRIMARY,
+            ),
+            styled_button(
+                tr("admin_custom_publish_btn", lang),
+                callback_data="adm:custom_publish",
+                style=STYLE_SUCCESS,
+            ),
+        ]
+    )
+    rows.append([styled_button(tr("btn_cancel", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_settings_keyboard(lang: str, shortener_on: bool) -> InlineKeyboardMarkup:
+    """أزرار إعدادات النظام."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_btn_shortener", lang, state=tr(
+                        "admin_state_on" if shortener_on else "admin_state_off", lang)),
+                    callback_data="adm:tgl_shortener",
+                    style=STYLE_DANGER if shortener_on else STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(tr("btn_back", lang), callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def admin_requests_keyboard(requests: Sequence[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:
+    """أزرار الطلبات الواردة."""
+    buttons = [
+        styled_button(
+            f"📩 {item.get('text', '')[:40]}",
+            callback_data=f"adm:reqdone:{item['id']}",
+            style=STYLE_PRIMARY,
+        )
+        for item in requests
+    ]
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_back", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_reports_keyboard(reports: Sequence[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:
+    """أزرار بلاغات الأعطال."""
+    buttons = [
+        styled_button(
+            f"⚠️ بلاغ #{item['id']}",
+            callback_data=f"adm:repdone:{item['id']}",
+            style=STYLE_DANGER,
+        )
+        for item in reports
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    rows.append([styled_button(tr("btn_back", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
+
+
+def admin_episodes_staging_keyboard(count: int, lang: str) -> InlineKeyboardMarkup:
+    """أزرار أثناء استلام الحلقات."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    f"{tr('admin_episodes_finish_btn', lang)} ({count})",
+                    callback_data="adm:finish_eps",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(tr("btn_cancel", lang), callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# أدوات تجميع
+# ---------------------------------------------------------------------------
+def group_episodes_by_season(
+    episodes: Sequence[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """تجميع الحلقات حسب الموسم."""
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for episode in episodes:
+        season = int(episode.get("season") or 1)
+        grouped.setdefault(season, []).append(episode)
+    return grouped
+
+
+def collect_qualities(episodes: Sequence[dict[str, Any]]) -> list[str]:
+    """قائمة الجودات المتوفّرة موزّعة بلا تكرار."""
+    seen: list[str] = []
+    for episode in episodes:
+        quality = str(episode.get("quality") or "").strip()
+        if quality and quality not in seen:
+            seen.append(quality)
+    return seen

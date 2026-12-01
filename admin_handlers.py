@@ -1,0 +1,1504 @@
+"""
+admin_handlers.py — لوحة إدارة القناة (Admin Panel)
+===================================================
+كل عمليات المالك:
+
+    * إضافة فيلم أو مسلسل عبر بحث TMDB الذكي (عربي/إنجليزي/IMDb/TMDB)
+      مع اختيار النتيجة الصحيحة من أقرب 5 نتائج.
+    * استقبال الحلقات بالجملة من قناة الأرشيف مع ترقيم تلقائي وحفظ
+      file_id ومعرّف رسالة الأرشيف، ثم حذفها من محادثة الأدمن.
+    * معاينة المنشور قبل النشر مع إمكانية تعديل النص يدوياً.
+    * النشر في القناة مع ثلاثة أزرار حمراء (سيرفر أساسي + احتياطيان).
+    * تحديث المنشور الأصلي تلقائياً عند إضافة حلقة جديدة.
+    * صانع المنشورات المخصصة (نص + صورة + أزرار ملوّنة).
+    * تبديل نظام اختصار الروابط، منح VIP، الإحصاءات، النسخ الاحتياطي.
+
+الأمان: كل معالج هنا يتحقق من هوية المالك أولاً، وأي مستخدم آخر يُتجاهل
+تماماً دون أي رد.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import secrets
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    Message,
+)
+
+from database import Database
+from keyboards import (
+    admin_custom_buttons_keyboard,
+    admin_episodes_staging_keyboard,
+    admin_menu_keyboard,
+    admin_movie_actions_keyboard,
+    admin_movies_picker_keyboard,
+    admin_preview_full_keyboard,
+    admin_publish_preview_keyboard,
+    admin_reports_keyboard,
+    admin_requests_keyboard,
+    admin_search_results_keyboard,
+    admin_settings_keyboard,
+    build_keyboard,
+    channel_post_keyboard,
+    resolve_servers,
+    styled_button,
+)
+from locales import channel_name, tr
+from middlewares import is_admin
+from services import build_movie_caption, format_number, notify_admin
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="admin")
+
+TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+QUALITY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("2160p", "4K"),
+    ("4k", "4K"),
+    ("uhd", "4K"),
+    ("1080p", "1080p"),
+    ("fhd", "1080p"),
+    ("1080", "1080p"),
+    ("720p", "720p"),
+    ("hd", "720p"),
+    ("480p", "480p"),
+    ("sd", "480p"),
+    ("360p", "360p"),
+)
+
+
+class AdminFlow(StatesGroup):
+    """حالات تدفّق لوحة الأدمن (FSM)."""
+
+    waiting_search = State()        # انتظار اسم العمل للبحث
+    waiting_episodes = State()      # استقبال الحلقات بالجملة
+    waiting_edit_text = State()     # تعديل نص المنشور
+    waiting_custom_text = State()   # نص المنشور المخصص
+    waiting_custom_buttons = State()  # أزرار المنشور المخصص
+    waiting_vip = State()           # منح عضوية VIP
+
+
+# ---------------------------------------------------------------------------
+# أدوات مساعدة
+# ---------------------------------------------------------------------------
+def detect_quality(text: str | None) -> str:
+    """استنتاج جودة الفيديو من اسم الملف أو التعليق."""
+    lowered = (text or "").lower()
+    for pattern, quality in QUALITY_PATTERNS:
+        if pattern in lowered:
+            return quality
+    return "720p"
+
+
+def extract_forward_origin(message: Message) -> tuple[int | None, int | None]:
+    """
+    استخراج (معرّف القناة، معرّف الرسالة) لمصدر إعادة التوجيه.
+
+    هذا هو ما يسمح لكل بوت من البوتات الثلاثة بنسخ الملف من قناة الأرشيف
+    مباشرةً، لأن file_id صالح للبوت الناشر وحده.
+    """
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None)
+        message_id = getattr(origin, "message_id", None)
+        if chat is not None and message_id:
+            return int(chat.id), int(message_id)
+
+    legacy_chat = getattr(message, "forward_from_chat_id", None)
+    legacy_message = getattr(message, "forward_from_message_id", None)
+    if legacy_chat and legacy_message:
+        return int(legacy_chat), int(legacy_message)
+    return None, None
+
+
+def media_payload(message: Message) -> dict[str, Any]:
+    """استخراج (file_id, file_unique_id, الحجم, الاسم) من رسالة الوسائط."""
+    file_id: str | None = None
+    file_unique_id: str | None = None
+    size: int = 0
+    name: str = ""
+
+    video = message.video
+    document = message.document
+    animation = message.animation
+
+    if video is not None:
+        file_id = video.file_id
+        file_unique_id = video.file_unique_id
+        size = video.file_size or 0
+        name = video.file_name or ""
+    elif document is not None:
+        file_id = document.file_id
+        file_unique_id = document.file_unique_id
+        size = document.file_size or 0
+        name = document.file_name or ""
+    elif animation is not None:
+        file_id = animation.file_id
+        file_unique_id = animation.file_unique_id
+        size = animation.file_size or 0
+        name = animation.file_name or ""
+
+    return {
+        "file_id": file_id,
+        "file_unique_id": file_unique_id,
+        "size": size,
+        "name": name,
+    }
+
+
+def episode_title(message: Message) -> str | None:
+    """أول سطر من التعليق يُعتبر عنوان الحلقة."""
+    caption = (message.caption or "").strip()
+    if not caption:
+        return None
+    return caption.splitlines()[0][:120]
+
+
+async def generate_code(db: Database) -> str:
+    """توليد رمز فريد قصير يُستعمل في الروابط العميقة."""
+    for _ in range(20):
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+        if await db.get_movie_by_code(code) is None:
+            return code
+    # احتياط: رمز أطول بإلحاق طابع زمني
+    return f"{secrets.token_hex(4).upper()}"
+
+
+async def send_preview(
+    bot: Any,
+    chat_id: int,
+    movie: dict[str, Any],
+    settings: Any,
+    db: Database,
+    lang: str,
+    *,
+    poster_path: str | None = None,
+) -> Message:
+    """إرسال معاينة كاملة للمنشور (بالبوستر وأزرار المشاهدة الحمراء)."""
+    episodes = await db.get_episodes(movie["id"])
+    views = await db.get_movie_views(movie["id"])
+    caption = movie.get("custom_caption") or build_movie_caption(
+        movie, lang, views=views, episodes_count=len(episodes)
+    )
+    servers = resolve_servers(settings.server_bots, getattr(bot.me, "username", None))
+    keyboard = admin_preview_full_keyboard(movie["id"], movie["code"], servers, lang)
+    photo = poster_path or movie.get("poster_path")
+
+    if photo:
+        try:
+            return await bot.send_photo(
+                chat_id=chat_id,
+                photo=f"{TMDB_IMAGE_BASE}/w500{photo}",
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال بوستر المعاينة: %s", exc)
+
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+async def publish_movie(
+    bot: Any,
+    settings: Any,
+    db: Database,
+    movie: dict[str, Any],
+    lang: str,
+) -> tuple[bool, str]:
+    """
+    نشر العمل في القناة الرئيسية مع أزرار المشاهدة الحمراء الثلاثة.
+
+    تعيد (نجاح, رسالة الخطأ).
+    """
+    episodes = await db.get_episodes(movie["id"])
+    views = await db.get_movie_views(movie["id"])
+    caption = movie.get("custom_caption") or build_movie_caption(
+        movie, lang, views=views, episodes_count=len(episodes)
+    )
+    servers = resolve_servers(settings.server_bots, getattr(bot.me, "username", None))
+    keyboard = channel_post_keyboard(movie["code"], servers, lang)
+    poster = movie.get("poster_path")
+
+    try:
+        if poster:
+            try:
+                message = await bot.send_photo(
+                    chat_id=settings.main_channel_id,
+                    photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            except TelegramAPIError:
+                message = await bot.send_message(
+                    chat_id=settings.main_channel_id,
+                    text=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                )
+        else:
+            message = await bot.send_message(
+                chat_id=settings.main_channel_id,
+                text=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                disable_web_page_preview=True,
+            )
+    except TelegramAPIError as exc:
+        logger.error("فشل النشر: %s", exc)
+        return False, str(exc)
+
+    await db.set_movie_main_message(
+        movie["id"], message.chat.id, message.message_id
+    )
+    await db.update_movie(movie["id"], servers=list(servers), is_published=1)
+    return True, ""
+
+
+async def refresh_channel_post(
+    bot: Any,
+    settings: Any,
+    db: Database,
+    movie: dict[str, Any],
+    lang: str,
+) -> bool:
+    """
+    تحديث المنشور الأصلي في القناة بعد إضافة حلقات جديدة.
+
+    تُحدَّث فقرة «الحلقات المتاحة» وعدد المشاهدات فقط، مع الحفاظ على
+    الأزرار نفسها، فلا يُنشر منشور مكرر.
+    """
+    if not movie.get("main_chat_id") or not movie.get("main_message_id"):
+        return False
+
+    episodes = await db.get_episodes(movie["id"])
+    views = await db.get_movie_views(movie["id"])
+    caption = movie.get("custom_caption") or build_movie_caption(
+        movie, lang, views=views, episodes_count=len(episodes)
+    )
+    try:
+        await bot.edit_message_caption(
+            chat_id=movie["main_chat_id"],
+            message_id=movie["main_message_id"],
+            caption=caption,
+            parse_mode="HTML",
+        )
+        return True
+    except TelegramAPIError:
+        try:
+            await bot.edit_message_text(
+                chat_id=movie["main_chat_id"],
+                message_id=movie["main_message_id"],
+                text=caption,
+                parse_mode="HTML",
+            )
+            return True
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر تحديث المنشور: %s", exc)
+            return False
+
+
+def parse_custom_buttons(raw: str) -> list[tuple[str, str, str]]:
+    """
+    تحليل أزرار المنشور المخصص.
+
+    كل سطر بالشكل:  النص | الرابط | اللون
+    الألوان المدعومة: red / green / blue (وافتراضي: أزرق).
+    """
+    buttons: list[tuple[str, str, str]] = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 2:
+            continue
+        label = parts[0]
+        url = parts[1]
+        color = parts[2].lower() if len(parts) > 2 else "blue"
+        if color not in {"red", "green", "blue"}:
+            color = "blue"
+        if not url.startswith(("http://", "https://", "tg://")):
+            continue
+        buttons.append((label, url, color))
+    return buttons
+
+
+# ===========================================================================
+# 1) الأمر /admin والقائمة
+# ===========================================================================
+@router.message(Command("admin"))
+async def cmd_admin(message: Message, db: Database, settings: Any, lang: str) -> None:
+    """فتح لوحة الأدمن."""
+    if not is_admin(message, settings):
+        return
+    await message.answer(
+        text=tr("admin_menu_title", lang, channel=channel_name(lang)),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+
+
+@router.callback_query(F.data == "adm:menu")
+async def cb_admin_menu(callback: CallbackQuery, db: Database, settings: Any, lang: str) -> None:
+    """العودة إلى قائمة الأدمن."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+    await callback.message.answer(
+        text=tr("admin_menu_title", lang, channel=channel_name(lang)),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 2) إضافة عمل: بحث TMDB واختيار النتيجة
+# ===========================================================================
+@router.callback_query(F.data == "adm:add")
+async def cb_admin_add(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء عملية إضافة فيلم أو مسلسل."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_search)
+    await state.update_data(results=[])
+
+    await callback.message.answer(
+        text=tr("admin_search_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_search)
+async def on_admin_search(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """تنفيذ البحث في TMDB وعرض أقرب 5 نتائج."""
+    if not is_admin(message, settings):
+        return
+
+    query = (message.text or "").strip()
+    if not query:
+        return
+
+    try:
+        results = await tmdb.lookup(query, limit=5)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل البحث في TMDB: %s", exc)
+        results = []
+
+    if not results:
+        await message.answer(
+            text=tr("admin_search_empty", lang),
+            parse_mode="HTML",
+            reply_markup=build_keyboard(
+                [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+            ),
+        )
+        return
+
+    await state.update_data(results=results)
+    await message.answer(
+        text=tr("admin_search_results", lang, count=len(results)),
+        parse_mode="HTML",
+        reply_markup=admin_search_results_keyboard(results),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:pick:"))
+async def cb_admin_pick(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """
+    اختيار النتيجة الصحيحة من نتائج البحث، ثم جلب تفاصيلها الكاملة.
+
+    تُنشأ مسودة (draft) للعمل في قاعدة البيانات بحالة «غير منشور»،
+    ويمكن للأدمن إضافة الحلقات ثم النشر.
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        index = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    results = data.get("results") or []
+    if index < 0 or index >= len(results):
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    chosen = results[index]
+    try:
+        details = await tmdb.get_details(
+            chosen.get("media_type", "movie"), int(chosen.get("tmdb_id") or 0)
+        )
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل جلب التفاصيل: %s", exc)
+        details = None
+
+    if details is None:
+        details = chosen
+
+    code = await generate_code(db)
+    title_ar = details.get("title") or details.get("original_title") or "—"
+    title_en = details.get("title_en") or details.get("original_title") or title_ar
+
+    movie_id = await db.create_movie(
+        code=code,
+        media_type=details.get("media_type", "movie"),
+        title_ar=title_ar,
+        title_en=title_en,
+        year=details.get("year"),
+        overview=details.get("overview") or "",
+        poster_path=details.get("poster_path"),
+        backdrop_path=details.get("backdrop_path"),
+        rating=float(details.get("rating") or 0),
+        genres=details.get("genres") or [],
+        runtime=details.get("runtime"),
+        total_seasons=int(details.get("total_seasons") or 0),
+        total_episodes=int(details.get("total_episodes") or 0),
+        tmdb_id=details.get("tmdb_id"),
+    )
+
+    # note: set_state(None) يمسح بيانات الحالة، لذلك يُحفظ معرّف المسودة بعده
+    await state.set_state(None)
+    await state.update_data(draft_movie_id=movie_id, results=[])
+
+    kind = tr(
+        "movie_type_series" if details.get("media_type") == "tv" else "movie_type_movie", lang
+    )
+    genres = "، ".join(details.get("genres") or []) or "—"
+    text = tr(
+        "admin_movie_details",
+        lang,
+        title=title_ar,
+        year=details.get("year") or "—",
+        type=kind,
+        rating=details.get("rating") or 0,
+        genres=genres,
+        seasons=details.get("total_seasons") or 0,
+        episodes=details.get("total_episodes") or 0,
+    )
+
+    poster = details.get("poster_path")
+    keyboard = admin_movie_actions_keyboard(movie_id, lang)
+
+    if poster:
+        try:
+            await callback.message.answer_photo(
+                photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
+                caption=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            await callback.answer()
+            return
+        except TelegramAPIError:
+            pass
+
+    await callback.message.answer(
+        text=text,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 3) استقبال الحلقات بالجملة من قناة الأرشيف
+# ===========================================================================
+@router.callback_query(F.data.startswith("adm:eps:"))
+async def cb_admin_start_episodes(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء استقبال الحلقات لعمل معيّن."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await state.set_state(AdminFlow.waiting_episodes)
+    await state.update_data(staging_movie_id=movie_id, staged_message_ids=[])
+
+    await callback.message.answer(
+        text=tr("admin_episodes_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=admin_episodes_staging_keyboard(0, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:episodes")
+async def cb_admin_episodes_menu(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """اختيار عمل منشور لإضافة حلقات إليه."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    movies = await db.list_movies(limit=50, published_only=True)
+    if not movies:
+        await callback.message.answer(
+            text=tr("admin_no_movies", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("admin_select_movie", lang),
+        parse_mode="HTML",
+        reply_markup=admin_movies_picker_keyboard(movies, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:selmovie:"))
+async def cb_admin_select_movie(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء استقبال الحلقات للعمل المختار."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_episodes)
+    await state.update_data(staging_movie_id=movie_id, staged_message_ids=[])
+
+    await callback.message.answer(
+        text=tr("admin_episodes_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=admin_episodes_staging_keyboard(0, lang),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_episodes)
+async def on_admin_episode(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    استقبال حلقة واحدة ضمن الدفعة.
+
+    تُرقَّم الحلقة تلقائياً بالترتيب، وتُحفظ معرّفات الملف والرسالة الأصلية
+    في قناة الأرشيف، ثم تُحذف نسخة الدفعة من محادثة الأدمن عند الإنهاء.
+    """
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("staging_movie_id")
+    if not movie_id:
+        await state.clear()
+        return
+
+    text = (message.text or "").strip()
+    if text in {"تم", "done", "Done", "تم الاستلام", "/done"}:
+        await finish_staging(message, db, settings, lang, state)
+        return
+
+    payload = media_payload(message)
+    if not payload["file_id"]:
+        await message.answer(
+            text=tr("error_media_only", lang),
+            reply_markup=admin_episodes_staging_keyboard(
+                len(await db.get_episodes(movie_id)), lang
+            ),
+        )
+        return
+
+    season = 1
+    episode_number = await db.next_episode_number(movie_id, season)
+    quality = detect_quality(payload["name"] or message.caption or "")
+    archive_chat, archive_message = extract_forward_origin(message)
+
+    episode_id = await db.add_episode(
+        movie_id,
+        season=season,
+        episode=episode_number,
+        title=episode_title(message),
+        quality=quality,
+        file_id=payload["file_id"],
+        file_unique_id=payload["file_unique_id"],
+        archive_chat_id=archive_chat,
+        archive_message_id=archive_message,
+        size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
+        duration=message.video.duration if message.video else None,
+    )
+
+    staged_ids = list(data.get("staged_message_ids") or [])
+    staged_ids.append(message.message_id)
+    await state.update_data(staged_message_ids=staged_ids)
+
+    total = await db.count_episodes(movie_id)
+    await message.answer(
+        text=tr(
+            "admin_episode_received",
+            lang,
+            episode=episode_number,
+            quality=quality,
+            count=total,
+        ),
+        reply_markup=admin_episodes_staging_keyboard(total, lang),
+    )
+
+
+@router.callback_query(F.data == "adm:finish_eps")
+async def cb_admin_finish_episodes(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """إنهاء الدفعة وعرض معاينة المنشور."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+    await finish_staging(callback.message, db, settings, lang, state)
+    await callback.answer()
+
+
+async def finish_staging(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    إنهاء استلام الحلقات:
+
+        1. حذف نسخ الحلقات من محادثة الأدمن لإبقائها نظيفة.
+        2. تحديث المنشور الأصلي في القناة إن كان العمل منشوراً مسبقاً.
+        3. عرض معاينة كاملة قبل النشر.
+    """
+    data = await state.get_data()
+    movie_id = data.get("staging_movie_id")
+    staged_ids = list(data.get("staged_message_ids") or [])
+    await state.clear()
+
+    if not movie_id:
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        return
+
+    # حذف نسخ الحلقات من محادثة الأدمن
+    for message_id in staged_ids:
+        try:
+            await message.bot.delete_messages(
+                chat_id=message.chat.id, message_ids=[message_id]
+            )
+        except TelegramAPIError:
+            continue
+    if staged_ids:
+        await message.answer(tr("admin_cleaned_chat", lang))
+
+    # تحديث المنشور الأصلي إن كان العمل منشوراً
+    if movie.get("is_published"):
+        updated = await refresh_channel_post(message.bot, settings, db, movie, lang)
+        if updated:
+            await message.answer(tr("admin_post_updated", lang))
+
+    await message.answer(
+        text=tr("admin_new_episode_notice", lang,
+                count=await db.count_episodes(movie_id),
+                title=movie.get("title_ar")),
+        parse_mode="HTML",
+    )
+
+    await send_preview(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        movie=movie,
+        settings=settings,
+        db=db,
+        lang=lang,
+    )
+
+
+# ===========================================================================
+# 4) تعديل النص يدوياً ثم النشر
+# ===========================================================================
+@router.callback_query(F.data.startswith("adm:edit:"))
+async def cb_admin_edit_text(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب النص الجديد للمنشور."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_edit_text)
+    await state.update_data(edit_movie_id=movie_id)
+
+    await callback.message.answer(
+        text=tr("admin_edit_prompt", lang),
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_edit_text)
+async def on_admin_edit_text(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """حفظ النص الجديد وعرض المعاينة المحدَّثة."""
+    if not is_admin(message, settings):
+        return
+
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("edit_movie_id")
+    await state.clear()
+
+    movie = await db.get_movie(movie_id) if movie_id else None
+    if movie is None:
+        await message.answer(tr("error_not_found", lang))
+        return
+
+    await db.update_movie(movie_id, custom_caption=text)
+    await message.answer(tr("admin_text_updated", lang), parse_mode="HTML")
+
+    await send_preview(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        movie={**movie, "custom_caption": text},
+        settings=settings,
+        db=db,
+        lang=lang,
+    )
+
+
+@router.callback_query(F.data.startswith("adm:publish:"))
+async def cb_admin_publish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """تأكيد النشر في القناة الرئيسية."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    ok, error = await publish_movie(callback.bot, settings, db, movie, lang)
+    if not ok:
+        await callback.message.answer(
+            text=tr("admin_publish_failed", lang, error=error),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=admin_publish_preview_keyboard(movie_id, lang)
+        )
+    except TelegramAPIError:
+        pass
+
+    await callback.message.answer(
+        text=tr("admin_published", lang),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pub:"))
+async def cb_admin_publish_direct(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """نشر مباشر من شاشة تفاصيل العمل (بدون حلقات)."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(tr("admin_backup_role", lang), parse_mode="HTML")
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    ok, error = await publish_movie(callback.bot, settings, db, movie, lang)
+    if not ok:
+        await callback.message.answer(
+            text=tr("admin_publish_failed", lang, error=error), parse_mode="HTML"
+        )
+    else:
+        await callback.message.answer(
+            text=tr("admin_published", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+    await callback.answer()
+
+
+# ===========================================================================
+# 5) صانع المنشورات المخصصة
+# ===========================================================================
+@router.callback_query(F.data == "adm:custom")
+async def cb_admin_custom(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء بناء منشور مخصص."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_custom_text)
+    await state.update_data(custom_photo_id=None, custom_buttons=[])
+
+    await callback.message.answer(
+        text=tr("admin_custom_intro", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_custom_text)
+async def on_admin_custom_text(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """استقبال نص المنشور المخصص (مع صورة اختيارية)."""
+    if not is_admin(message, settings):
+        return
+
+    photo_id: str | None = None
+    if message.photo:
+        photo_id = message.photo[-1].file_id
+    text = (message.caption or message.text or "").strip()
+    if not text and not photo_id:
+        return
+
+    await state.update_data(custom_photo_id=photo_id, custom_text=text)
+    await state.set_state(AdminFlow.waiting_custom_buttons)
+
+    await message.answer(
+        text=tr("admin_custom_buttons_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [
+                [
+                    styled_button(
+                        tr("admin_custom_no_buttons", lang),
+                        callback_data="adm:custom_publish",
+                        style="success",
+                    )
+                ],
+                [styled_button(tr("btn_cancel", lang), callback_data="adm:menu")],
+            ]
+        ),
+    )
+
+
+@router.message(AdminFlow.waiting_custom_buttons)
+async def on_admin_custom_buttons(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """استقبال تعريف أزرار المنشور المخصص."""
+    if not is_admin(message, settings):
+        return
+
+    raw = (message.text or "").strip()
+    if raw in {"بدون", "none", "None", "لا", "-"}:
+        buttons: list[tuple[str, str, str]] = []
+    else:
+        buttons = parse_custom_buttons(raw)
+
+    data = await state.get_data()
+    text = data.get("custom_text") or ""
+    photo_id = data.get("custom_photo_id")
+    await state.update_data(custom_buttons=buttons)
+
+    await message.answer(
+        text=tr("admin_custom_buttons_saved", lang, count=len(buttons)),
+        parse_mode="HTML",
+        reply_markup=admin_custom_buttons_keyboard(buttons, lang),
+    )
+
+    if photo_id:
+        await message.bot.send_photo(
+            chat_id=message.chat.id,
+            photo=photo_id,
+            caption=text or None,
+            parse_mode="HTML",
+        )
+
+
+@router.callback_query(F.data == "adm:custom_publish")
+async def cb_admin_custom_publish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """نشر المنشور المخصص في القناة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(tr("admin_backup_role", lang), parse_mode="HTML")
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    text = data.get("custom_text") or ""
+    photo_id = data.get("custom_photo_id")
+    buttons = data.get("custom_buttons") or []
+    await state.clear()
+
+    keyboard = admin_custom_buttons_keyboard(buttons, lang) if buttons else None
+
+    try:
+        if photo_id:
+            await callback.bot.send_photo(
+                chat_id=settings.main_channel_id,
+                photo=photo_id,
+                caption=text or None,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        else:
+            await callback.bot.send_message(
+                chat_id=settings.main_channel_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                disable_web_page_preview=True,
+            )
+    except TelegramAPIError as exc:
+        logger.error("فشل نشر المنشور المخصص: %s", exc)
+        await callback.message.answer(
+            text=tr("admin_publish_failed", lang, error=exc), parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("admin_custom_done", lang),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:custom_edit")
+async def cb_admin_custom_edit(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """العودة لتعديل نص المنشور المخصص."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+    await state.set_state(AdminFlow.waiting_custom_text)
+    await callback.message.answer(
+        text=tr("admin_custom_intro", lang),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 6) الطلبات والبلاغات والإحصاءات
+# ===========================================================================
+@router.callback_query(F.data == "adm:reqs")
+async def cb_admin_requests(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض الطلبات الواردة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    requests = await db.get_requests(limit=20, only_open=True)
+    if not requests:
+        await callback.message.answer(
+            text=tr("admin_requests_empty", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    items = "\n".join(
+        f"• <b>#{item['id']}</b> — {item.get('text', '')} ({item.get('category', '')})"
+        for item in requests
+    )
+    await callback.message.answer(
+        text=tr("admin_requests_list", lang, count=len(requests), items=items),
+        parse_mode="HTML",
+        reply_markup=admin_requests_keyboard(requests, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:reqdone:"))
+async def cb_admin_request_done(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """إغلاق طلب بعد معالجته."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+    parts = (callback.data or "").split(":")
+    try:
+        request_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    await db.close_request(request_id)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        pass
+
+
+@router.callback_query(F.data == "adm:reps")
+async def cb_admin_reports(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض بلاغات الأعطال."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    reports = await db.get_reports(limit=20, only_open=True)
+    if not reports:
+        await callback.message.answer(
+            text=tr("admin_reports_empty", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    items = "\n".join(
+        f"• <b>#{item['id']}</b> — {item.get('text', '')[:120]}"
+        for item in reports
+    )
+    await callback.message.answer(
+        text=tr("admin_reports_list", lang, count=len(reports), items=items),
+        parse_mode="HTML",
+        reply_markup=admin_reports_keyboard(reports, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:repdone:"))
+async def cb_admin_report_done(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """إغلاق بلاغ بعد معالجته."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+    parts = (callback.data or "").split(":")
+    try:
+        report_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    await db.close_report(report_id)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramAPIError:
+        pass
+
+
+@router.callback_query(F.data == "adm:stats")
+async def cb_admin_stats(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض إحصاءات المنصة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    stats = await db.get_stats()
+    await callback.message.answer(
+        text=tr("admin_stats_body", lang, **stats),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 7) الإعدادات ونظام التصاريح
+# ===========================================================================
+@router.callback_query(F.data == "adm:settings")
+async def cb_admin_settings(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض إعدادات النظام."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    shortener = await db.get_bool_setting(
+        "shortener_enabled", settings.shortener_enabled_default
+    )
+    lines = "\n".join(
+        [
+            tr("admin_settings_line_shortener", lang,
+               state=tr("admin_state_on" if shortener else "admin_state_off", lang)),
+            tr("admin_settings_line_reports", lang,
+               state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
+            tr("admin_settings_line_backup", lang,
+               state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
+            tr("admin_settings_line_pass_hours", lang, hours=settings.watch_pass_hours),
+            tr("admin_settings_line_points", lang, points=settings.points_to_unlock),
+        ]
+    )
+    await callback.message.answer(
+        text=tr("admin_settings_title", lang, lines=lines),
+        parse_mode="HTML",
+        reply_markup=admin_settings_keyboard(lang, shortener),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:tgl_shortener")
+async def cb_admin_toggle_shortener(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """تفعيل/تعطيل نظام اختصار الروابط."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    new_state = await db.toggle_bool_setting(
+        "shortener_enabled", settings.shortener_enabled_default
+    )
+    await callback.message.edit_reply_markup(
+        reply_markup=admin_settings_keyboard(lang, new_state)
+    )
+    await callback.answer(
+        tr("admin_state_on" if new_state else "admin_state_off", lang)
+    )
+
+
+# ===========================================================================
+# 8) منح عضوية VIP
+# ===========================================================================
+@router.callback_query(F.data == "adm:vip")
+async def cb_admin_vip(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب بيانات منح VIP."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_vip)
+    await callback.message.answer(
+        text=tr("admin_vip_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_vip)
+async def on_admin_vip(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """منح عضوية VIP للمستخدم المحدد."""
+    if not is_admin(message, settings):
+        return
+
+    parts = (message.text or "").split()
+    if not parts:
+        return
+
+    try:
+        target_id = int(parts[0])
+    except ValueError:
+        await message.answer(tr("admin_vip_user_not_found", lang))
+        return
+
+    days = 30
+    if len(parts) > 1:
+        try:
+            days = max(1, int(parts[1]))
+        except ValueError:
+            days = 30
+
+    target = await db.get_user(target_id)
+    if target is None:
+        await message.answer(
+            text=tr("admin_vip_user_not_found", lang),
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        return
+
+    until = await db.grant_vip(target_id, days)
+    await state.clear()
+
+    await message.answer(
+        text=tr("admin_vip_done", lang, user_id=target_id,
+                date=until.strftime("%Y-%m-%d %H:%M")),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+
+    await notify_admin(
+        bot=message.bot,
+        settings=settings,
+        text=tr(
+            "vip_status_active",
+            lang,
+            date=until.strftime("%Y-%m-%d %H:%M"),
+        ),
+    )
+
+
+# ===========================================================================
+# 9) النسخة الاحتياطية الفورية
+# ===========================================================================
+@router.callback_query(F.data == "adm:backup")
+async def cb_admin_backup(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """إنشاء نسخة احتياطية من قاعدة البيانات وإرسالها إلى حساب الأدمن."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    ok = await run_backup(callback.bot, settings, db)
+    await callback.message.answer(
+        text=tr("admin_backup_done" if ok else "admin_backup_failed",
+                lang, error="" if ok else ""),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
+    """
+    نسخ ملف قاعدة البيانات إلى مجلد النسخ الاحتياطية وإرساله للأدمن.
+
+    تُستدعى يدوياً من لوحة الأدمن، وتلقائياً كل 24 ساعة من main.py.
+    """
+    try:
+        settings.ensure_dirs()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = Path(settings.backup_dir) / f"database-{stamp}.db"
+        shutil.copy2(settings.database_path, target)
+
+        document = FSInputFile(str(target), filename=target.name)
+        await bot.send_document(
+            chat_id=settings.admin_id,
+            document=document,
+            caption=(
+                f"💾 نسخة احتياطية من قاعدة بيانات channel"
+                f"\n🕒 {stamp}"
+            ),
+        )
+        return True
+    except Exception as exc:  # pragma: no cover - نظام الملفات / الشبكة
+        logger.error("فشل إنشاء النسخة الاحتياطية: %s", exc)
+        return False

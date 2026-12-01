@@ -1,0 +1,23 @@
+# --- البيئة والأسرار ---
+.env
+.env.*
+!.env.example
+
+# --- قاعدة البيانات والنسخ الاحتياطية ---
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# --- بايثون ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# --- ملفات النظام ---
+.DS_Store
+Thumbs.db

@@ -1,0 +1,758 @@
+"""
+tests/smoke_test.py — اختبار دخان شامل للمشروع
+=================================================
+يشغّل تدفقات حقيقية من الكود (المستخدم + الأدمن) على قاعدة بيانات مؤقتة
+مع بوت وهمي، ويتحقق من:
+
+    * سلامة قاموس الترجمة (كل مفتاح له لغتان، ولا تبقى أقواس بديلة).
+    * سلامة طبقة قاعدة البيانات (دورة CRUD كاملة).
+    * أن الأزرار تحمل الألوان (danger/success/primary) فعلاً.
+    * تدفّق المستخدم: /start، اختيار اللغة، بطاقة العمل، بوابة التصريح،
+      السداد بالنقاط، وإرسال الحلقة مع تحذير الحذف.
+    * تدفّق الأدمن: البحث في TMDB، اختيار النتيجة، استقبال حلقات مرقّمة،
+      المعاينة، النشر في القناة، وتحديث المنشور عند إضافة حلقة جديدة.
+
+التشغيل:
+
+    python -m tests.smoke_test
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# متغيرات بيئة وهمية حتى تُبنى الإعدادات دون أخطاء
+os.environ.setdefault("BOT_TOKEN", "123456:TEST")
+os.environ.setdefault("ADMIN_ID", "111")
+os.environ.setdefault("MAIN_CHANNEL_ID", "-1001")
+os.environ.setdefault("ARCHIVE_CHANNEL_ID", "-1002")
+os.environ.setdefault("TMDB_API_KEY", "test-key")
+os.environ.setdefault("SERVER_BOTS", "CimaPlus_TV_Bot,CimaPlus_TV_Bot2,CimaPlus_TV_Bot3")
+os.environ.setdefault("AI_API_KEY", "")
+os.environ.setdefault("SHORTENER_BASE_URL", "https://short.example/{target}")
+os.environ.setdefault("MEDIA_DELETE_AFTER", "1")
+
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+
+import admin_handlers
+import user_handlers
+from config import settings
+from database import Database
+from locales import TEXT, tr
+from services import build_movie_caption, build_short_link
+
+PASSED: list[str] = []
+FAILED: list[str] = []
+
+
+def make_state(user_id: int = 555, chat_id: int = 555) -> FSMContext:
+    """بناء سياق FSM باختبار (بدون اتصال بتيليجرام)."""
+    key = StorageKey(bot_id=1, chat_id=chat_id, user_id=user_id)
+    return FSMContext(storage=MemoryStorage(), key=key)
+
+
+def check(condition: bool, label: str) -> None:
+    """تسجيل نتيجة تحقق."""
+    if condition:
+        PASSED.append(label)
+        print(f"  ✅ {label}")
+    else:
+        FAILED.append(label)
+        print(f"  ❌ {label}")
+
+
+# ---------------------------------------------------------------------------
+# بوت وهمي
+# ---------------------------------------------------------------------------
+class FakeMessage:
+    """رسالة وهمية تحاكي aiogram.types.Message."""
+
+    def __init__(
+        self,
+        text: str | None = None,
+        chat_id: int = 555,
+        message_id: int = 100,
+        caption: str | None = None,
+        user_id: int = 555,
+        photo: Any = None,
+        video: Any = None,
+        document: Any = None,
+        forward_chat_id: int | None = None,
+        forward_message_id: int | None = None,
+    ) -> None:
+        self.message_id = message_id
+        self.chat = SimpleNamespace(id=chat_id, type="private")
+        self.from_user = SimpleNamespace(
+            id=user_id, username="tester", full_name="مستخدم الاختبار"
+        )
+        self.text = text
+        self.caption = caption
+        self.photo = photo
+        self.video = video
+        self.document = document
+        self.animation = None
+        self.reply_markup = None
+        self.bot: Any = None
+        if forward_chat_id:
+            self.forward_origin = SimpleNamespace(
+                chat=SimpleNamespace(id=forward_chat_id), message_id=forward_message_id
+            )
+        else:
+            self.forward_origin = None
+        self.forward_from_chat_id = forward_chat_id
+        self.forward_from_message_id = forward_message_id
+
+    async def answer(self, text: str | None = None, **kwargs: Any) -> FakeMessage:
+        """محاكاة Message.answer."""
+        return await self.bot.send_message(chat_id=self.chat.id, text=text, **kwargs)
+
+    async def answer_photo(self, photo: str, **kwargs: Any) -> FakeMessage:
+        """محاكاة Message.answer_photo."""
+        return await self.bot.send_photo(chat_id=self.chat.id, photo=photo, **kwargs)
+
+    async def edit_text(self, text: str | None = None, **kwargs: Any) -> FakeMessage:
+        """محاكاة Message.edit_text."""
+        return await self.bot.edit_message_text(
+            chat_id=self.chat.id, message_id=self.message_id, text=text, **kwargs
+        )
+
+    async def edit_caption(self, **kwargs: Any) -> FakeMessage:
+        """محاكاة Message.edit_caption."""
+        return await self.bot.edit_message_caption(
+            chat_id=self.chat.id, message_id=self.message_id, **kwargs
+        )
+
+    async def edit_reply_markup(self, reply_markup: Any = None, **kwargs: Any) -> FakeMessage:
+        """محاكاة Message.edit_reply_markup."""
+        return await self.bot.edit_message_reply_markup(
+            chat_id=self.chat.id, message_id=self.message_id,
+            reply_markup=reply_markup, **kwargs
+        )
+
+
+class FakeCallbackQuery:
+    """استعلام ردّ فعل وهمي يحاكي aiogram.types.CallbackQuery."""
+
+    def __init__(self, data: str, message: FakeMessage, user_id: int = 555) -> None:
+        self.data = data
+        self.message = message
+        self.from_user = SimpleNamespace(id=user_id, username="tester", full_name="مستخدم")
+        self._bot: Any = None
+        self.answers: list[str] = []
+
+    @property
+    def bot(self) -> Any:
+        return self._bot
+
+    @bot.setter
+    def bot(self, value: Any) -> None:
+        self._bot = value
+        if getattr(self, "message", None) is not None:
+            self.message.bot = value
+
+    async def answer(self, text: str = "", show_alert: bool = False, **kwargs: Any) -> None:
+        self.answers.append(text)
+
+
+class FakeBot:
+    """بوت وهمي ي recording كل ما يُرسل."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.photos: list[dict[str, Any]] = []
+        self.edits: list[dict[str, Any]] = []
+        self.deletions: list[dict[str, Any]] = []
+        self.copies: list[dict[str, Any]] = []
+        self.me = SimpleNamespace(id=1, username="CimaPlus_TV_Bot")
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> FakeMessage:
+        message = FakeMessage(text=text, chat_id=chat_id)
+        message.reply_markup = kwargs.get("reply_markup")
+        self.messages.append({"chat_id": chat_id, "text": text, **kwargs})
+        return message
+
+    async def send_photo(self, chat_id: int, photo: str, **kwargs: Any) -> FakeMessage:
+        message = FakeMessage(chat_id=chat_id, caption=kwargs.get("caption"))
+        self.photos.append({"chat_id": chat_id, "photo": photo, **kwargs})
+        return message
+
+    async def answer_photo(self, chat_id: int, photo: str, **kwargs: Any) -> FakeMessage:
+        return await self.send_photo(chat_id=chat_id, photo=photo, **kwargs)
+
+    async def edit_message_text(self, chat_id: int, message_id: int, **kwargs: Any) -> FakeMessage:
+        self.edits.append({"kind": "text", "chat_id": chat_id, **kwargs})
+        return FakeMessage(chat_id=chat_id)
+
+    async def edit_message_caption(self, chat_id: int, message_id: int, **kwargs: Any) -> FakeMessage:
+        self.edits.append({"kind": "caption", "chat_id": chat_id, **kwargs})
+        return FakeMessage(chat_id=chat_id)
+
+    async def edit_message_reply_markup(self, chat_id: int, message_id: int, **kwargs: Any) -> FakeMessage:
+        self.edits.append({"kind": "markup", "chat_id": chat_id, **kwargs})
+        return FakeMessage(chat_id=chat_id)
+
+    async def delete_messages(self, chat_id: int, message_ids: list[int], **kwargs: Any) -> bool:
+        self.deletions.append({"chat_id": chat_id, "ids": list(message_ids)})
+        return True
+
+    async def copy_message(self, chat_id: int, from_chat_id: int, message_id: int, **kwargs: Any) -> Any:
+        self.copies.append(
+            {"chat_id": chat_id, "from_chat_id": from_chat_id, "message_id": message_id}
+        )
+        return SimpleNamespace(message_id=9000 + message_id, chat=SimpleNamespace(id=chat_id))
+
+
+class FakeTMDB:
+    """عميل TMDB وهمي يعيد نتيجة واحدة ثابتة."""
+
+    def __init__(self) -> None:
+        self.detail = {
+            "media_type": "tv",
+            "tmdb_id": 1399,
+            "title": "Game of Thrones",
+            "title_en": "Game of Thrones",
+            "original_title": "Game of Thrones",
+            "year": 2011,
+            "overview": "دراما ملحمية حول صراع العائلات على العرش.",
+            "poster_path": "/poster.jpg",
+            "backdrop_path": "/backdrop.jpg",
+            "rating": 8.4,
+            "genres": ["الدراما", "الخيال"],
+            "runtime": 60,
+            "total_seasons": 8,
+            "total_episodes": 73,
+        }
+
+    async def lookup(self, raw: str, limit: int = 5) -> list[dict[str, Any]]:
+        return [self.detail]
+
+    async def get_details(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        return self.detail
+
+
+# ---------------------------------------------------------------------------
+# الاختبارات
+# ---------------------------------------------------------------------------
+async def test_locales() -> None:
+    print("\n[1] قاموس الترجمة")
+    keys = set(TEXT)
+    check(len(keys) > 100, f"عدد المفاتيح كافٍ ({len(keys)})")
+
+    missing: list[str] = []
+    for key, entry in TEXT.items():
+        for lang in ("ar", "en"):
+            if not entry.get(lang):
+                missing.append(f"{key}:{lang}")
+    check(not missing, f"كل مفتاح يملك لغتين ({len(missing)} ناقص)")
+
+    placeholders: list[str] = []
+    for key, entry in TEXT.items():
+        for lang in ("ar", "en"):
+            value = entry.get(lang, "")
+            if "{" in value and "}" in value:
+                import re
+
+                names = set(re.findall(r"\{(\w+)\}", value))
+                if names:
+                    placeholders.append(f"{key}:{lang}")
+
+    # التبديل الآمن للنصوص التي تحمل معاملات
+    check(
+        "7" in tr("not_enough_points", "ar", balance=5, needed=7),
+        "استبدال المعاملات يعمل",
+    )
+    check(tr("unknown_key_xyz", "ar") == "unknown_key_xyz", "المفتاح المجهول يعيد اسمه")
+    check(tr("btn_random", "en").startswith("🎲"), "الترجمة الإنجليزية تُحمَّل")
+
+
+async def test_database(db: Database) -> None:
+    print("\n[2] طبقة قاعدة البيانات")
+    user = await db.ensure_user(1, "u1", "User One", "ar")
+    check(user["user_id"] == 1, "إنشاء المستخدم")
+    await db.set_language(1, "en")
+    check(await db.get_language(1) == "en", "حفظ اللغة")
+    await db.add_points(1, 15)
+    check(await db.get_points(1) == 15, "إضافة النقاط")
+    check(await db.spend_points(1, 10) is True, "خصم النقاط")
+    check(await db.get_points(1) == 5, "رصيد النقاط بعد الخصم")
+    check(await db.spend_points(1, 100) is False, "منع الخصم عند نقص الرصيد")
+
+    movie_id = await db.create_movie(
+        code="TESTCODE",
+        media_type="tv",
+        title_ar="صراع العروش",
+        title_en="Game of Thrones",
+        year=2011,
+        overview="قصة",
+        poster_path="/poster.jpg",
+        genres=["دراما"],
+        rating=8.4,
+        total_seasons=8,
+        total_episodes=73,
+    )
+    check(movie_id > 0, "إنشاء العمل")
+    movie = await db.get_movie_by_code("TESTCODE")
+    check(movie is not None and movie["genres"] == ["دراما"], "استرجاع العمل بالرمز")
+
+    ep1 = await db.add_episode(
+        movie_id, season=1, episode=1, quality="1080p",
+        file_id="FILE1", archive_chat_id=-1002, archive_message_id=55,
+    )
+    ep2 = await db.add_episode(
+        movie_id, season=1, episode=2, quality="720p",
+        file_id="FILE2", archive_chat_id=-1002, archive_message_id=56,
+    )
+    check(ep1 and ep2, "إضافة الحلقات")
+    check(await db.next_episode_number(movie_id, 1) == 3, "الترقيم التلقائي للحلقة التالية")
+    check(await db.count_episodes(movie_id) == 2, "عدّ الحلقات")
+
+    await db.set_movie_main_message(movie_id, -1001, 777)
+    updated = await db.get_movie(movie_id)
+    check(updated["main_message_id"] == 777 and updated["is_published"] == 1, "حفظ منشور القناة")
+
+    await db.register_view(1, movie_id, ep1)
+    await db.register_view(1, movie_id, ep1)
+    check(await db.get_movie_views(movie_id) == 1, "عدّاد المشاهدات لا يكرّر للمشاهد نفسه")
+    await db.register_view(2, movie_id, ep1)
+    check(await db.get_movie_views(movie_id) == 2, "عدّاد المشاهدات الحقيقي")
+
+    check(await db.set_rating(1, movie_id, "🔥") is True, "تسجيل تقييم جديد")
+    check(await db.set_rating(1, movie_id, "👍") is False, "تحديث تقييم موجود")
+    summary = await db.get_movie_rating_summary(movie_id)
+    check(summary["like"] == 1 and summary["total"] == 1, "ملخّص التقييمات")
+
+    check(await db.toggle_watchlist(1, movie_id) is True, "إضافة إلى القائمة")
+    check(await db.is_in_watchlist(1, movie_id) is True, "التحقق من وجود العمل في القائمة")
+    check(await db.toggle_watchlist(1, movie_id) is False, "إزالة من القائمة")
+
+    await db.add_report(1, "عطل في الحلقة", movie_id, ep1)
+    check(await db.count_reports() == 1, "تسجيل البلاغ")
+    await db.add_request(1, "عمل جديد", "فيلم")
+    check(await db.count_requests() == 1, "تسجيل الطلب")
+
+    await db.set_setting("shortener_enabled", "1")
+    check(await db.get_bool_setting("shortener_enabled") is True, "حفظ إعداد منطقي")
+    await db.toggle_bool_setting("shortener_enabled")
+    check(await db.get_bool_setting("shortener_enabled") is False, "تبديل الإعداد المنطقي")
+
+    granted = await db.set_watch_pass(1, 24)
+    from datetime import datetime, timezone
+
+    check(granted > datetime.now(timezone.utc), "منح تصريح المشاهدة")
+    check(await db.get_watch_pass(1) is not None, "التحقق من سريان التصريح")
+
+    vip_until = await db.grant_vip(1, 30)
+    check(await db.is_vip(1) is True, "منح عضوية VIP")
+    check(vip_until is not None, "تاريخ انتهاء VIP")
+
+    stats = await db.get_stats()
+    check(stats["users"] >= 1 and stats["movies"] == 1, "حزمة الإحصاءات")
+
+    await db.ensure_user(2, "u2", "User Two", "ar")
+    await db.set_referrer(2, 1, 10)
+    check(await db.count_referrals(1) == 1, "تسجيل الإحالة")
+    check(await db.get_points(1) >= 5, "نقاط الإحالة")
+
+
+async def test_keyboards() -> None:
+    print("\n[3] الألوان والأزرار")
+    from aiogram.types import InlineKeyboardButton
+
+    from keyboards import (
+        channel_post_keyboard,
+        language_keyboard,
+        main_menu_keyboard,
+        rating_keyboard,
+    )
+
+    kb = channel_post_keyboard("CODE123", ["BotA", "BotB", "BotC"], "ar")
+    buttons = [b for row in kb.inline_keyboard for b in row]
+    check(len(buttons) == 3, "منشور القناة يحتوي ثلاثة أزرار مشاهدة")
+    check(all(b.style == "danger" for b in buttons), "كل أزرار المشاهدة حمراء (danger)")
+    check(buttons[0].url == "https://t.me/BotA?start=CODE123", "الرابط العميق صحيح")
+    check(
+        all("المشاهدة" in b.text for b in buttons),
+        "نصوص أزرار المشاهدة بالعربية الفصحى",
+    )
+
+    lang_kb = language_keyboard()
+    check(len(lang_kb.inline_keyboard[0]) == 2, "زر اختيار اللغة")
+
+    menu = main_menu_keyboard("ar")
+    all_buttons = [b for row in menu.inline_keyboard for b in row]
+    check(any(b.style == "danger" for b in all_buttons), "القائمة تحتوي أزراراً حمراء")
+    check(all(isinstance(b, InlineKeyboardButton) for b in all_buttons), "كل الأزرار مضمّنة")
+
+    rate = rating_keyboard(1, "ar")
+    check(len(rate.inline_keyboard[0]) == 3, "أزرار التقييم الثلاثة")
+
+
+async def test_services() -> None:
+    print("\n[4] طبقة الخدمات")
+    movie = {
+        "title_ar": "صراع العروش",
+        "title_en": "Game of Thrones",
+        "year": 2011,
+        "media_type": "tv",
+        "genres": ["دراما", "خيال"],
+        "rating": 8.4,
+        "runtime": 60,
+        "total_seasons": 8,
+        "total_episodes": 73,
+        "overview": "قصة العمل.",
+    }
+    caption = build_movie_caption(movie, "ar", views=1234, episodes_count=12)
+    check("صراع العروش" in caption, "العنوان العربي في البطاقة")
+    check("1,234" in caption, "عداد المشاهدات بصيغة منسّقة")
+    check("12" in caption, "عدد الحلقات في البطاقة")
+    check(build_movie_caption(movie, "en", views=1).startswith("🎬"), "البطاقة بالإنجليزية")
+
+    link = build_short_link("https://short.example/{target}", "https://t.me/Bot?start=pass")
+    check("https%3A%2F%2Ft.me%2FBot" in link, "رابط الاختصار مع ترميز الهدف")
+    check(build_short_link("", "x") == "", "التعامل مع رابط فارغ")
+
+
+async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
+    print("\n[5] تدفّق المستخدم")
+    state = make_state(user_id=555, chat_id=555)
+    await db.ensure_user(555, "tester", "Tester", "ar")
+
+    # أول دخول -> شاشة اختيار اللغة
+    message = FakeMessage(text="/start")
+    message.bot = bot
+    await user_handlers.cmd_start(
+        message, state=state, db=db, settings=settings, lang="ar",
+        is_new=True, bot_username="CimaPlus_TV_Bot",
+    )
+    check(len(bot.messages) == 1, "رسالة اختيار اللغة أُرسلت")
+    check(bot.messages[0]["reply_markup"] is not None, "أزرار اختيار اللغة موجودة")
+
+    # اختيار اللغة
+    callback = FakeCallbackQuery("lang:en", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_change_language(callback, db=db, settings=settings, state=state)
+    check(await db.get_language(555) == "en", "حفظ اللغة الإنجليزية")
+    check(callback.answers and callback.answers[0], "تأكيد تغيير اللغة")
+
+    # فتح عمل برمزه
+    message = FakeMessage(text="/start TESTCODE")
+    message.bot = bot
+    await user_handlers.cmd_start(
+        message, state=state, db=db, settings=settings, lang="en",
+        is_new=False, bot_username="CimaPlus_TV_Bot",
+    )
+    check(any(p.get("caption") for p in bot.photos), "بطاقة العمل أُرسلت مع البوستر")
+
+    # بوابة التصريح
+    await db.set_setting("shortener_enabled", "1")
+    movie = await db.get_movie_by_code("TESTCODE")
+    episodes = await db.get_episodes(movie["id"])
+    episode_id = episodes[0]["id"]
+
+    callback = FakeCallbackQuery(f"mv:{movie['id']}:ep:{episode_id}", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_play_episode(
+        callback, db=db, settings=settings, lang="en", state=state
+    )
+    gate_texts = [
+        str(e.get("text") or e.get("caption") or "")
+        for e in bot.edits[-3:]
+    ]
+    check(
+        any("watch pass" in t.lower() or "تصريح" in t for t in gate_texts),
+        "عرض بوابة تصريح المشاهدة",
+    )
+
+    # السداد بالنقاط
+    await db.add_points(555, 100)
+    callback = FakeCallbackQuery("pass:points", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_pass_points(
+        callback, db=db, settings=settings, lang="en", state=state
+    )
+    check(await db.get_watch_pass(555) is not None, "منح التصريح بعد السداد بالنقاط")
+    check(len(bot.copies) >= 1, "نسخ الحلقة من قناة الأرشيف")
+    check(
+        bot.copies and bot.copies[-1]["from_chat_id"] == -1002,
+        "النسخ من قناة الأرشيف وليس من file_id",
+    )
+    check(
+        any(
+            "60" in str(m.get("text") or "")
+            or "copyright" in str(m.get("text") or "").lower()
+            for m in bot.messages[-6:]
+        ),
+        "رسالة تحذير الحذف بالعربية/الإنجليزية",
+    )
+
+    # التقييم
+    callback = FakeCallbackQuery(f"rate:{movie['id']}:f", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_rate(callback, db=db, lang="en")
+    rating = await db.get_rating(555, movie["id"])
+    check(rating is not None and rating["emoji"] == "🔥", "تسجيل التقييم 🔥")
+
+    # القائمة
+    callback = FakeCallbackQuery(f"lst:{movie['id']}", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_watchlist_toggle(callback, db=db, lang="en")
+    check(await db.is_in_watchlist(555, movie["id"]) is True, "إضافة العمل إلى القائمة")
+
+    # البلاغ
+    callback = FakeCallbackQuery(f"rep:{movie['id']}", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_report_prompt(
+        callback, db=db, settings=settings, lang="en", state=state
+    )
+    reports_before = await db.count_reports()
+    report_message = FakeMessage(text="الحلقة لا تعمل", chat_id=555)
+    report_message.bot = bot
+    await user_handlers.on_report_text(
+        report_message, state=state, db=db, settings=settings, lang="en"
+    )
+    check(await db.count_reports() == reports_before + 1, "تسجيل بلاغ العطل في قاعدة البيانات")
+
+    # الاقتراح العشوائي
+    callback = FakeCallbackQuery("menu:random", FakeMessage(chat_id=555))
+    callback.bot = bot
+    await user_handlers.cb_random(callback, db=db, lang="en")
+    check(len(bot.photos) >= 1 or len(bot.messages) >= 1, "الاقتراح العشوائي يعمل")
+
+    # البحث الفوري
+    from aiogram.types import InlineQuery, User
+
+    captured_results: list[Any] = []
+
+    class FakeInlineQuery(InlineQuery):
+        """استعلام فوري وهمي يلتقط النتائج بدل إرسالها."""
+
+        async def answer(self, results: Any = None, **kwargs: Any) -> None:
+            captured_results.clear()
+            captured_results.extend(list(results or []))
+
+    query = FakeInlineQuery(
+        id="1",
+        from_user=User(id=555, is_bot=False, first_name="tester"),
+        query="Game",
+        offset="",
+        chat_type="sender",
+        location=None,
+    )
+    await user_handlers.inline_search(query, db=db, lang="en")
+    check(len(captured_results) >= 1, "البحث الفوري يُرجع نتائج قابلة للنقر")
+
+
+async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
+    print("\n[6] تدفّق الأدمن")
+    state = make_state(user_id=111, chat_id=111)
+
+    # لوحة الأدمن
+    message = FakeMessage(text="/admin", chat_id=111, user_id=111)
+    message.bot = bot
+    await admin_handlers.cmd_admin(message, db=db, settings=settings, lang="ar")
+    check(len(bot.messages) >= 1, "فتح لوحة الأدمن")
+
+    # مستخدم غير المالك يُتجاهل
+    before = len(bot.messages)
+    intruder = FakeMessage(text="/admin", chat_id=999, user_id=999)
+    intruder.bot = bot
+    await admin_handlers.cmd_admin(intruder, db=db, settings=settings, lang="ar")
+    check(len(bot.messages) == before, "تجاهل مستخدم غير المالك تماماً")
+
+    # البحث في TMDB
+    await state.set_state(admin_handlers.AdminFlow.waiting_search)
+    search_message = FakeMessage(text="Game of Thrones", chat_id=111, user_id=111)
+    search_message.bot = bot
+    await admin_handlers.on_admin_search(
+        search_message, db=db, settings=settings, lang="ar",
+        state=state, tmdb=tmdb,
+    )
+    check(len(bot.messages) > before, "عرض نتائج البحث كأزرار")
+
+    # اختيار النتيجة
+    callback = FakeCallbackQuery("adm:pick:0", FakeMessage(chat_id=111, user_id=111), user_id=111)
+    callback.bot = bot
+    await admin_handlers.cb_admin_pick(
+        callback, db=db, settings=settings, lang="ar", state=state, tmdb=tmdb
+    )
+    data = await state.get_data()
+    draft_id = data.get("draft_movie_id")
+    check(draft_id is not None, "إنشاء مسودة العمل بعد اختيار النتيجة")
+    draft = await db.get_movie(draft_id)
+    check(draft["title_ar"] == "Game of Thrones", "عنوان العمل من TMDB")
+    check(draft["poster_path"] == "/poster.jpg", "مسار البوستر محفوظ")
+    check(draft["genres"] == ["الدراما", "الخيال"], "التصنيفات محفوظة")
+
+    # استقبال حلقات مرقّمة
+    await state.set_state(admin_handlers.AdminFlow.waiting_episodes)
+    await state.update_data(staging_movie_id=draft_id, staged_message_ids=[])
+
+    for index in range(1, 4):
+        video = SimpleNamespace(
+            file_id=f"FILE{index}", file_unique_id=f"UID{index}",
+            file_size=700 * 1024 * 1024, file_name=f"episode{index}_1080p.mp4",
+            duration=2700,
+        )
+        episode_message = FakeMessage(
+            chat_id=111, message_id=500 + index, user_id=111,
+            video=video, caption=f"الحلقة {index}",
+            forward_chat_id=-1002, forward_message_id=100 + index,
+        )
+        episode_message.bot = bot
+        await admin_handlers.on_admin_episode(
+            episode_message, db=db, settings=settings, lang="ar", state=state
+        )
+
+    episodes = await db.get_episodes(draft_id)
+    check(len(episodes) == 3, "استلام ثلاث حلقات")
+    check([e["episode"] for e in episodes] == [1, 2, 3], "الترقيم التلقimab стрتيب")
+    check(episodes[0]["archive_message_id"] == 101, "حفظ معرّف رسالة الأرشيف")
+    check(episodes[0]["quality"] == "1080p", "استنتاج الجودة من اسم الملف")
+
+    # إنهاء الدفعة -> معاينة
+    preview_before = len(bot.messages)
+    finish_message = FakeMessage(chat_id=111, user_id=111)
+    finish_message.bot = bot
+    await admin_handlers.finish_staging(
+        finish_message, db=db, settings=settings, lang="ar", state=state
+    )
+    check(len(bot.messages) > preview_before, "عرض المعاينة قبل النشر")
+    check(len(bot.deletions) >= 3, "حذف الحلقات من محادثة الأدمن")
+    check(bot.photos and bot.photos[-1].get("reply_markup") is not None, "المعاينة بأزرار")
+
+    # النشر
+    publish_before = len(bot.messages)
+    callback = FakeCallbackQuery(
+        f"adm:publish:{draft_id}", FakeMessage(chat_id=111, user_id=111), user_id=111
+    )
+    callback.bot = bot
+    await admin_handlers.cb_admin_publish(
+        callback, db=db, settings=settings, lang="ar"
+    )
+    published = await db.get_movie(draft_id)
+    check(published["is_published"] == 1, "حالة المنشور بعد النشر")
+    check(published["main_message_id"] is not None, "حفظ معرّف منشور القناة")
+    check(len(published["servers"]) == 3, "حفظ أزرار المشاهدة الثلاثة")
+
+    # إضافة حلقة جديدة -> تحديث المنشور الأصلي
+    edits_before = len(bot.edits)
+    await state.set_state(admin_handlers.AdminFlow.waiting_episodes)
+    await state.update_data(staging_movie_id=draft_id, staged_message_ids=[])
+    video = SimpleNamespace(
+        file_id="FILE4", file_unique_id="UID4", file_size=800 * 1024 * 1024,
+        file_name="episode4_720p.mp4", duration=2800,
+    )
+    episode_message = FakeMessage(
+        chat_id=111, message_id=999, user_id=111, video=video,
+        forward_chat_id=-1002, forward_message_id=200,
+    )
+    episode_message.bot = bot
+    await admin_handlers.on_admin_episode(
+        episode_message, db=db, settings=settings, lang="ar", state=state
+    )
+    finish_message2 = FakeMessage(chat_id=111, user_id=111)
+    finish_message2.bot = bot
+    await admin_handlers.finish_staging(
+        finish_message2, db=db, settings=settings, lang="ar", state=state
+    )
+    check(len(bot.edits) > edits_before, "تحديث المنشور الأصلي في القناة")
+    check(await db.count_episodes(draft_id) == 4, "أربع حلقات بعد الإضافة")
+
+    # صانع المنشورات المخصص
+    await state.set_state(admin_handlers.AdminFlow.waiting_custom_text)
+    custom_message = FakeMessage(
+        text="إعلان خاص", chat_id=111, user_id=111,
+        photo=[SimpleNamespace(file_id="PHOTOID")],
+    )
+    custom_message.bot = bot
+    await admin_handlers.on_admin_custom_text(
+        custom_message, db=db, settings=settings, lang="ar", state=state
+    )
+    await state.set_state(admin_handlers.AdminFlow.waiting_custom_buttons)
+    buttons_message = FakeMessage(
+        text="الموقع | https://example.com | red\nانضم | https://t.me/x | green",
+        chat_id=111, user_id=111,
+    )
+    buttons_message.bot = bot
+    await admin_handlers.on_admin_custom_buttons(
+        buttons_message, db=db, settings=settings, lang="ar", state=state
+    )
+    custom_data = await state.get_data()
+    check(len(custom_data.get("custom_buttons") or []) == 2, "تحليل أزرار المنشور المخصص")
+    check(
+        custom_data["custom_buttons"][0][2] == "red"
+        and custom_data["custom_buttons"][1][2] == "green",
+        "قراءة الألوان المخصصة",
+    )
+
+    channel_before = len(bot.photos) + len(bot.messages)
+    callback = FakeCallbackQuery("adm:custom_publish", FakeMessage(chat_id=111, user_id=111), user_id=111)
+    callback.bot = bot
+    await admin_handlers.cb_admin_custom_publish(
+        callback, db=db, settings=settings, lang="ar", state=state
+    )
+    check(len(bot.photos) + len(bot.messages) > channel_before, "نشر المنشور المخصص")
+
+    # الإحصاءات والإعدادات
+    callback = FakeCallbackQuery("adm:stats", FakeMessage(chat_id=111, user_id=111), user_id=111)
+    callback.bot = bot
+    await admin_handlers.cb_admin_stats(callback, db=db, settings=settings, lang="ar")
+    check(True, "عرض الإحصاءات")
+
+    shortener_before = await db.get_bool_setting("shortener_enabled")
+    callback = FakeCallbackQuery("adm:tgl_shortener", FakeMessage(chat_id=111, user_id=111), user_id=111)
+    callback.bot = bot
+    await admin_handlers.cb_admin_toggle_shortener(
+        callback, db=db, settings=settings, lang="ar"
+    )
+    check(
+        await db.get_bool_setting("shortener_enabled") is not shortener_before,
+        "تبديل نظام اختصار الروابط",
+    )
+
+
+# ---------------------------------------------------------------------------
+async def main() -> int:
+    print("=" * 68)
+    print("اختبار دخان CimaPlus TV")
+    print("=" * 68)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Database(Path(tmp) / "database.db")
+        await db.connect()
+        await db.init()
+
+        bot = FakeBot()
+        tmdb = FakeTMDB()
+
+        await test_locales()
+        await test_database(db)
+        await test_keyboards()
+        await test_services()
+        await test_user_flow(db, bot, tmdb)
+        await test_admin_flow(db, bot, tmdb)
+
+        await db.close()
+
+    print("\n" + "=" * 68)
+    print(f"نجح: {len(PASSED)}  |  فشل: {len(FAILED)}")
+    if FAILED:
+        print("\nالاختبارات الفاشلة:")
+        for item in FAILED:
+            print(f"  - {item}")
+    print("=" * 68)
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

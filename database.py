@@ -1,0 +1,1021 @@
+"""
+database.py — طبقة الوصول إلى البيانات (Data Access Layer)
+==========================================================
+مسؤوليات الوحدة:
+
+    * إنشاء الجداول والفهارس (DDL) إن لم تكن موجودة.
+    * كل عمليات القراءة والكتابة في placeholders آمنة (لا دمج نصوص SQL).
+    * وضع WAL + busy timeout حتى تعمل البوتات الثلاثة على الملف نفسه بأمان.
+    * لا تحتوي هذه الوحدة أي منطق تيليجرام؛ تُعيد قيماً جاهزة للاستخدام.
+
+مخطط البيانات باختصار:
+
+    users     : المستخدمون، اللغة، النقاط، VIP، تصريح المشاهدة، الإحالة
+    movies    : الأعمال (فيلم/مسلسل) وبياناتها من TMDB ومعرّف منشور القناة
+    episodes  : الحلقات (file_id + معرّف رسالة قناة الأرشيف + الترقيم)
+    ratings   : تقييمات المستخدمين (🔥 / 👍 / 👎)
+    watchlist : قوائم المستخدمين
+    view_log  : سجل المشاهدات الفريدة (لعداد المشاهدات الحقيقي)
+    reports   : بلاغات الأعطال
+    requests  : طلبات الأعمال
+    settings  : إعدادات عامة قابلة للتبديل من لوحة الأدمن
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+import aiosqlite
+
+# ---------------------------------------------------------------------------
+# أدوات مساعدة للوقت
+# ---------------------------------------------------------------------------
+def utcnow() -> datetime:
+    """اللحظة الحالية بتوقيت UTC بدونnaive timezone."""
+    return datetime.now(timezone.utc)
+
+
+def to_iso(value: datetime | None) -> str | None:
+    """تحويل كائن datetime إلى نص ISO8601 قابل للتخزين والمقارنة نصياً."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def from_iso(value: str | None) -> datetime | None:
+    """تحويل نص ISO8601 مخزَّن إلى datetime (يعيد None عند الفشل)."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def hours_from_now(hours: int) -> datetime:
+    """لحظة بعد عدد محدد من الساعات."""
+    return utcnow() + timedelta(hours=hours)
+
+
+# ---------------------------------------------------------------------------
+# مخطط قاعدة البيانات
+# ---------------------------------------------------------------------------
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id           INTEGER PRIMARY KEY,
+    username          TEXT,
+    full_name         TEXT,
+    language          TEXT    NOT NULL DEFAULT 'ar',
+    points            INTEGER NOT NULL DEFAULT 0,
+    is_vip            INTEGER NOT NULL DEFAULT 0,
+    vip_until         TEXT,
+    referrer_id       INTEGER,
+    watch_pass_until  TEXT,
+    link_used_at      TEXT,
+    watch_count       INTEGER NOT NULL DEFAULT 0,
+    last_movie_id     INTEGER,
+    last_episode_id   INTEGER,
+    is_banned         INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS movies (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    code              TEXT    NOT NULL UNIQUE,
+    tmdb_id           INTEGER,
+    media_type        TEXT    NOT NULL DEFAULT 'movie',
+    title_ar          TEXT    NOT NULL,
+    title_en          TEXT,
+    year              INTEGER,
+    overview          TEXT    NOT NULL DEFAULT '',
+    poster_path       TEXT,
+    backdrop_path     TEXT,
+    rating            REAL    NOT NULL DEFAULT 0,
+    genres            TEXT    NOT NULL DEFAULT '[]',
+    runtime           INTEGER,
+    total_seasons     INTEGER NOT NULL DEFAULT 0,
+    total_episodes    INTEGER NOT NULL DEFAULT 0,
+    view_count        INTEGER NOT NULL DEFAULT 0,
+    servers           TEXT    NOT NULL DEFAULT '[]',
+    custom_caption    TEXT,
+    main_chat_id      INTEGER,
+    main_message_id   INTEGER,
+    is_published      INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episodes (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id          INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    season            INTEGER NOT NULL DEFAULT 1,
+    episode           INTEGER NOT NULL DEFAULT 0,
+    title             TEXT,
+    quality           TEXT    NOT NULL DEFAULT '720p',
+    file_id           TEXT,
+    file_unique_id    TEXT,
+    archive_chat_id   INTEGER,
+    archive_message_id INTEGER,
+    size_mb           REAL    NOT NULL DEFAULT 0,
+    duration          INTEGER,
+    views             INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ratings (
+    user_id           INTEGER NOT NULL,
+    movie_id          INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    emoji             TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL,
+    PRIMARY KEY (user_id, movie_id)
+);
+
+CREATE TABLE IF NOT EXISTS watchlist (
+    user_id           INTEGER NOT NULL,
+    movie_id          INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    created_at        TEXT    NOT NULL,
+    PRIMARY KEY (user_id, movie_id)
+);
+
+CREATE TABLE IF NOT EXISTS view_log (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL,
+    movie_id          INTEGER NOT NULL,
+    episode_id        INTEGER,
+    created_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL,
+    movie_id          INTEGER,
+    episode_id        INTEGER,
+    text              TEXT    NOT NULL,
+    status            TEXT    NOT NULL DEFAULT 'open',
+    created_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS requests (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL,
+    text              TEXT    NOT NULL,
+    category          TEXT    NOT NULL DEFAULT 'عام',
+    status            TEXT    NOT NULL DEFAULT 'open',
+    created_at        TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key               TEXT PRIMARY KEY,
+    value             TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_movie   ON episodes(movie_id, season, episode);
+CREATE INDEX IF NOT EXISTS idx_view_log_movie   ON view_log(movie_id);
+CREATE INDEX IF NOT EXISTS idx_view_log_user   ON view_log(user_id, movie_id);
+CREATE INDEX IF NOT EXISTS idx_ratings_movie   ON ratings(movie_id);
+CREATE INDEX IF NOT EXISTS idx_reports_status  ON reports(status);
+CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
+"""
+
+
+# ---------------------------------------------------------------------------
+# صنف قاعدة البيانات
+# ---------------------------------------------------------------------------
+class Database:
+    """
+    غلاف (Wrapper) حول SQLite غير متزامنة عبر aiosqlite.
+
+    تُنشَئ النسخة في main.py وتُمرَّر إلى المعالجات عبر الـ Middleware.
+    """
+
+    def __init__(self, path: Path | str) -> None:
+        self.path: Path = Path(path)
+        self._conn: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------
+    # إدارة الاتصال
+    # ------------------------------------------------------------------
+    async def connect(self) -> None:
+        """فتح الاتصال وضبط إعدادات الأداء والتوافق مع تعدد البوتات."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self.path, isolation_level=None)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
+        await self._conn.execute("PRAGMA busy_timeout=10000")
+        await self._conn.execute("PRAGMA foreign_keys=ON")
+
+    async def close(self) -> None:
+        """إغلاق الاتصال بأمان."""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def init(self) -> None:
+        """إنشاء الجداول والفهارس إن لم تكن موجودة."""
+        await self._conn.executescript(SCHEMA)
+
+    # ------------------------------------------------------------------
+    # أدوات تنفيذ داخلية
+    # ------------------------------------------------------------------
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("قاعدة البيانات غير متصلة. استدعِ connect() أولاً.")
+        return self._conn
+
+    async def _fetch_one(self, query: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
+        async with self._lock:
+            async with self.conn.execute(query, tuple(params)) as cursor:
+                row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def _fetch_all(self, query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        async with self._lock:
+            async with self.conn.execute(query, tuple(params)) as cursor:
+                rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def _execute(self, query: str, params: Sequence[Any] = ()) -> int:
+        """تنفيذ أمر كتابة وإرجاع عدد الصفوف المتأثرة."""
+        async with self._lock:
+            cursor = await self.conn.execute(query, tuple(params))
+            await self.conn.commit()
+            return cursor.rowcount
+
+    async def _insert(self, query: str, params: Sequence[Any] = ()) -> int:
+        """تنفيذ أمر إدراج وإرجاع المعرّف الجديد."""
+        async with self._lock:
+            cursor = await self.conn.execute(query, tuple(params))
+            await self.conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    # ==================================================================
+    # المستخدمون
+    # ==================================================================
+    async def ensure_user(
+        self,
+        user_id: int,
+        username: str | None = None,
+        full_name: str | None = None,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        إنشاء سجل المستخدم إن لم يكن موجوداً، وتحديث الاسم والم.Username.
+        تُعيد بيانات المستخدم دائماً.
+        """
+        now = to_iso(utcnow())
+        existing = await self.get_user(user_id)
+        if existing is None:
+            await self._insert(
+                """
+                INSERT INTO users (user_id, username, full_name, language,
+                                   points, is_vip, watch_count, is_banned,
+                                   created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+                """,
+                (user_id, username, full_name, language or "ar", now, now),
+            )
+        else:
+            await self._execute(
+                """
+                UPDATE users
+                   SET username = ?, full_name = ?, updated_at = ?
+                 WHERE user_id = ?
+                """,
+                (username, full_name, now, user_id),
+            )
+        user = await self.get_user(user_id)
+        assert user is not None
+        return user
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        return await self._fetch_one("SELECT * FROM users WHERE user_id = ?", (user_id,))
+
+    async def get_language(self, user_id: int) -> str:
+        """لغة المستخدم، مع الافتراضي "ar"."""
+        row = await self._fetch_one("SELECT language FROM users WHERE user_id = ?", (user_id,))
+        if not row or not row.get("language"):
+            return "ar"
+        return row["language"]
+
+    async def set_language(self, user_id: int, language: str) -> None:
+        await self._execute(
+            "UPDATE users SET language = ?, updated_at = ? WHERE user_id = ?",
+            (language, to_iso(utcnow()), user_id),
+        )
+
+    async def add_points(self, user_id: int, amount: int) -> int:
+        """إضافة نقاط إلى الرصيد وإرجاع الرصيد الجديد."""
+        if amount == 0:
+            row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
+            return int(row["points"]) if row else 0
+        await self._execute(
+            "UPDATE users SET points = MAX(0, points + ?), updated_at = ? WHERE user_id = ?",
+            (amount, to_iso(utcnow()), user_id),
+        )
+        row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
+        return int(row["points"]) if row else 0
+
+    async def spend_points(self, user_id: int, amount: int) -> bool:
+        """إنقاص النقاط إن كان الرصيد كافياً؛ يعيد True عند النجاح."""
+        row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
+        if not row or int(row["points"]) < amount:
+            return False
+        await self._execute(
+            "UPDATE users SET points = points - ?, updated_at = ? WHERE user_id = ?",
+            (amount, to_iso(utcnow()), user_id),
+        )
+        return True
+
+    async def get_points(self, user_id: int) -> int:
+        row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
+        return int(row["points"]) if row else 0
+
+    async def set_watch_pass(self, user_id: int, hours: int) -> datetime:
+        """منح تصريح مشاهدة لمدة محددة وإرجاع تاريخ الانتهاء."""
+        until = hours_from_now(hours)
+        await self._execute(
+            "UPDATE users SET watch_pass_until = ?, updated_at = ? WHERE user_id = ?",
+            (to_iso(until), to_iso(utcnow()), user_id),
+        )
+        return until
+
+    async def get_watch_pass(self, user_id: int) -> datetime | None:
+        """تاريخ انتهاء التصريح، أو None إن لم يكن هناك تصريح سارٍ."""
+        row = await self._fetch_one("SELECT watch_pass_until FROM users WHERE user_id = ?", (user_id,))
+        if not row:
+            return None
+        until = from_iso(row.get("watch_pass_until"))
+        if until and until > utcnow():
+            return until
+        return None
+
+    async def clear_watch_pass(self, user_id: int) -> None:
+        await self._execute(
+            "UPDATE users SET watch_pass_until = NULL, updated_at = ? WHERE user_id = ?",
+            (to_iso(utcnow()), user_id),
+        )
+
+    async def set_link_used(self, user_id: int) -> datetime:
+        """تسجيل وقت فتح رابط الاختصار (يُستخدم لتحديد استحقاق التصريح)."""
+        now = utcnow()
+        await self._execute(
+            "UPDATE users SET link_used_at = ?, updated_at = ? WHERE user_id = ?",
+            (to_iso(now), to_iso(now), user_id),
+        )
+        return now
+
+    async def get_link_used(self, user_id: int) -> datetime | None:
+        row = await self._fetch_one("SELECT link_used_at FROM users WHERE user_id = ?", (user_id,))
+        return from_iso(row.get("link_used_at")) if row else None
+
+    async def grant_vip(self, user_id: int, days: int) -> datetime:
+        """منح أو تجديد عضوية VIP وإرجاع تاريخ الانتهاء."""
+        current = await self.get_vip_until(user_id)
+        base = current if (current and current > utcnow()) else utcnow()
+        until = base + timedelta(days=max(1, days))
+        await self._execute(
+            "UPDATE users SET is_vip = 1, vip_until = ?, updated_at = ? WHERE user_id = ?",
+            (to_iso(until), to_iso(utcnow()), user_id),
+        )
+        return until
+
+    async def get_vip_until(self, user_id: int) -> datetime | None:
+        row = await self._fetch_one("SELECT vip_until FROM users WHERE user_id = ?", (user_id,))
+        if not row:
+            return None
+        until = from_iso(row.get("vip_until"))
+        return until if until and until > utcnow() else None
+
+    async def is_vip(self, user_id: int) -> bool:
+        return await self.get_vip_until(user_id) is not None
+
+    async def set_referrer(self, user_id: int, referrer_id: int, points: int) -> int:
+        """
+        ربط المستخدم بالمُحيل وتسجيل النقاط المستحقة للمُحيل.
+
+        تعيد عدد النقاط التي مُنحت للمُحيل (0 إذا كان الربط غير صالح).
+        """
+        if not referrer_id or referrer_id == user_id:
+            return 0
+        referrer = await self.get_user(referrer_id)
+        if referrer is None:
+            return 0
+        current = await self.get_user(user_id)
+        if current and current.get("referrer_id"):
+            return 0  # لا تُحتسب الإحالة مرتين
+        now = to_iso(utcnow())
+        await self._execute(
+            """
+            INSERT INTO users (user_id, referrer_id, language, points, is_vip,
+                               watch_count, is_banned, created_at, updated_at)
+            VALUES (?, ?, 'ar', 0, 0, 0, 0, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE
+               SET referrer_id = excluded.referrer_id,
+                   updated_at = excluded.updated_at
+            """,
+            (user_id, referrer_id, now, now),
+        )
+        return await self.add_points(referrer_id, points)
+
+    async def count_referrals(self, user_id: int) -> int:
+        row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM users WHERE referrer_id = ?", (user_id,)
+        )
+        return int(row["total"]) if row else 0
+
+    async def increment_watch_count(self, user_id: int) -> int:
+        """زيادة عدّاد مشاهدات المستخدم (أساس نظام الرتب)."""
+        await self._execute(
+            "UPDATE users SET watch_count = watch_count + 1, updated_at = ? WHERE user_id = ?",
+            (to_iso(utcnow()), user_id),
+        )
+        row = await self._fetch_one("SELECT watch_count FROM users WHERE user_id = ?", (user_id,))
+        return int(row["watch_count"]) if row else 0
+
+    async def get_watch_count(self, user_id: int) -> int:
+        row = await self._fetch_one("SELECT watch_count FROM users WHERE user_id = ?", (user_id,))
+        return int(row["watch_count"]) if row else 0
+
+    async def set_last_watched(self, user_id: int, movie_id: int, episode_id: int | None) -> None:
+        """حفظ آخر حلقة شاهدها المستخدم (خاصية «أكمل المشاهدة»)."""
+        await self._execute(
+            "UPDATE users SET last_movie_id = ?, last_episode_id = ?, updated_at = ? WHERE user_id = ?",
+            (movie_id, episode_id, to_iso(utcnow()), user_id),
+        )
+
+    async def get_last_watched(self, user_id: int) -> dict[str, Any] | None:
+        """آخر مشاهدة للمستخدم مع بيانات العمل والحلقة."""
+        return await self._fetch_one(
+            """
+            SELECT u.last_movie_id, u.last_episode_id,
+                   m.title_ar, m.title_en, m.code, m.poster_path, m.media_type,
+                   e.season, e.episode, e.quality, e.title AS episode_title
+              FROM users u
+              LEFT JOIN movies   m ON m.id = u.last_movie_id
+              LEFT JOIN episodes e ON e.id = u.last_episode_id
+             WHERE u.user_id = ?
+            """,
+            (user_id,),
+        )
+
+    async def set_banned(self, user_id: int, banned: bool) -> None:
+        await self._execute(
+            "UPDATE users SET is_banned = ?, updated_at = ? WHERE user_id = ?",
+            (1 if banned else 0, to_iso(utcnow()), user_id),
+        )
+
+    async def is_banned(self, user_id: int) -> bool:
+        row = await self._fetch_one("SELECT is_banned FROM users WHERE user_id = ?", (user_id,))
+        return bool(row and row.get("is_banned"))
+
+    # ==================================================================
+    # الأعمال (أفلام ومسلسلات)
+    # ==================================================================
+    async def create_movie(
+        self,
+        *,
+        code: str,
+        media_type: str,
+        title_ar: str,
+        title_en: str | None = None,
+        year: int | None = None,
+        overview: str = "",
+        poster_path: str | None = None,
+        backdrop_path: str | None = None,
+        rating: float = 0.0,
+        genres: Iterable[str] = (),
+        runtime: int | None = None,
+        total_seasons: int = 0,
+        total_episodes: int = 0,
+        tmdb_id: int | None = None,
+        servers: Iterable[str] = (),
+    ) -> int:
+        """إنشاء سجل عمل جديد وإرجاع معرّفه."""
+        now = to_iso(utcnow())
+        return await self._insert(
+            """
+            INSERT INTO movies (code, tmdb_id, media_type, title_ar, title_en, year,
+                                overview, poster_path, backdrop_path, rating, genres,
+                                runtime, total_seasons, total_episodes, servers,
+                                is_published, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                code, tmdb_id, media_type, title_ar, title_en, year,
+                overview, poster_path, backdrop_path, float(rating),
+                json.dumps(list(genres), ensure_ascii=False),
+                runtime, int(total_seasons), int(total_episodes),
+                json.dumps(list(servers), ensure_ascii=False),
+                now, now,
+            ),
+        )
+
+    async def get_movie(self, movie_id: int) -> dict[str, Any] | None:
+        row = await self._fetch_one("SELECT * FROM movies WHERE id = ?", (movie_id,))
+        return self._hydrate_movie(row) if row else None
+
+    async def get_movie_by_code(self, code: str) -> dict[str, Any] | None:
+        row = await self._fetch_one("SELECT * FROM movies WHERE code = ?", (code,))
+        return self._hydrate_movie(row) if row else None
+
+    async def list_movies(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        published_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM movies"
+        params: list[Any] = []
+        if published_only:
+            query += " WHERE is_published = 1"
+        query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+        rows = await self._fetch_all(query, params)
+        return [self._hydrate_movie(row) for row in rows]
+
+    async def search_movies(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """بحث نصي في الاسم العربي والإنجليزي."""
+        pattern = f"%{query.strip()}%"
+        rows = await self._fetch_all(
+            """
+            SELECT * FROM movies
+             WHERE is_published = 1
+               AND (title_ar LIKE ? OR title_en LIKE ? OR overview LIKE ?)
+             ORDER BY rating DESC, view_count DESC
+             LIMIT ?
+            """,
+            (pattern, pattern, pattern, int(limit)),
+        )
+        return [self._hydrate_movie(row) for row in rows]
+
+    async def random_movie(self) -> dict[str, Any] | None:
+        """اختيار عمل عشوائي من المنشورة (خاصية «ماذا أشاهد اليوم؟»)."""
+        row = await self._fetch_one(
+            "SELECT * FROM movies WHERE is_published = 1 ORDER BY RANDOM() LIMIT 1"
+        )
+        return self._hydrate_movie(row) if row else None
+
+    async def update_movie(self, movie_id: int, **fields: Any) -> None:
+        """
+        تحديث حقول العمل. تُتجاهل الحقول غير المعروفة تلقائياً.
+
+        الحقول المدعومة: title_ar, title_en, year, overview, poster_path,
+        backdrop_path, rating, genres (قائمة), runtime, total_seasons,
+        total_episodes, servers (قائمة), is_published, main_chat_id,
+        main_message_id.
+        """
+        allowed = {
+            "title_ar", "title_en", "year", "overview", "poster_path",
+            "backdrop_path", "rating", "genres", "runtime", "total_seasons",
+            "total_episodes", "servers", "is_published", "main_chat_id",
+            "main_message_id", "tmdb_id", "custom_caption",
+        }
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key in {"genres", "servers"} and not isinstance(value, str):
+                value = json.dumps(list(value), ensure_ascii=False)
+            updates[key] = value
+        if not updates:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        params = list(updates.values())
+        params.append(to_iso(utcnow()))
+        params.append(movie_id)
+        await self._execute(
+            f"UPDATE movies SET {assignments}, updated_at = ? WHERE id = ?",
+            params,
+        )
+
+    async def set_movie_main_message(self, movie_id: int, chat_id: int, message_id: int) -> None:
+        """حفظ معرّف المنشور في القناة الرئيسية تمهيداً لتحديثه لاحقاً."""
+        await self._execute(
+            """
+            UPDATE movies
+               SET main_chat_id = ?, main_message_id = ?, is_published = 1, updated_at = ?
+             WHERE id = ?
+            """,
+            (chat_id, message_id, to_iso(utcnow()), movie_id),
+        )
+
+    async def get_movie_by_main_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        row = await self._fetch_one(
+            "SELECT * FROM movies WHERE main_chat_id = ? AND main_message_id = ?",
+            (chat_id, message_id),
+        )
+        return self._hydrate_movie(row) if row else None
+
+    async def count_movies(self, published_only: bool = False) -> int:
+        query = "SELECT COUNT(*) AS total FROM movies"
+        if published_only:
+            query += " WHERE is_published = 1"
+        row = await self._fetch_one(query)
+        return int(row["total"]) if row else 0
+
+    async def delete_movie(self, movie_id: int) -> None:
+        await self._execute("DELETE FROM movies WHERE id = ?", (movie_id,))
+
+    @staticmethod
+    def _hydrate_movie(row: dict[str, Any]) -> dict[str, Any]:
+        """تحويل حقول JSON النصية إلى قوائم بايثون."""
+        movie = dict(row)
+        for key in ("genres", "servers"):
+            raw = movie.get(key)
+            if isinstance(raw, str):
+                try:
+                    movie[key] = json.loads(raw)
+                except (ValueError, TypeError):
+                    movie[key] = []
+            elif raw is None:
+                movie[key] = []
+        return movie
+
+    # ==================================================================
+    # الحلقات
+    # ==================================================================
+    async def add_episode(
+        self,
+        movie_id: int,
+        *,
+        season: int = 1,
+        episode: int = 0,
+        title: str | None = None,
+        quality: str = "720p",
+        file_id: str | None = None,
+        file_unique_id: str | None = None,
+        archive_chat_id: int | None = None,
+        archive_message_id: int | None = None,
+        size_mb: float = 0.0,
+        duration: int | None = None,
+    ) -> int:
+        """إضافة حلقة جديدة وإرجاع معرّفها."""
+        return await self._insert(
+            """
+            INSERT INTO episodes (movie_id, season, episode, title, quality, file_id,
+                                  file_unique_id, archive_chat_id, archive_message_id,
+                                  size_mb, duration, views, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                movie_id, int(season), int(episode), title, quality, file_id,
+                file_unique_id, archive_chat_id, archive_message_id,
+                float(size_mb), duration, to_iso(utcnow()),
+            ),
+        )
+
+    async def get_episodes(self, movie_id: int) -> list[dict[str, Any]]:
+        return await self._fetch_all(
+            """
+            SELECT * FROM episodes
+             WHERE movie_id = ?
+             ORDER BY season ASC, episode ASC, id ASC
+            """,
+            (movie_id,),
+        )
+
+    async def get_episode(self, episode_id: int) -> dict[str, Any] | None:
+        return await self._fetch_one("SELECT * FROM episodes WHERE id = ?", (episode_id,))
+
+    async def get_episode_by_number(
+        self, movie_id: int, season: int, episode: int
+    ) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            "SELECT * FROM episodes WHERE movie_id = ? AND season = ? AND episode = ? ORDER BY id LIMIT 1",
+            (movie_id, int(season), int(episode)),
+        )
+
+    async def get_episode_variants(
+        self, movie_id: int, season: int, episode: int
+    ) -> list[dict[str, Any]]:
+        """
+        كل النسخ المتاحة للحلقة نفسها (بجودات مختلفة).
+
+        تُستخدم لعرض قائمة الجودات للمستخدم قبل التشغيل.
+        """
+        return await self._fetch_all(
+            """
+            SELECT * FROM episodes
+             WHERE movie_id = ? AND season = ? AND episode = ?
+             ORDER BY id ASC
+            """,
+            (movie_id, int(season), int(episode)),
+        )
+
+    async def get_last_episode(self, movie_id: int) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            """
+            SELECT * FROM episodes WHERE movie_id = ?
+             ORDER BY season DESC, episode DESC, id DESC LIMIT 1
+            """,
+            (movie_id,),
+        )
+
+    async def next_episode_number(self, movie_id: int, season: int = 1) -> int:
+        """ترقيم تلقائي: أكبر رقم حلقة موجود في الموسم + واحد."""
+        row = await self._fetch_one(
+            "SELECT MAX(episode) AS max_ep FROM episodes WHERE movie_id = ? AND season = ?",
+            (movie_id, int(season)),
+        )
+        current = int(row["max_ep"]) if row and row.get("max_ep") is not None else 0
+        return current + 1
+
+    async def get_seasons(self, movie_id: int) -> list[int]:
+        rows = await self._fetch_all(
+            "SELECT DISTINCT season FROM episodes WHERE movie_id = ? ORDER BY season ASC",
+            (movie_id,),
+        )
+        return [int(row["season"]) for row in rows]
+
+    async def count_episodes(self, movie_id: int | None = None) -> int:
+        if movie_id is None:
+            row = await self._fetch_one("SELECT COUNT(*) AS total FROM episodes")
+        else:
+            row = await self._fetch_one(
+                "SELECT COUNT(*) AS total FROM episodes WHERE movie_id = ?", (movie_id,)
+            )
+        return int(row["total"]) if row else 0
+
+    async def increment_episode_views(self, episode_id: int) -> None:
+        await self._execute(
+            "UPDATE episodes SET views = views + 1 WHERE id = ?", (episode_id,)
+        )
+
+    async def delete_episode(self, episode_id: int) -> None:
+        await self._execute("DELETE FROM episodes WHERE id = ?", (episode_id,))
+
+    # ==================================================================
+    # التقييمات
+    # ==================================================================
+    async def set_rating(self, user_id: int, movie_id: int, emoji: str) -> bool:
+        """
+        تسجيل تقييم المستخدم. تعيد True إذا كان تقييماً جديداً،
+        و False إذا كان تحديثاً لتقييم سابق.
+        """
+        existing = await self.get_rating(user_id, movie_id)
+        now = to_iso(utcnow())
+        if existing is None:
+            await self._insert(
+                """
+                INSERT INTO ratings (user_id, movie_id, emoji, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, movie_id, emoji, now, now),
+            )
+            return True
+        await self._execute(
+            "UPDATE ratings SET emoji = ?, updated_at = ? WHERE user_id = ? AND movie_id = ?",
+            (emoji, now, user_id, movie_id),
+        )
+        return False
+
+    async def get_rating(self, user_id: int, movie_id: int) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            "SELECT * FROM ratings WHERE user_id = ? AND movie_id = ?", (user_id, movie_id)
+        )
+
+    async def get_movie_rating_summary(self, movie_id: int) -> dict[str, Any]:
+        """ملخّص تقييمات العمل: المجموع والعدد وتوزيع الرموز."""
+        row = await self._fetch_one(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN emoji = '🔥' THEN 1 ELSE 0 END) AS fire,
+                   SUM(CASE WHEN emoji = '👍' THEN 1 ELSE 0 END) AS like,
+                   SUM(CASE WHEN emoji = '👎' THEN 1 ELSE 0 END) AS dislike
+              FROM ratings WHERE movie_id = ?
+            """,
+            (movie_id,),
+        )
+        if not row:
+            return {"total": 0, "fire": 0, "like": 0, "dislike": 0}
+        return {
+            "total": int(row.get("total") or 0),
+            "fire": int(row.get("fire") or 0),
+            "like": int(row.get("like") or 0),
+            "dislike": int(row.get("dislike") or 0),
+        }
+
+    async def count_ratings(self) -> int:
+        row = await self._fetch_one("SELECT COUNT(*) AS total FROM ratings")
+        return int(row["total"]) if row else 0
+
+    # ==================================================================
+    # القوائم
+    # ==================================================================
+    async def toggle_watchlist(self, user_id: int, movie_id: int) -> bool:
+        """
+        التبديل بين الإضافة والحذف من قائمة المستخدم.
+        تعيد True عند الإضافة و False عند الحذف.
+        """
+        existing = await self._fetch_one(
+            "SELECT 1 AS present FROM watchlist WHERE user_id = ? AND movie_id = ?",
+            (user_id, movie_id),
+        )
+        if existing:
+            await self._execute(
+                "DELETE FROM watchlist WHERE user_id = ? AND movie_id = ?", (user_id, movie_id)
+            )
+            return False
+        await self._insert(
+            "INSERT INTO watchlist (user_id, movie_id, created_at) VALUES (?, ?, ?)",
+            (user_id, movie_id, to_iso(utcnow())),
+        )
+        return True
+
+    async def is_in_watchlist(self, user_id: int, movie_id: int) -> bool:
+        row = await self._fetch_one(
+            "SELECT 1 AS present FROM watchlist WHERE user_id = ? AND movie_id = ?",
+            (user_id, movie_id),
+        )
+        return row is not None
+
+    async def get_watchlist(self, user_id: int) -> list[dict[str, Any]]:
+        rows = await self._fetch_all(
+            """
+            SELECT m.* FROM watchlist w
+              JOIN movies m ON m.id = w.movie_id
+             WHERE w.user_id = ?
+             ORDER BY w.created_at DESC
+            """,
+            (user_id,),
+        )
+        return [self._hydrate_movie(row) for row in rows]
+
+    # ==================================================================
+    # المشاهدات
+    # ==================================================================
+    async def register_view(self, user_id: int, movie_id: int, episode_id: int | None) -> bool:
+        """
+        تسجيل مشاهدة. تُحتسب المشاهدة مرة واحدة لكل (مستخدم، عمل، حلقة)
+        حتى لا يتضخّم العدّاد بإعادة التشغيل المتكررة.
+        تعيد True إذا كانت مشاهدة جديدة.
+        """
+        is_new = False
+        row = await self._fetch_one(
+            "SELECT 1 AS present FROM view_log WHERE user_id = ? AND movie_id = ? AND IFNULL(episode_id, -1) = IFNULL(?, -1)",
+            (user_id, movie_id, episode_id),
+        )
+        if row is None:
+            await self._insert(
+                "INSERT INTO view_log (user_id, movie_id, episode_id, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, movie_id, episode_id, to_iso(utcnow())),
+            )
+            is_new = True
+            await self._execute(
+                "UPDATE movies SET view_count = view_count + 1, updated_at = ? WHERE id = ?",
+                (to_iso(utcnow()), movie_id),
+            )
+        if episode_id:
+            await self.increment_episode_views(episode_id)
+        return is_new
+
+    async def get_movie_views(self, movie_id: int) -> int:
+        row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM view_log WHERE movie_id = ?", (movie_id,)
+        )
+        return int(row["total"]) if row else 0
+
+    async def get_total_views(self) -> int:
+        row = await self._fetch_one("SELECT COUNT(*) AS total FROM view_log")
+        return int(row["total"]) if row else 0
+
+    # ==================================================================
+    # البلاغات والطلبات
+    # ==================================================================
+    async def add_report(
+        self,
+        user_id: int,
+        text: str,
+        movie_id: int | None = None,
+        episode_id: int | None = None,
+    ) -> int:
+        return await self._insert(
+            """
+            INSERT INTO reports (user_id, movie_id, episode_id, text, status, created_at)
+            VALUES (?, ?, ?, ?, 'open', ?)
+            """,
+            (user_id, movie_id, episode_id, text, to_iso(utcnow())),
+        )
+
+    async def get_reports(self, limit: int = 20, only_open: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM reports"
+        params: list[Any] = []
+        if only_open:
+            query += " WHERE status = 'open'"
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+        return await self._fetch_all(query, params)
+
+    async def count_reports(self, only_open: bool = True) -> int:
+        query = "SELECT COUNT(*) AS total FROM reports"
+        if only_open:
+            query += " WHERE status = 'open'"
+        row = await self._fetch_one(query)
+        return int(row["total"]) if row else 0
+
+    async def close_report(self, report_id: int) -> None:
+        await self._execute(
+            "UPDATE reports SET status = 'closed' WHERE id = ?", (report_id,)
+        )
+
+    async def add_request(self, user_id: int, text: str, category: str = "عام") -> int:
+        return await self._insert(
+            """
+            INSERT INTO requests (user_id, text, category, status, created_at)
+            VALUES (?, ?, ?, 'open', ?)
+            """,
+            (user_id, text, category, to_iso(utcnow())),
+        )
+
+    async def get_requests(self, limit: int = 20, only_open: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM requests"
+        params: list[Any] = []
+        if only_open:
+            query += " WHERE status = 'open'"
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+        return await self._fetch_all(query, params)
+
+    async def count_requests(self, only_open: bool = True) -> int:
+        query = "SELECT COUNT(*) AS total FROM requests"
+        if only_open:
+            query += " WHERE status = 'open'"
+        row = await self._fetch_one(query)
+        return int(row["total"]) if row else 0
+
+    async def close_request(self, request_id: int) -> None:
+        await self._execute(
+            "UPDATE requests SET status = 'closed' WHERE id = ?", (request_id,)
+        )
+
+    # ==================================================================
+    # الإعدادات العامة
+    # ==================================================================
+    async def get_setting(self, key: str, default: str | None = None) -> str | None:
+        row = await self._fetch_one("SELECT value FROM settings WHERE key = ?", (key,))
+        if not row:
+            return default
+        return row.get("value") if row.get("value") is not None else default
+
+    async def set_setting(self, key: str, value: str) -> None:
+        await self._execute(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, str(value)),
+        )
+
+    async def get_bool_setting(self, key: str, default: bool = False) -> bool:
+        raw = await self.get_setting(key)
+        if raw is None:
+            return default
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    async def toggle_bool_setting(self, key: str, default: bool = False) -> bool:
+        """تبديل إعداد منطقي وإرجاع القيمة الجديدة."""
+        current = await self.get_bool_setting(key, default)
+        new_value = not current
+        await self.set_setting(key, "1" if new_value else "0")
+        return new_value
+
+    # ==================================================================
+    # إحصاءات عامة
+    # ==================================================================
+    async def get_stats(self) -> dict[str, Any]:
+        """حزمة إحصاءات شاملة تُعرض في لوحة الأدمن."""
+        users_row = await self._fetch_one("SELECT COUNT(*) AS total FROM users")
+        vips_row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM users WHERE is_vip = 1 AND vip_until > ?",
+            (to_iso(utcnow()),),
+        )
+        points_row = await self._fetch_one("SELECT COALESCE(SUM(points), 0) AS total FROM users")
+        return {
+            "users": int(users_row["total"]) if users_row else 0,
+            "movies": await self.count_movies(),
+            "episodes": await self.count_episodes(),
+            "views": await self.get_total_views(),
+            "ratings": await self.count_ratings(),
+            "requests": await self.count_requests(only_open=False),
+            "reports": await self.count_reports(only_open=False),
+            "vips": int(vips_row["total"]) if vips_row else 0,
+            "points": int(points_row["total"]) if points_row else 0,
+        }
