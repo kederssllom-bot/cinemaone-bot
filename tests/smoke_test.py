@@ -29,16 +29,21 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# متغيرات بيئة وهمية حتى تُبنى الإعدادات دون أخطاء
-os.environ.setdefault("BOT_TOKEN", "123456:TEST")
-os.environ.setdefault("ADMIN_ID", "111")
-os.environ.setdefault("MAIN_CHANNEL_ID", "-1001")
-os.environ.setdefault("ARCHIVE_CHANNEL_ID", "-1002")
-os.environ.setdefault("TMDB_API_KEY", "test-key")
-os.environ.setdefault("SERVER_BOTS", "CimaPlus_TV_Bot,CimaPlus_TV_Bot2,CimaPlus_TV_Bot3")
-os.environ.setdefault("AI_API_KEY", "")
-os.environ.setdefault("SHORTENER_BASE_URL", "https://short.example/{target}")
-os.environ.setdefault("MEDIA_DELETE_AFTER", "1")
+# متغيرات بيئة وهمية حتى تُبنى الإعدادات دون أخطاء.
+# ملاحظة: تُضبط بالقيمة الصريحة (لا setdefault) لأن مدير الأسرار قد يحقن
+# متغيّرات حقيقية في البيئة، وهو ما يفسد قيم الاختبار.
+os.environ["BOT_TOKEN"] = "123456:TEST"
+os.environ["ADMIN_ID"] = "111"
+os.environ["MAIN_CHANNEL_ID"] = "-1001"
+os.environ["ARCHIVE_CHANNEL_ID"] = "-1002"
+os.environ["TMDB_API_KEY"] = "test-key"
+os.environ["SERVER_BOTS"] = "CimaPlus_TV_Bot,CimaPlus_TV_Bot2,CimaPlus_TV_Bot3"
+os.environ["AI_API_KEY"] = ""
+os.environ["SHORTENER_BASE_URL"] = "https://short.example/{target}"
+os.environ["MEDIA_DELETE_AFTER"] = "1"
+os.environ["BOT_ROLE"] = "primary"
+os.environ["SHORTENER_ENABLED"] = "false"
+os.environ["WEB_ENABLED"] = "false"
 
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
@@ -814,6 +819,43 @@ def test_run_all_launcher() -> None:
     check(roles.count("backup") == 2, "بوتان احتياطيان")
 
 
+async def test_lifecycle_registration() -> None:
+    print("\n[10] تسجيل دوال الإقلاع والإغلاق")
+    from aiogram import Dispatcher
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    import main as main_module
+
+    dispatcher = Dispatcher(storage=MemoryStorage())
+    runtime: dict[str, Any] = {}
+
+    # تسجيل-hook وهمي للتأكد من أن الاستدعاء يتم بقالب صحيح
+    called: list[Any] = []
+    original = main_module.on_startup
+
+    async def fake_startup(bot, db, tmdb, ai, rt):
+        called.append((bot, rt))
+
+    main_module.on_startup = fake_startup
+    try:
+        main_module.register_lifecycle(
+            dispatcher, "BOT", "DB", "TMDB", "AI", runtime
+        )
+        await dispatcher.startup.trigger("BOT")
+    finally:
+        main_module.on_startup = original
+
+    check(len(called) == 1, "استدعاء دالة الإقلاع عبر الموزّع")
+    check(called and called[0][1] is runtime, "تمرير كائن runtime الصحيح")
+
+    # حارس نصي: منع تمرير وسائط مباشرة إلى register (السبب الجذري للخطأ السابق)
+    source = Path(main_module.__file__).read_text(encoding="utf-8")
+    check(
+        "dp.startup.register(on_startup" not in source,
+        "عدم تمرير وسائط مباشرة إلى dp.startup.register",
+    )
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
@@ -837,6 +879,7 @@ async def main() -> int:
         await test_web_server()
         await test_bulk_import(db, bot)
         test_run_all_launcher()
+        await test_lifecycle_registration()
 
         await db.close()
 

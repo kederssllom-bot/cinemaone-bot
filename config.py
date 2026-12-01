@@ -92,7 +92,8 @@ class Settings:
     admin_id: int
 
     # --- القنوات ---
-    main_channel_id: int
+    # main_channel_id: يقبل المعرّف الرقمي (-100123...) أو اسم المستخدم (@CinemaOne_AR)
+    main_channel_id: str
     archive_channel_id: int
 
     # --- TMDB ---
@@ -183,9 +184,14 @@ def load_settings() -> Settings:
             "كتابةً صحيحة (مثال: 123456789)."
         )
 
-    main_channel_id = _get_int("MAIN_CHANNEL_ID", 0)
+    main_channel_id = _get("MAIN_CHANNEL_ID")
     if not main_channel_id:
         raise RuntimeError("متغير البيئة MAIN_CHANNEL_ID غير مضبوط.")
+    # يقبل "@username" أو المعرّف الرقمي
+    if not (main_channel_id.startswith("@") or main_channel_id.lstrip("-").isdigit()):
+        raise RuntimeError(
+            "قيمة MAIN_CHANNEL_ID يجب أن تكون معرّفاً رقمياً (-100...) أو اسم مستخدم (@...)."
+        )
 
     archive_channel_id = _get_int("ARCHIVE_CHANNEL_ID", 0)
     if not archive_channel_id:
@@ -243,7 +249,7 @@ except RuntimeError:  # pragma: no cover - يسمح باستيراد الوحد�
     settings = Settings(
         bot_token="",
         admin_id=0,
-        main_channel_id=0,
+        main_channel_id="",
         archive_channel_id=0,
         tmdb_api_key="",
     )

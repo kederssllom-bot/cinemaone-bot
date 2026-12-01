@@ -294,6 +294,32 @@ async def on_shutdown(
 # ---------------------------------------------------------------------------
 # نقطة التشغيل
 # ---------------------------------------------------------------------------
+def register_lifecycle(
+    dp: Dispatcher,
+    bot: Bot,
+    db: Database,
+    tmdb: TMDBClient,
+    ai: AIAssistant,
+    runtime: dict[str, Any],
+) -> None:
+    """
+    تسجيل دوال الإقلاع والإغلاق في الموزّع (Dispatcher).
+
+    ملاحظة مهمة:
+        `dp.startup.register` في aiogram 3 يقبل المعالِج فقط، ولا يقبل وسائط
+        إضافية (تُفسَّر كـ filters وتُسقط الإقلاع بخطأ TypeError).
+        لذلك نغلّف دوال الإقلاف والإغلاق في دوال مغلقة تلتقط الاعتماديات.
+    """
+    async def _on_startup(*_args: Any) -> None:
+        await on_startup(bot, db, tmdb, ai, runtime)
+
+    async def _on_shutdown(*_args: Any) -> None:
+        await on_shutdown(bot, db, tmdb, ai, runtime)
+
+    dp.startup.register(_on_startup)
+    dp.shutdown.register(_on_shutdown)
+
+
 async def main() -> None:
     """بدء الاستقبال عبر Polling."""
     # --- التحقق من الرمز قبل إنشاء البوت (استثناء عام، متوافق مع كل الإصدارات) ---
@@ -347,8 +373,7 @@ async def main() -> None:
         return True
 
     runtime: dict[str, Any] = {}
-    dp.startup.register(on_startup, bot, db, tmdb, ai, runtime)
-    dp.shutdown.register(on_shutdown, bot, db, tmdb, ai, runtime)
+    register_lifecycle(dp, bot, db, tmdb, ai, runtime)
 
     backup_task: asyncio.Task | None = None
 
