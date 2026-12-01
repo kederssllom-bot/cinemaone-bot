@@ -18,9 +18,11 @@ main.py — نقطة الدخول والتشغيل (Composition Root)
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from typing import Any
 
 from aiogram import Bot, Dispatcher
@@ -142,27 +144,61 @@ async def health_handler(request: web.Request) -> web.Response:
 
 async def root_handler(request: web.Request) -> web.Response:
     """
-    صفحة جذرية تعرض حالة البوت ونسخة aiogram ونسخة النشر.
+    صفحة جذرية تعرض حالة البوت ونسخة aiogram ونسخة النشر ونبض البوتات.
 
-    فائدتها التشخيصية: يخبرك أي إصدار من الكود يعمل فعلياً على الخادم،
-    فيُستبعد الالتباس بين نسخة محلية وأخرى منشورة.
+    فائدتها التشخيصية: تخبرك أي إصدار من الكود يعمل فعلياً على الخادم،
+    وأي البوتات تعمل الآن — فيُستبعد الالتباس بين نسخة محلية وأخرى منشورة.
     """
     username = request.app.get("bot_username") or "CimaPlus TV Bot"
     version = request.app.get("aiogram_version") or "?"
     commit = request.app.get("commit") or "local"
     port = request.app.get("port") or "?"
-    return web.Response(
-        text=(
-            f"CimaPlus TV Bot is running. @{username}\n"
-            f"aiogram: {version}\n"
-            f"build: {commit}\n"
-            f"port: {port}"
-        ),
-        content_type="text/plain",
-    )
+    db: Database | None = request.app.get("db")
+
+    lines = [
+        f"CimaPlus TV Bot is running. @{username}",
+        f"aiogram: {version}",
+        f"build: {commit}",
+        f"port: {port}",
+    ]
+
+    if db is not None:
+        try:
+            beats = await db.get_heartbeats()
+        except Exception:  # pragma: no cover - تشخيص فقط
+            beats = []
+        if beats:
+            lines.append("bots:")
+            for beat in beats:
+                updated = beat.get("updated_at") or "?"
+                age = _seconds_since(updated)
+                lines.append(
+                    f"  - @{beat.get('username') or '?'} "
+                    f"[{beat.get('role') or '?'}] "
+                    f"last heartbeat: {age}s ago"
+                )
+
+    return web.Response(text="\n".join(lines), content_type="text/plain")
 
 
-async def start_web_server(settings: Any, bot_username: str) -> web.AppRunner:
+def _seconds_since(timestamp: str | None) -> int:
+    """عدد الثواني منذ الطابع الزمني المخزَّن (أو -1 عند الفشل)."""
+    if not timestamp:
+        return -1
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+    except (ValueError, TypeError):
+        return -1
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return max(0, int((datetime.now(timezone.utc) - parsed).total_seconds()))
+
+
+async def start_web_server(
+    settings: Any,
+    bot_username: str,
+    db: Database | None = None,
+) -> web.AppRunner:
     """
     تشغيل خادم الويب المدمج وإرجاع مُشغّله (AppRunner) لإيقافه لاحقاً.
 
@@ -171,6 +207,7 @@ async def start_web_server(settings: Any, bot_username: str) -> web.AppRunner:
     """
     app = web.Application()
     app["bot_username"] = bot_username
+    app["db"] = db
     app["aiogram_version"] = getattr(_aiogram, "__version__", "?")
     app["commit"] = os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "local"
     app["port"] = settings.port
@@ -253,10 +290,36 @@ async def on_startup(
     except Exception as exc:  # pragma: no cover - شبكة
         logger.warning("تعذّر ضبط أوامر البوت: %s", exc)
 
+    # --- نبض حياة البوت (للتشخيص متعدد البوتات) ---
+    token_hash = hashlib.sha256(settings.bot_token.encode()).hexdigest()[:16]
+    await db.upsert_heartbeat(
+        token_hash=token_hash,
+        username=me.username,
+        role=settings.bot_role,
+        pid=os.getpid(),
+    )
+
+    async def heartbeat_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(60)
+                await db.upsert_heartbeat(
+                    token_hash=token_hash,
+                    username=me.username,
+                    role=settings.bot_role,
+                    pid=os.getpid(),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - تشخيص فقط
+                logger.warning("تعذّر تحديث نبض البوت: %s", exc)
+
+    runtime["heartbeat_task"] = asyncio.create_task(heartbeat_loop())
+
     # --- تشغيل خادم الويب المدمج ---
     if settings.web_enabled:
         try:
-            runtime["web_runner"] = await start_web_server(settings, me.username)
+            runtime["web_runner"] = await start_web_server(settings, me.username, db)
         except OSError as exc:
             logger.error(
                 "تعذّر تشغيل خادم الويب على المنفذ %s: %s "
@@ -277,6 +340,14 @@ async def on_shutdown(
 ) -> None:
     """إغلاق الخدمات بأمان."""
     logger.info("جارٍ إغلاق البوت...")
+
+    heartbeat_task: asyncio.Task | None = runtime.get("heartbeat_task")
+    if heartbeat_task is not None:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     runner: web.AppRunner | None = runtime.get("web_runner")
     if runner is not None:

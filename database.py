@@ -183,6 +183,14 @@ CREATE TABLE IF NOT EXISTS settings (
     value             TEXT
 );
 
+CREATE TABLE IF NOT EXISTS bot_heartbeats (
+    token_hash        TEXT PRIMARY KEY,
+    username          TEXT,
+    role              TEXT,
+    pid               INTEGER,
+    updated_at        TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_episodes_movie   ON episodes(movie_id, season, episode);
 CREATE INDEX IF NOT EXISTS idx_view_log_movie   ON view_log(movie_id);
 CREATE INDEX IF NOT EXISTS idx_view_log_user   ON view_log(user_id, movie_id);
@@ -996,6 +1004,46 @@ class Database:
         new_value = not current
         await self.set_setting(key, "1" if new_value else "0")
         return new_value
+
+    # ==================================================================
+    # نبض البوتات (للتشخيص)
+    # ==================================================================
+    async def upsert_heartbeat(
+        self,
+        token_hash: str,
+        username: str | None = None,
+        role: str = "primary",
+        pid: int | None = None,
+    ) -> None:
+        """
+        تسجيل نبضة حياة البوت.
+
+        يُستخدم في صفحة الحالة لعرض البوتات العاملة فعلياً ومتى آخر نبضة
+        لها — مفيد جداً في النشر متعدد البوتات.
+        """
+        await self._execute(
+            """
+            INSERT INTO bot_heartbeats (token_hash, username, role, pid, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(token_hash) DO UPDATE SET
+                username = excluded.username,
+                role = excluded.role,
+                pid = excluded.pid,
+                updated_at = excluded.updated_at
+            """,
+            (token_hash, username, role, pid, to_iso(utcnow())),
+        )
+
+    async def get_heartbeats(self) -> list[dict[str, Any]]:
+        """قائمة آخر نبضة لكل بوت."""
+        return await self._fetch_all(
+            "SELECT * FROM bot_heartbeats ORDER BY role ASC, username ASC"
+        )
+
+    async def clear_heartbeat(self, token_hash: str) -> None:
+        await self._execute(
+            "DELETE FROM bot_heartbeats WHERE token_hash = ?", (token_hash,)
+        )
 
     # ==================================================================
     # إحصاءات عامة
