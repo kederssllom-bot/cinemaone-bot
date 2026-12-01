@@ -39,6 +39,7 @@ from aiogram.types import (
     Message,
 )
 
+from bulk_import import import_rows, parse_csv
 from database import Database
 from keyboards import (
     admin_custom_buttons_keyboard,
@@ -92,6 +93,7 @@ class AdminFlow(StatesGroup):
     waiting_custom_text = State()   # نص المنشور المخصص
     waiting_custom_buttons = State()  # أزرار المنشور المخصص
     waiting_vip = State()           # منح عضوية VIP
+    waiting_import = State()        # انتظار ملف CSV للاستيراد
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +533,7 @@ async def cb_admin_pick(
         seasons=details.get("total_seasons") or 0,
         episodes=details.get("total_episodes") or 0,
     )
+    text += "\n\n" + tr("admin_movie_code", lang, code=code)
 
     poster = details.get("poster_path")
     keyboard = admin_movie_actions_keyboard(movie_id, lang)
@@ -554,6 +557,134 @@ async def cb_admin_pick(
         reply_markup=keyboard,
     )
     await callback.answer()
+
+
+# ===========================================================================
+# 2b) استيراد الحلقات من ملف CSV + عرض رموز الأعمال
+# ===========================================================================
+@router.message(Command("import"))
+async def cmd_import_episodes(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء استيراد مكتبة كاملة من ملف CSV."""
+    if not is_admin(message, settings):
+        return
+
+    await state.set_state(AdminFlow.waiting_import)
+    await message.answer(
+        text=tr("admin_import_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+
+
+@router.message(AdminFlow.waiting_import)
+async def on_import_file(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    bot: Any,
+) -> None:
+    """
+    استقبال ملف CSV وإدراج الحلقات، ثم تحديث منشورات القناة المتأثرة.
+
+    كل حلقة تُربط برقم رسالتها في قناة الأرشيف، فيقرأها البوت لاحقاً
+    عبر copy_message — وهو ما يجعلها تعمل مع البوتات الثلاثة جميعاً.
+    """
+    if not is_admin(message, settings):
+        return
+
+    document = message.document
+    if document is None:
+        await message.answer(tr("admin_import_need_file", lang))
+        return
+
+    raw = await bot.download(document.file_id)
+    content = raw.decode("utf-8-sig", errors="replace")
+
+    rows, parse_errors = parse_csv(content)
+    if not rows:
+        await state.clear()
+        lines = "\n".join(parse_errors[:10]) or tr("admin_import_need_file", lang)
+        await message.answer(
+            text=f"⚠️ {lines}",
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        return
+
+    result = await import_rows(db, rows, settings.archive_channel_id)
+    await state.clear()
+
+    # تحديث منشورات القناة للأعمال المتأثرة
+    for movie_id in result.touched_movies:
+        movie = await db.get_movie(movie_id)
+        if movie and movie.get("is_published"):
+            await refresh_channel_post(bot, settings, db, movie, lang)
+
+    movies_text = ", ".join(str(mid) for mid in result.touched_movies) or "—"
+    text = tr(
+        "admin_import_done",
+        lang,
+        inserted=result.inserted,
+        skipped=result.skipped,
+        failed=result.failed,
+        movies=movies_text,
+    )
+    if result.errors:
+        text += "\n\n" + "\n".join(f"• {message}" for message in result.errors[:10])
+
+    await message.answer(
+        text=text,
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+
+
+@router.message(Command("codes"))
+async def cmd_codes(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض رموز الأعمال المنشورة (تُستخدم في ملف CSV)."""
+    if not is_admin(message, settings):
+        return
+
+    movies = await db.list_movies(limit=100, published_only=True)
+    if not movies:
+        await message.answer(
+            text=tr("admin_no_movies", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        return
+
+    lines = []
+    for movie in movies:
+        count = await db.count_episodes(movie["id"])
+        title = movie.get("title_ar") or movie.get("title_en") or "—"
+        lines.append(f"• <code>{movie['code']}</code> — {title} ({count} حلقة)")
+
+    await message.answer(
+        text=tr(
+            "admin_codes_title",
+            lang,
+            count=len(movies),
+            items="\n".join(lines),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
 
 
 # ===========================================================================

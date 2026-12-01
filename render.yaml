@@ -19,13 +19,18 @@ services:
     pythonVersion: "3.12"
     region: frankfurt
     buildCommand: pip install -r requirements.txt
-    startCommand: python main.py
+    # يشغّل البوت الأساسي + الاحتياطيين في حاوية واحدة لتشارك قاعدة البيانات
+    startCommand: python run_all.py
     healthCheckPath: /health
     autoDeploy: true
     envVars:
       # --- بيانات البوت ---
       - key: BOT_TOKEN
-        sync: false          # يُملأ من لوحة Render
+        sync: false          # يُملأ من لوحة Render (البوت الأساسي)
+      - key: BOT_TOKEN_2
+        sync: false          # اختياري: البوت الاحتياطي الأول
+      - key: BOT_TOKEN_3
+        sync: false          # اختياري: البوت الاحتياطي الثاني
       - key: BOT_ROLE
         value: primary
       - key: SERVER_BOTS

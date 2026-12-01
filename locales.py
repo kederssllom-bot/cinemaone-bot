@@ -932,6 +932,60 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "ℹ️ هذا البوت في وضع الخدمة (backup). عملية النشر متاحة في البوت الأساسي فقط.",
         "en": "ℹ️ This bot runs in backup mode. Publishing is available on the primary bot only.",
     },
+    "admin_import_prompt": {
+        "ar": (
+            "📥 <b>استيراد الحلقات من ملف CSV</b>\n\n"
+            "ارفع ملف CSV يحتوي على هذه الأعمدة:\n"
+            "<code>code,season,episode,quality,archive_message_id,title</code>\n\n"
+            "<b>code</b>: رمز العمل كما هو في قاعدة البيانات\n"
+            "<b>archive_message_id</b>: رقم الرسالة داخل قناة الأرشيف\n"
+            "<b>season</b>: اختياري — الافتراضي 1\n"
+            "<b>episode</b>: اختياري — يُرقَّم تلقائياً إن تُرك فارغاً\n"
+            "<b>quality</b>: اختياري — الافتراضي 720p\n\n"
+            "استخدم الأمر <b>/codes</b> لعرض رموز الأعمال المنشورة."
+        ),
+        "en": (
+            "📥 <b>Import episodes from a CSV file</b>\n\n"
+            "Upload a CSV with these columns:\n"
+            "<code>code,season,episode,quality,archive_message_id,title</code>\n\n"
+            "<b>code</b>: the work code stored in the database\n"
+            "<b>archive_message_id</b>: the message id inside the archive channel\n"
+            "<b>season</b>: optional — default 1\n"
+            "<b>episode</b>: optional — numbered automatically when empty\n"
+            "<b>quality</b>: optional — default 720p\n\n"
+            "Use the <b>/codes</b> command to list the codes of published titles."
+        ),
+    },
+    "admin_import_done": {
+        "ar": (
+            "✅ <b>اكتمل الاستيراد</b>\n\n"
+            "أُضيفت {inserted} حلقة\n"
+            "تُخطّي {skipped} (مكرّرة)\n"
+            "فشل {failed}\n"
+            "الأعمال المتأثرة: {movies}\n\n"
+            "حدّثت منشورات القناة للأعمال المتأثرة."
+        ),
+        "en": (
+            "✅ <b>Import finished</b>\n\n"
+            "Added: {inserted}\n"
+            "Skipped (duplicates): {skipped}\n"
+            "Failed: {failed}\n"
+            "Affected titles: {movies}\n\n"
+            "The channel posts of the affected titles were updated."
+        ),
+    },
+    "admin_import_need_file": {
+        "ar": "📎 يُرجى إرسال ملف CSV جاهزاً.",
+        "en": "📎 Please send a ready CSV file.",
+    },
+    "admin_codes_title": {
+        "ar": "🔑 <b>رموز الأعمال المنشورة ({count})</b>\n\n{items}\n\nاستخدم الرمز مع <code>code</code> في ملف CSV للاستيراد.",
+        "en": "🔑 <b>Codes of published titles ({count})</b>\n\n{items}\n\nUse the code in the <code>code</code> column of your CSV file.",
+    },
+    "admin_movie_code": {
+        "ar": "🔑 رمز العمل: <code>{code}</code> — يُستخدم في ملف CSV للاستيراد.",
+        "en": "🔑 Work code: <code>{code}</code> — used in the CSV import file.",
+    },
     "admin_tv_notice": {
         "ar": "📺 مسلسل — يُنصح بإضافة الحلقات قبل النشر.",
         "en": "📺 Series — it is recommended to add the episodes before publishing.",

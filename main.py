@@ -82,6 +82,8 @@ COMMANDS: list[BotCommand] = [
     BotCommand(command="help", description="دليل الاستخدام"),
     BotCommand(command="id", description="معرّف حسابي"),
     BotCommand(command="admin", description="لوحة الإدارة (للمالك فقط)"),
+    BotCommand(command="import", description="استيراد الحلقات من ملف CSV"),
+    BotCommand(command="codes", description="رموز الأعمال المنشورة"),
 ]
 
 

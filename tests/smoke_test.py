@@ -750,6 +750,70 @@ async def test_web_server() -> None:
     check(True, "إيقاف خادم الويب بنجاح")
 
 
+async def test_bulk_import(db: Database, bot: FakeBot) -> None:
+    print("\n[8] استيراد الحلقات من CSV")
+    from bulk_import import import_rows, parse_csv
+
+    csv_text = (
+        "code,season,episode,quality,archive_message_id,title\n"
+        "TESTCODE,1,10,1080p,301,حلقة عاشرة\n"
+        "TESTCODE,1,,720p,302,حلقة تلقائية\n"
+        "TESTCODE,1,1,720p,303,حلقة مكررة\n"
+        "NOPE,1,1,720p,304,عمل غير موجود\n"
+        "TESTCODE,x,1,720p,305,موسم خاطئ\n"
+    )
+    rows, errors = parse_csv(csv_text)
+    check(len(rows) == 4, f"تحليل الصفوف الصحيحة ({len(rows)})")
+    check(len(errors) == 1, f"رصد صفوف غير صالحة ({len(errors)})")
+    check(rows[0].archive_message_id == 301, "قراءة رقم رسالة الأرشيف")
+    check(rows[0].quality == "1080p", "قراءة جودة الحلقة")
+
+    result = await import_rows(db, rows, archive_chat_id=-1002)
+    check(result.inserted == 2, f"إدراج حلقتين جديدتين ({result.inserted})")
+    check(result.skipped == 1, "تخطّي الحلقة المكرّرة (رقم حلقة موجود مسبقاً)")
+    check(result.failed == 1, "رفض رمز العمل غير الموجود")
+
+    episodes = await db.get_episodes(1)
+    numbers = [ep["episode"] for ep in episodes]
+    check(10 in numbers, "إضافة الحلقة رقم 10")
+    check(11 in numbers, "الترقيم التلقائي يتبع أعلى رقم موجود")
+    new_episode = next(ep for ep in episodes if ep["episode"] == 10)
+    check(new_episode["archive_chat_id"] == -1002, "ربط الحلقة بقناة الأرشيف")
+    check(new_episode["archive_message_id"] == 301, "حفظ رقم رسالة الأرشيف")
+
+    # إعادة الاستيراد لنفس الملف يجب ألا تُكرّر الحلقات
+    again = await import_rows(db, rows, archive_chat_id=-1002)
+    check(again.inserted == 0, f"لا إدراج عند إعادة الاستيراد ({again.inserted})")
+    check(again.skipped == 3, f"تخطّي كل الصفوف المكرّرة ({again.skipped})")
+
+    # أمر /codes يعرض الرموز
+    codes_message = FakeMessage(text="/codes", chat_id=111, user_id=111)
+    codes_message.bot = bot
+    import admin_handlers as admin_module
+    from config import settings as app_settings
+
+    await admin_module.cmd_codes(
+        codes_message, db=db, settings=app_settings, lang="ar"
+    )
+    check(
+        any("TESTCODE" in str(m.get("text") or "") for m in bot.messages[-2:]),
+        "أمر /codes يعرض رموز الأعمال",
+    )
+
+
+def test_run_all_launcher() -> None:
+    print("\n[9] مُشغّل البوتات الثلاثة")
+    import run_all
+
+    check(
+        len(run_all.WORKERS) == 3,
+        "المُشغّل يعرّف ثلاثة بوتات (أساسي + احتياطيان)",
+    )
+    roles = [role for _, role in run_all.WORKERS]
+    check(roles.count("primary") == 1, "بوت أساسي واحد فقط (صاحب منفذ الويب)")
+    check(roles.count("backup") == 2, "بوتان احتياطيان")
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
@@ -771,6 +835,8 @@ async def main() -> int:
         await test_user_flow(db, bot, tmdb)
         await test_admin_flow(db, bot, tmdb)
         await test_web_server()
+        await test_bulk_import(db, bot)
+        test_run_all_launcher()
 
         await db.close()
 
