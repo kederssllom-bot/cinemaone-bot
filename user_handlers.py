@@ -50,11 +50,14 @@ from keyboards import (
 )
 from locales import channel_name, clean_ai_text, rank_name, rank_next_threshold, tr
 from services import (
+    build_file_caption,
     build_movie_caption,
     build_short_link,
     deliver_episode,
+    deliver_movie_file,
     format_number,
     notify_admin,
+    pick_best_episode,
     send_movie_card,
 )
 from subscription import (
@@ -181,17 +184,28 @@ async def render_movie(
                     parse_mode="HTML",
                     reply_markup=keyboard,
                 )
-            else:
-                await bot.edit_message_text(
-                    chat_id=target.chat.id,
-                    message_id=target.message_id,
-                    text=caption,
-                    parse_mode="HTML",
-                    reply_markup=keyboard,
-                )
-            return target
+                return target
         except TelegramAPIError as exc:
-            logger.info("تعذّر تعديل الرسالة، ستُرسل رسالة جديدة: %s", exc)
+            logger.info("تعذّر تعديل الرسالة، ستُرسل بطاقة جديدة: %s", exc)
+
+        # الرسالة نصية بلا بوستر: تُرسل بطاقة بصورة البوستر مكانها
+        sent = await send_movie_card(
+            bot=bot,
+            chat_id=target.chat.id,
+            movie=movie,
+            lang=lang,
+            keyboard=keyboard,
+            views=views,
+            episodes_count=len(episodes),
+            rating_summary=summary,
+        )
+        try:
+            await bot.delete_messages(
+                chat_id=target.chat.id, message_ids=[target.message_id]
+            )
+        except TelegramAPIError:
+            pass
+        return sent
 
     return await send_movie_card(
         bot=bot,
@@ -322,9 +336,9 @@ async def cmd_start(
         await grant_pass_from_link(message, db, settings, lang, state)
         return
 
-    # --- رمز عمل ---
+    # --- رمز عمل: تسليم الملف الفعلي من قناة الأرشيف ---
     if payload:
-        # الاشتراك الإجباري: لا تُفتح بطاقة العمل قبل التحقق من الاشتراك
+        # الاشتراك الإجباري: لا يُسلَّم أي ملف قبل التحقق من الاشتراك
         if not await enforce_subscription(
             bot=message.bot,
             db=db,
@@ -332,6 +346,9 @@ async def cmd_start(
             user_id=user_id,
             lang=lang,
         ):
+            # تُحفظ النية حتى يُسلَّم الملف فور تأكيد الاشتراك
+            await state.update_data(pending_movie_code=payload)
+            await db.set_pending_movie_code(user_id, payload)
             return
         movie = await db.get_movie_by_code(payload)
         if movie is None:
@@ -339,13 +356,31 @@ async def cmd_start(
             await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
             return
         await db.register_view(user_id, movie["id"], None)
-        await render_movie(
+        await db.set_pending_movie_code(user_id, None)
+        delivered = await deliver_movie_file(
             bot=message.bot,
+            settings=settings,
             movie=movie,
+            user_id=user_id,
             lang=lang,
             db=db,
-            user_id=user_id,
         )
+        if delivered is None:
+            return
+        if not delivered:
+            # لا يوجد ملف جاهز: تُعرض بطاقة العمل مع صورة البوستر
+            await render_movie(
+                bot=message.bot,
+                movie=movie,
+                lang=lang,
+                db=db,
+                user_id=user_id,
+            )
+        elif is_new:
+            await message.answer(
+                tr("choose_language_title", "ar"),
+                reply_markup=language_keyboard(),
+            )
         return
 
     # --- أول دخول: اختيار اللغة ---
@@ -424,18 +459,39 @@ async def cb_change_language(
 # ===========================================================================
 # 2) القائمة الرئيسية
 # ===========================================================================
+async def take_pending_movie_code(
+    callback: CallbackQuery,
+    db: Database,
+    state: FSMContext,
+) -> str | None:
+    """
+    أخذ رمز العمل المعلَّق — من ذاكرة الحالة أو من قاعدة البيانات.
+
+    يُمسح بعد أخذه حتى لا يُسلَّم الملف مرتين.
+    """
+    data = await state.get_data()
+    code = data.get("pending_movie_code")
+    if not code:
+        code = await db.get_pending_movie_code(callback.from_user.id)
+    if code:
+        await state.update_data(pending_movie_code=None)
+        await db.set_pending_movie_code(callback.from_user.id, None)
+    return str(code) if code else None
+
+
 @router.callback_query(F.data == "sub:check")
 async def cb_check_subscription(
     callback: CallbackQuery,
     db: Database,
     settings: Any,
     lang: str,
+    state: FSMContext,
 ) -> None:
     """
     التحقق الفعلي من اشتراك المستخدم (زر «تحققت من الاشتراك»).
 
     يُعاد الفحص من تيليجرام دون الاعتماد على الذاكرة المؤقتة، وعند النجاح
-    تُفتح القائمة الرئيسية مباشرة.
+    يُسلَّم الملف المطلوب فوراً (إن وُجد) ثم تُفتح القائمة الرئيسية.
     """
     await callback.answer(tr("subscribe_checking", lang))
 
@@ -453,6 +509,34 @@ async def cb_check_subscription(
             await callback.message.answer(
                 text=tr("subscribe_success", lang), parse_mode="HTML"
             )
+
+        # الملف المطلوب (من رابط القناة أو زر «مشاهدة الآن») يُسلَّم الآن
+        pending_code = await take_pending_movie_code(callback, db, state)
+        if pending_code:
+            movie = await db.get_movie_by_code(pending_code)
+            if movie is not None:
+                await db.register_view(callback.from_user.id, movie["id"], None)
+                delivered = await deliver_movie_file(
+                    bot=callback.bot,
+                    settings=settings,
+                    movie=movie,
+                    user_id=callback.from_user.id,
+                    lang=lang,
+                    db=db,
+                )
+                if delivered is None:
+                    return
+                if delivered:
+                    return
+                await render_movie(
+                    bot=callback.bot,
+                    movie=movie,
+                    lang=lang,
+                    db=db,
+                    user_id=callback.from_user.id,
+                )
+                return
+
         await show_main_menu(bot=callback.bot, chat_id=callback.from_user.id, lang=lang)
         return
 
@@ -750,7 +834,7 @@ async def cb_watchlist(callback: CallbackQuery, db: Database, lang: str) -> None
 # ===========================================================================
 # 3) بطاقة العمل
 # ===========================================================================
-@router.callback_query(F.data.startswith("mv:") & ~F.data.contains(":seasons"))
+@router.callback_query(F.data.regexp(r"^mv:\d+$"))
 async def cb_movie_root(callback: CallbackQuery, db: Database, lang: str) -> None:
     """فتح بطاقة العمل."""
     parts = (callback.data or "").split(":")
@@ -777,7 +861,7 @@ async def cb_movie_root(callback: CallbackQuery, db: Database, lang: str) -> Non
     await callback.answer()
 
 
-@router.callback_query(F.data.contains(":seasons"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:seasons$"))
 async def cb_movie_seasons(callback: CallbackQuery, db: Database, lang: str) -> None:
     """عرض قائمة المواسم."""
     parts = (callback.data or "").split(":")
@@ -798,7 +882,7 @@ async def cb_movie_seasons(callback: CallbackQuery, db: Database, lang: str) -> 
     await callback.answer()
 
 
-@router.callback_query(F.data.contains(":season:"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:season:\d+$"))
 async def cb_movie_season(callback: CallbackQuery, db: Database, lang: str) -> None:
     """عرض حلقات موسم معيّن."""
     parts = (callback.data or "").split(":")
@@ -821,7 +905,7 @@ async def cb_movie_season(callback: CallbackQuery, db: Database, lang: str) -> N
     await callback.answer()
 
 
-@router.callback_query(F.data.contains(":episodes"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:episodes$"))
 async def cb_movie_episodes(callback: CallbackQuery, db: Database, lang: str) -> None:
     """عرض كل الحلقات (أو الموسم الأول إن كان متاحاً)."""
     parts = (callback.data or "").split(":")
@@ -846,7 +930,95 @@ async def cb_movie_episodes(callback: CallbackQuery, db: Database, lang: str) ->
     await callback.answer()
 
 
-@router.callback_query(F.data.contains(":ep:"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:play$"))
+async def cb_play_movie(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    تشغيل الفيلم مباشرةً من بطاقة العمل داخل البوت.
+
+    يُسلَّم الملف الفعلي من قناة الأرشيف فور التحقق من الاشتراك
+    الإجباري — دون فتح قائمة حلقات.
+    """
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[1])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    user_id = callback.from_user.id
+
+    # الاشتراك الإجباري: لا يُسلَّم أي ملف قبل أن يؤكد تيليجرام الاشتراك
+    if not await enforce_subscription(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        user_id=user_id,
+        lang=lang,
+    ):
+        # تُحفظ النية حتى يُسلَّم الملف فور تأكيد الاشتراك
+        code = movie.get("code")
+        await state.update_data(pending_movie_code=code)
+        await db.set_pending_movie_code(user_id, code)
+        await callback.answer(tr("subscribe_alert", lang), show_alert=True)
+        return
+
+    episodes = await db.get_episodes(movie_id)
+    episode = pick_best_episode(episodes)
+    if episode is None:
+        await callback.answer(tr("movie_no_file", lang), show_alert=True)
+        return
+
+    if await needs_watch_pass(db, settings, user_id):
+        await show_pass_gate(
+            bot=callback.bot,
+            callback=callback,
+            db=db,
+            settings=settings,
+            lang=lang,
+            movie_id=movie_id,
+            episode_id=int(episode["id"]),
+            state=state,
+        )
+        return
+
+    await callback.answer(tr("sending_file", lang))
+
+    delivered = await deliver_episode(
+        bot=callback.bot,
+        settings=settings,
+        episode=episode,
+        user_id=user_id,
+        lang=lang,
+        caption=build_file_caption(movie, episode, lang),
+        db=db,
+    )
+    if delivered is None:
+        # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً
+        return
+    if not delivered:
+        await callback.message.answer(
+            tr("send_failed", lang),
+            reply_markup=home_only_keyboard(lang),
+        )
+        return
+
+    await db.register_view(user_id, movie_id, int(episode["id"]))
+    await db.increment_watch_count(user_id)
+    await db.set_last_watched(user_id, movie_id, int(episode["id"]))
+
+
+@router.callback_query(F.data.regexp(r"^mv:\d+:ep:\d+$"))
 async def cb_play_episode(
     callback: CallbackQuery,
     db: Database,
@@ -897,7 +1069,7 @@ async def cb_play_episode(
     )
 
 
-@router.callback_query(F.data.contains(":q:"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:q:\d+:\d+$"))
 async def cb_play_quality(
     callback: CallbackQuery,
     db: Database,
@@ -964,14 +1136,9 @@ async def send_episode_file(
     """إرسال ملف الحلقة مع تسجيل المشاهدة وتحديث «آخر حلقة»."""
     user_id = callback.from_user.id
     movie = await db.get_movie(movie_id)
-    title = (movie or {}).get("title_ar") or (movie or {}).get("title_en") or ""
 
-    caption = (
-        f"🎬 <b>{title}</b>\n"
-        f"🗂 {tr('season_title', lang, season=episode.get('season') or 1)} · "
-        f"{tr('episode_button', lang, episode=episode.get('episode') or 0)}\n"
-        f"🎥 {episode.get('quality') or '720p'}"
-    )
+    # تعليق موحّد: الأفلام بلا ذكر للمواسم/الحلقات
+    caption = build_file_caption(movie or {}, episode, lang)
 
     await callback.answer(tr("sending_file", lang))
 
@@ -1002,7 +1169,7 @@ async def send_episode_file(
 # ===========================================================================
 # 4) التقييم والقائمة والبلاغ
 # ===========================================================================
-@router.callback_query(F.data.contains(":rate"))
+@router.callback_query(F.data.regexp(r"^mv:\d+:rate$"))
 async def cb_rate_prompt(callback: CallbackQuery, db: Database, lang: str) -> None:
     """عرض أزرار التقييم."""
     parts = (callback.data or "").split(":")

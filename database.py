@@ -25,12 +25,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import aiosqlite
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # أدوات مساعدة للوقت
@@ -84,6 +87,7 @@ CREATE TABLE IF NOT EXISTS users (
     referrer_id       INTEGER,
     watch_pass_until  TEXT,
     link_used_at      TEXT,
+    pending_movie_code TEXT,
     watch_count       INTEGER NOT NULL DEFAULT 0,
     last_movie_id     INTEGER,
     last_episode_id   INTEGER,
@@ -101,6 +105,7 @@ CREATE TABLE IF NOT EXISTS movies (
     title_en          TEXT,
     year              INTEGER,
     overview          TEXT    NOT NULL DEFAULT '',
+    overview_en       TEXT    NOT NULL DEFAULT '',
     poster_path       TEXT,
     backdrop_path     TEXT,
     rating            REAL    NOT NULL DEFAULT 0,
@@ -242,8 +247,37 @@ class Database:
             self._conn = None
 
     async def init(self) -> None:
-        """إنشاء الجداول والفهارس إن لم تكن موجودة."""
+        """إنشاء الجداول والفهارس إن لم تكن موجودة، ثم ترقية الأعمدة الناقصة."""
         await self._conn.executescript(SCHEMA)
+        await self._migrate()
+
+    async def _migrate(self) -> None:
+        """
+        ترقية قواعد البيانات المنشأة قبل الإصدار الحالي.
+
+        تُفحص الأعمدة الموجودة فعلياً عبر PRAGMA table_info، ثم يُضاف
+        الناقص فقط — فلا تُفقد أي بيانات حالية ولا تتكرر الأعمدة.
+        """
+        expected: dict[str, dict[str, str]] = {
+            "movies": {"overview_en": "TEXT NOT NULL DEFAULT ''"},
+            "users": {"pending_movie_code": "TEXT"},
+        }
+        for table, columns in expected.items():
+            async with self._lock:
+                async with self._conn.execute(
+                    f"PRAGMA table_info({table})"
+                ) as cursor:
+                    rows = await cursor.fetchall()
+            existing = {str(row[1]) for row in rows}
+            for column, definition in columns.items():
+                if column in existing:
+                    continue
+                async with self._lock:
+                    await self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                    )
+                    await self._conn.commit()
+                logger.info("تمت ترقية قاعدة البيانات: أُضيف العمود %s.%s", table, column)
 
     # ------------------------------------------------------------------
     # أدوات تنفيذ داخلية
@@ -400,6 +434,28 @@ class Database:
         row = await self._fetch_one("SELECT link_used_at FROM users WHERE user_id = ?", (user_id,))
         return from_iso(row.get("link_used_at")) if row else None
 
+    async def set_pending_movie_code(self, user_id: int, code: str | None) -> None:
+        """
+        حفظ رمز العمل المطلوب》(فيلم/مسلسل) بانتظار تحقق الاشتراك.
+
+        يُحفظ في قاعدة البيانات (لا في الذاكرة فقط) حتى لا يضيع الطلب
+        إذا أُعيد تشغيل البوت بين رسالة الاشتراك وزر التحقق.
+        """
+        now = to_iso(utcnow())
+        await self._execute(
+            "UPDATE users SET pending_movie_code = ?, updated_at = ? WHERE user_id = ?",
+            (code or None, now, user_id),
+        )
+
+    async def get_pending_movie_code(self, user_id: int) -> str | None:
+        row = await self._fetch_one(
+            "SELECT pending_movie_code FROM users WHERE user_id = ?", (user_id,)
+        )
+        if not row:
+            return None
+        value = row.get("pending_movie_code")
+        return str(value) if value else None
+
     async def grant_vip(self, user_id: int, days: int) -> datetime:
         """منح أو تجديد عضوية VIP وإرجاع تاريخ الانتهاء."""
         current = await self.get_vip_until(user_id)
@@ -512,6 +568,7 @@ class Database:
         title_en: str | None = None,
         year: int | None = None,
         overview: str = "",
+        overview_en: str = "",
         poster_path: str | None = None,
         backdrop_path: str | None = None,
         rating: float = 0.0,
@@ -527,14 +584,15 @@ class Database:
         return await self._insert(
             """
             INSERT INTO movies (code, tmdb_id, media_type, title_ar, title_en, year,
-                                overview, poster_path, backdrop_path, rating, genres,
-                                runtime, total_seasons, total_episodes, servers,
-                                is_published, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                                overview, overview_en, poster_path, backdrop_path,
+                                rating, genres, runtime, total_seasons,
+                                total_episodes, servers, is_published,
+                                created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 code, tmdb_id, media_type, title_ar, title_en, year,
-                overview, poster_path, backdrop_path, float(rating),
+                overview, overview_en, poster_path, backdrop_path, float(rating),
                 json.dumps(list(genres), ensure_ascii=False),
                 runtime, int(total_seasons), int(total_episodes),
                 json.dumps(list(servers), ensure_ascii=False),
@@ -597,10 +655,10 @@ class Database:
         main_message_id.
         """
         allowed = {
-            "title_ar", "title_en", "year", "overview", "poster_path",
-            "backdrop_path", "rating", "genres", "runtime", "total_seasons",
-            "total_episodes", "servers", "is_published", "main_chat_id",
-            "main_message_id", "tmdb_id", "custom_caption",
+            "title_ar", "title_en", "year", "overview", "overview_en",
+            "poster_path", "backdrop_path", "rating", "genres", "runtime",
+            "total_seasons", "total_episodes", "servers", "is_published",
+            "main_chat_id", "main_message_id", "tmdb_id", "custom_caption",
         }
         updates: dict[str, Any] = {}
         for key, value in fields.items():

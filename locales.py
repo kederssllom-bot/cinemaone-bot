@@ -227,6 +227,78 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "🎞 الحلقات المتاحة: {count}",
         "en": "🎞 Available episodes: {count}",
     },
+
+    # =======================================================================
+    # قالب منشور القناة + بطاقة البوت (تسليم الملف + القالب الجديد)
+    # =======================================================================
+    "post_movie_title": {
+        "ar": "🎬 فيلم : {title} ({year})",
+        "en": "🎬 Movie : {title} ({year})",
+    },
+    "post_series_title": {
+        "ar": "📺 مسلسل : {title} ({year})",
+        "en": "📺 Series : {title} ({year})",
+    },
+    "post_label_movie": {"ar": "🎬 فيلم :", "en": "🎬 Movie :"},
+    "post_label_series": {"ar": "📺 مسلسل :", "en": "📺 Series :"},
+    "post_rating_line": {
+        "ar": "⭐ التقييم : {rating} / 10",
+        "en": "⭐ Rating : {rating} / 10",
+    },
+    "post_genres_line": {
+        "ar": "🎭 التصنيف : {genres}",
+        "en": "🎭 Genres : {genres}",
+    },
+    "post_year_line": {
+        "ar": "📅 سنة الإنتاج : {year}",
+        "en": "📅 Release Year : {year}",
+    },
+    "post_runtime_line": {
+        "ar": "⏱️ مدة العرض : {runtime}",
+        "en": "⏱️ Runtime : {runtime}",
+    },
+    "post_seasons_line": {
+        "ar": "📚 عدد المواسم : {count}",
+        "en": "📚 Seasons : {count}",
+    },
+    "post_episodes_line": {
+        "ar": "🎞️ عدد الحلقات : {count}",
+        "en": "🎞️ Episodes : {count}",
+    },
+    "post_language_line": {
+        "ar": "🎙️ اللغة / الترجمة : مترجم للعربية",
+        "en": "🎙️ Language / Subtitles : Arabic Subtitles",
+    },
+    "post_views_line": {
+        "ar": "👁️ المشاهدات : {count}",
+        "en": "👁️ Views : {count}",
+    },
+    "post_separator": {"ar": "-------", "en": "-------"},
+    "post_story_movie": {"ar": "📝 قصة الفيلم :", "en": "📝 Movie Story :"},
+    "post_story_series": {"ar": "📝 قصة المسلسل :", "en": "📝 Series Story :"},
+    "post_links_header": {
+        "ar": "⚙️ روابط التحميل والمشاهدة 👇",
+        "en": "⚙️ Download & Watch Links 👇",
+    },
+    "btn_watch_movie": {"ar": "🎬 مشاهدة الفيلم", "en": "🎬 Watch Movie"},
+    "btn_watch_series": {"ar": "📺 مشاهدة المسلسل", "en": "📺 Watch Series"},
+    "btn_download_primary": {
+        "ar": "📥 تحميل السيرفر الرئيسي",
+        "en": "📥 Download Main Server",
+    },
+    "btn_download_backup": {
+        "ar": "🔄 تحميل سيرفر احتياطي",
+        "en": "🔄 Download Backup Server",
+    },
+    "btn_watch_now": {"ar": "▶️ مشاهدة الفيلم الآن", "en": "▶️ Watch Movie Now"},
+    "btn_watch_now_series": {
+        "ar": "▶️ مشاهدة المسلسل الآن",
+        "en": "▶️ Watch Series Now",
+    },
+    "movie_no_file": {
+        "ar": "لا يوجد ملف متاح لهذا العمل حالياً.",
+        "en": "No file is available for this title yet.",
+    },
     "btn_seasons": {"ar": "🗂 المواسم", "en": "🗂 Seasons"},
     "btn_episodes": {"ar": "🎞 الحلقات", "en": "🎞 Episodes"},
     "btn_qualities": {"ar": "🎥 الجودات", "en": "🎥 Qualities"},

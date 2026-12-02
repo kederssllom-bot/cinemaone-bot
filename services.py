@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any, Sequence
 from urllib.parse import quote
 
@@ -32,6 +33,18 @@ from config import Settings
 from locales import tr
 
 logger = logging.getLogger(__name__)
+
+# قاعدة صور TMDB (المسار المخزَّن في قاعدة البيانات نسبي دائماً)
+TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
+
+# ترتيب الجودات: الرقم الأكبر يعني جودة أفضل
+QUALITY_RANKS: dict[str, int] = {
+    "4k": 4, "2160p": 4, "uhd": 4,
+    "1440p": 3, "2k": 3, "qhd": 3,
+    "1080p": 2, "fhd": 2, "fullhd": 2, "full hd": 2,
+    "720p": 1, "hd": 1,
+    "480p": 0, "sd": 0,
+}
 
 # -------------------------------------------------------------------
 # تنسيقات
@@ -62,6 +75,61 @@ def format_number(value: int) -> str:
         return "0"
 
 
+def build_hashtag(text: str) -> str:
+    """
+    تحويل النص إلى وسم تيليجرام صالح.
+
+    الوسم لا يقبل المسافات، لذا تُستبدل بالشرطة السفلية — تماماً كما
+    يفعل تيليجرام تلقائياً مع الوسوم المكتوبة بالإنجليزية.
+    """
+    cleaned = re.sub(r"\s+", "_", (text or "").strip()).replace("#", "")
+    return f"#{cleaned}" if cleaned else ""
+
+
+def build_genre_tags(movie: dict[str, Any]) -> list[str]:
+    """
+    وسوم سطر «التصنيف»: وسم اسم العمل + أول تصنيفين.
+
+    مثال: #Dune • #Action • #Adventure
+    """
+    tags: list[str] = []
+    title_tag = build_hashtag(movie.get("title_ar") or movie.get("title_en") or "")
+    if title_tag:
+        tags.append(title_tag)
+    for genre in list(movie.get("genres") or [])[:2]:
+        tag = build_hashtag(str(genre))
+        if tag and tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def build_poster_url(movie: dict[str, Any], size: str = "w500") -> str | None:
+    """
+    رابط البوستر الكامل.
+
+    قاعدة البيانات تخزّن المسار النسبي فقط (/xyz.jpg)، فيجب بناء
+    رابط TMDB الكامل قبل الإرسال — وإلا فشل إرسال الصورة وسقطت
+    البطاقة إلى نص مجرّد.
+    """
+    direct = movie.get("poster_url")
+    if direct and str(direct).startswith("http"):
+        return str(direct)
+    path = movie.get("poster_path")
+    if not path:
+        return None
+    text = str(path)
+    if text.startswith("http"):
+        return text
+    if not text.startswith("/"):
+        text = "/" + text
+    return f"{TMDB_IMAGE_BASE}/{size}{text}"
+
+
+def count_available_seasons(episodes: Sequence[dict[str, Any]]) -> int:
+    """عدد المواسم المتوفّرة فعلياً في الأرشيف."""
+    return len({int(ep.get("season") or 1) for ep in episodes})
+
+
 def build_movie_caption(
     movie: dict[str, Any],
     lang: str,
@@ -69,53 +137,136 @@ def build_movie_caption(
     views: int | None = None,
     episodes_count: int | None = None,
     rating_summary: dict[str, int] | None = None,
+    seasons_count: int | None = None,
 ) -> str:
     """
-    بناء نص بطاقة العمل (caption) الذي يظهر في القناة وفي المحادثة.
+    بناء نص بطاقة العمل داخل البوت (تُعرض فوق صورة البوستر).
 
-    تُستخدم الدالة نفسها في المعاينة قبل النشر وفي بطاقة المستخدم، وحينها
-    تُستبدل بعض الحقول بنسخة مختصرة أو موسّعة.
+    قواعد العرض:
+        * الأفلام: لا تُذكر فيها الحلقات ولا المواسم إطلاقاً.
+        * المسلسلات: تُذكر فيها أعداد المواسم والحلقات فقط.
     """
     title = movie.get("title_ar") or movie.get("title_en") or "—"
     year = movie.get("year") or "—"
     is_series = movie.get("media_type") == "tv"
-    kind = tr("movie_type_series" if is_series else "movie_type_movie", lang)
-
-    genres = "، ".join(movie.get("genres") or []) or "—"
     rating = float(movie.get("rating") or 0)
 
-    lines: list[str] = [f"🎬 <b>{title}</b> ({year})", f"{kind}  •  ⭐ {rating}/10"]
-    lines.append(f"🎭 {genres}")
-
-    runtime = movie.get("runtime")
-    if runtime:
-        lines.append(f"⏱ {format_runtime(runtime, lang)}")
+    lines: list[str] = []
 
     if is_series:
-        seasons = int(movie.get("total_seasons") or 0)
-        episodes = int(movie.get("total_episodes") or 0)
-        lines.append(f"🗂 {tr('movie_seasons', lang)}: {seasons}  •  🎞 {tr('movie_episodes', lang)}: {episodes}")
+        lines.append(f"{tr('post_label_series', lang)} <b>{title}</b> ({year})")
+    else:
+        lines.append(f"{tr('post_label_movie', lang)} <b>{title}</b> ({year})")
 
-    if views is not None:
-        lines.append(f"👁 {tr('movie_views', lang)}: {format_number(views)}")
+    lines.append(tr("post_rating_line", lang, rating=rating))
+    lines.append(tr("post_genres_line", lang, genres=" • ".join(build_genre_tags(movie))))
+    lines.append(tr("post_year_line", lang, year=year))
 
-    if episodes_count is not None:
-        lines.append(f"🎞 {tr('episodes_available', lang, count=format_number(episodes_count))}")
+    if is_series:
+        seasons = int(seasons_count or movie.get("total_seasons") or 0)
+        episodes = int(episodes_count or movie.get("total_episodes") or 0)
+        lines.append(tr("post_seasons_line", lang, count=seasons))
+        lines.append(tr("post_episodes_line", lang, count=episodes))
+    else:
+        lines.append(
+            tr("post_runtime_line", lang, runtime=format_runtime(movie.get("runtime"), lang))
+        )
+
+    lines.append(tr("post_language_line", lang))
+    lines.append(tr("post_views_line", lang, count=format_number(views or 0)))
 
     if rating_summary and rating_summary.get("total"):
         lines.append(
-            f"⭐ {tr('movie_rating', lang)}: "
+            f"{tr('movie_rating', lang)}: "
             f"🔥 {rating_summary.get('fire', 0)} • "
             f"👍 {rating_summary.get('like', 0)} • "
             f"👎 {rating_summary.get('dislike', 0)}"
         )
 
-    overview = (movie.get("overview") or "").strip()
-    if not overview:
-        overview = tr("movie_no_overview", lang)
-
     lines.append("")
-    lines.append(overview)
+    lines.append(tr("post_story_series" if is_series else "post_story_movie", lang))
+
+    overview_ar = (movie.get("overview") or "").strip()
+    overview_en = (movie.get("overview_en") or "").strip()
+    if overview_ar:
+        lines.append(f"<blockquote>{overview_ar}</blockquote>")
+    if overview_en:
+        lines.append(f"<blockquote>{overview_en}</blockquote>")
+    if not overview_ar and not overview_en:
+        lines.append(tr("movie_no_overview", lang))
+
+    return "\n".join(lines)
+
+
+def build_channel_caption(
+    movie: dict[str, Any],
+    *,
+    lang: str = "ar",
+    views: int | None = None,
+    episodes_count: int | None = None,
+    seasons_count: int | None = None,
+) -> str:
+    """
+    بناء نص منشور القناة بالقالب المعتمد:
+
+        🎬 فيلم : {الاسم} ({السنة})
+        ⭐ التقييم : {التقييم} / 10
+        🎭 التصنيف : #{اسم_الفيلم} • #{تصنيف1} • #{تصنيف2}
+        📅 سنة الإنتاج : {السنة}
+        ⏱️ مدة العرض : {المدة}
+        🎙️ اللغة / الترجمة : مترجم للعربية
+        👁️ المشاهدات : {العدد}
+        -------
+        📝 قصة الفيلم :
+        <blockquote>القصة بالعربية</blockquote>
+        <blockquote>القصة بالإنجليزية</blockquote>
+        -------
+        ⚙️ روابط التحميل والمشاهدة 👇
+
+    المسلسلات تأخذ العنوان «📺 مسلسل :» وتحلّ محل «مدة العرض» سطرَي
+    «عدد المواسم» و«عدد الحلقات».
+    """
+    title = movie.get("title_ar") or movie.get("title_en") or "—"
+    year = movie.get("year") or "—"
+    is_series = movie.get("media_type") == "tv"
+    rating = float(movie.get("rating") or 0)
+
+    lines: list[str] = []
+
+    if is_series:
+        lines.append(tr("post_series_title", lang, title=title, year=year))
+    else:
+        lines.append(tr("post_movie_title", lang, title=title, year=year))
+
+    lines.append(tr("post_rating_line", lang, rating=rating))
+    lines.append(tr("post_genres_line", lang, genres=" • ".join(build_genre_tags(movie))))
+    lines.append(tr("post_year_line", lang, year=year))
+
+    if is_series:
+        seasons = int(seasons_count or movie.get("total_seasons") or 0)
+        episodes = int(episodes_count or movie.get("total_episodes") or 0)
+        lines.append(tr("post_seasons_line", lang, count=seasons))
+        lines.append(tr("post_episodes_line", lang, count=episodes))
+    else:
+        lines.append(
+            tr("post_runtime_line", lang, runtime=format_runtime(movie.get("runtime"), lang))
+        )
+
+    lines.append(tr("post_language_line", lang))
+    lines.append(tr("post_views_line", lang, count=format_number(views or 0)))
+
+    lines.append(tr("post_separator", lang))
+    lines.append(tr("post_story_series" if is_series else "post_story_movie", lang))
+
+    overview_ar = (movie.get("overview") or "").strip()
+    overview_en = (movie.get("overview_en") or "").strip()
+    if overview_ar:
+        lines.append(f"<blockquote>{overview_ar}</blockquote>")
+    if overview_en:
+        lines.append(f"<blockquote>{overview_en}</blockquote>")
+
+    lines.append(tr("post_separator", lang))
+    lines.append(tr("post_links_header", lang))
 
     return "\n".join(lines)
 
@@ -147,7 +298,7 @@ async def send_movie_card(
         episodes_count=episodes_count,
         rating_summary=rating_summary,
     )
-    poster = movie.get("poster_url") or movie.get("poster_path")
+    poster = build_poster_url(movie, "w500")
 
     if poster:
         try:
@@ -260,6 +411,26 @@ async def deliver_episode(
             )
 
     if sent_id is None:
+        # لا مرجع أرشيف محفوظ: يُبحث عن الرسالة في قناة الأرشيف بالـ file_unique_id
+        located = await find_archive_message(bot, settings, episode)
+        if located is not None:
+            found_chat, found_message = located
+            try:
+                copied = await bot.copy_message(
+                    chat_id=user_id,
+                    from_chat_id=found_chat,
+                    message_id=found_message,
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+                sent_id = copied.message_id
+            except TelegramAPIError as exc:
+                logger.warning(
+                    "تعذّر نسخ الملف من الأرشيف بعد البحث (%s / %s): %s",
+                    found_chat, found_message, exc,
+                )
+
+    if sent_id is None:
         file_id = episode.get("file_id")
         if not file_id:
             logger.error("لا يوجد ملف ولا مرجع أرشيف للحلقة %s", episode.get("id"))
@@ -300,6 +471,150 @@ async def deliver_episode(
         )
 
     return True
+
+
+async def find_archive_message(
+    bot: Bot,
+    settings: Settings,
+    episode: dict[str, Any],
+    *,
+    limit: int = 200,
+) -> tuple[int, int] | None:
+    """
+    البحث عن رسالة الملف داخل قناة الأرشيف عبر file_unique_id.
+
+    تُستخدم هذه الطريقة حين لا يكون للعمل مرجع أرشيف محفوظ — وهي شائعة
+    حين يرفع الأدمن الملف مباشرةً بدل إعادة توجيهه من قناة الأرشيف.
+    الـ file_unique_id ثابت لكل ملف ولا يعتمد على البوت، فيصلح لجميع
+    البوتات الثلاثة.
+    """
+    unique_id = episode.get("file_unique_id")
+    archive_chat = getattr(settings, "archive_channel_id", 0)
+    if not unique_id or not archive_chat:
+        return None
+
+    try:
+        messages = await bot.get_chat_history(archive_chat, limit=limit)
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر قراءة قناة الأرشيف (%s): %s", archive_chat, exc)
+        return None
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("خطأ غير متوقع أثناء قراءة الأرشيف: %s", exc)
+        return None
+
+    for message in messages:
+        for media in (message.document, message.video, message.animation):
+            if media is None:
+                continue
+            if getattr(media, "file_unique_id", None) == unique_id:
+                return int(archive_chat), int(message.message_id)
+    return None
+
+
+def episode_quality_rank(quality: str) -> int:
+    """ترتيب الجودة — الرقم الأكبر يعني جودة أفضل."""
+    key = (quality or "").strip().lower()
+    if key in QUALITY_RANKS:
+        return QUALITY_RANKS[key]
+    digits = re.findall(r"\d+", key)
+    if digits:
+        value = int(digits[0])
+        if value >= 2000:
+            return 4
+        if value >= 1000:
+            return 3
+        if value >= 700:
+            return 2
+        if value >= 400:
+            return 1
+    return 1
+
+
+def pick_best_episode(episodes: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """
+    اختيار أفضل نسخة من قائمة الملفات.
+
+    تُفضَّل الجودة الأعلى، ثم الموسم الأقدم والحلقة الأولى.
+    """
+    if not episodes:
+        return None
+    return sorted(
+        episodes,
+        key=lambda ep: (
+            -episode_quality_rank(str(ep.get("quality") or "")),
+            int(ep.get("season") or 1),
+            int(ep.get("episode") or 0),
+            int(ep.get("id") or 0),
+        ),
+    )[0]
+
+
+def build_file_caption(
+    movie: dict[str, Any],
+    episode: dict[str, Any],
+    lang: str,
+) -> str:
+    """تعليق الملف المُسلَّم إلى المستخدم."""
+    title = movie.get("title_ar") or movie.get("title_en") or "—"
+    quality = episode.get("quality") or "720p"
+    is_series = movie.get("media_type") == "tv"
+
+    if is_series:
+        lines = [
+            f"📺 <b>{title}</b>",
+            f"🗂 {tr('season_title', lang, season=episode.get('season') or 1)} · "
+            f"{tr('episode_button', lang, episode=episode.get('episode') or 0)}",
+            f"🎥 {quality}",
+        ]
+    else:
+        lines = [
+            f"🎬 <b>{title}</b>",
+            f"🎥 {quality}",
+        ]
+    return "\n".join(lines)
+
+
+async def deliver_movie_file(
+    bot: Bot,
+    settings: Settings,
+    movie: dict[str, Any],
+    user_id: int,
+    lang: str,
+    *,
+    db: Any | None = None,
+) -> bool | None:
+    """
+    تسليم الملف الفعلي (فيلم أو حلقة) إلى المستخدم.
+
+    تختار أفضل نسخة متاحة في الأرشيف ثم تسلّمها عبر deliver_episode
+    التي تتحقق من الاشتراك الإجباري وتنسخ الملف من قناة الأرشيف.
+
+    تعيد:
+        True  — تم التسليم بنجاح.
+        False — لا يوجد ملف متاح أو فشل الإرسال.
+        None  — حُجب التسليم بسبب عدم الاشتراك (أُرسلت رسالة الطلب).
+    """
+    if db is None:
+        return False
+
+    episodes = await db.get_episodes(movie["id"])
+    if not episodes:
+        logger.info("لا يوجد ملف متاح للعمل %s", movie.get("id"))
+        return False
+
+    episode = pick_best_episode(episodes)
+    if episode is None:
+        return False
+
+    return await deliver_episode(
+        bot=bot,
+        settings=settings,
+        episode=episode,
+        user_id=user_id,
+        lang=lang,
+        caption=build_file_caption(movie, episode, lang),
+        db=db,
+    )
 
 
 # -------------------------------------------------------------------

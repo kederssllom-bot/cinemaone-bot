@@ -61,7 +61,12 @@ from keyboards import (
 )
 from locales import channel_name, tr
 from middlewares import is_admin, resolve_bot_username
-from services import build_movie_caption, format_number, notify_admin
+from services import (
+    build_channel_caption,
+    count_available_seasons,
+    format_number,
+    notify_admin,
+)
 from subscription import (
     get_extra_channels,
     get_removable_channels,
@@ -204,11 +209,18 @@ async def send_preview(
     """إرسال معاينة كاملة للمنشور (بالبوستر وأزرار المشاهدة الحمراء)."""
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
-    caption = movie.get("custom_caption") or build_movie_caption(
-        movie, lang, views=views, episodes_count=len(episodes)
+    is_series = movie.get("media_type") == "tv"
+    caption = movie.get("custom_caption") or build_channel_caption(
+        movie,
+        lang=lang,
+        views=views,
+        episodes_count=len(episodes),
+        seasons_count=count_available_seasons(episodes),
     )
     servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
-    keyboard = admin_preview_full_keyboard(movie["id"], movie["code"], servers, lang)
+    keyboard = admin_preview_full_keyboard(
+        movie["id"], movie["code"], servers, lang, is_series
+    )
     photo = poster_path or movie.get("poster_path")
 
     if photo:
@@ -246,11 +258,16 @@ async def publish_movie(
     """
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
-    caption = movie.get("custom_caption") or build_movie_caption(
-        movie, lang, views=views, episodes_count=len(episodes)
+    is_series = movie.get("media_type") == "tv"
+    caption = movie.get("custom_caption") or build_channel_caption(
+        movie,
+        lang=lang,
+        views=views,
+        episodes_count=len(episodes),
+        seasons_count=count_available_seasons(episodes),
     )
     servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
-    keyboard = channel_post_keyboard(movie["code"], servers, lang)
+    keyboard = channel_post_keyboard(movie["code"], servers, lang, is_series)
     poster = movie.get("poster_path")
 
     try:
@@ -308,8 +325,12 @@ async def refresh_channel_post(
 
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
-    caption = movie.get("custom_caption") or build_movie_caption(
-        movie, lang, views=views, episodes_count=len(episodes)
+    caption = movie.get("custom_caption") or build_channel_caption(
+        movie,
+        lang=lang,
+        views=views,
+        episodes_count=len(episodes),
+        seasons_count=count_available_seasons(episodes),
     )
     try:
         await bot.edit_message_caption(
@@ -513,6 +534,7 @@ async def cb_admin_pick(
         title_en=title_en,
         year=details.get("year"),
         overview=details.get("overview") or "",
+        overview_en=details.get("overview_en") or "",
         poster_path=details.get("poster_path"),
         backdrop_path=details.get("backdrop_path"),
         rating=float(details.get("rating") or 0),

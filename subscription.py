@@ -14,6 +14,7 @@ subscription.py — الاشتراك الإجباري (Force Subscribe)
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any, Sequence
 
@@ -201,6 +202,47 @@ def is_language_event(event: Any) -> bool:
         if isinstance(data, str) and data.startswith("lang:"):
             return True
     return False
+
+
+def extract_delivery_intent(event: Any) -> tuple[str, str] | None:
+    """
+    استخراج نية التشغيل من الحدث.
+
+    تعيد ("code", رمز العمل) عند فتح رابط فيلم من قناة المنشور،
+    أو ("movie_id", معرّف العمل) عند الضغط على «▶️ مشاهدة الفيلم الآن».
+
+    تُعيد None إن لم يكن الحدث طلب تشغيل. هذه الأحداث تمرّ إلى
+    المعالج الذي يتحقق من الاشتراك بنفسه ويحفظ النية لحين التأكيد.
+    """
+    inner = getattr(event, "event", None)
+    candidates = [inner, event]
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        data = getattr(candidate, "data", None)
+        if isinstance(data, str):
+            match = re.fullmatch(r"mv:(\d+):play", data)
+            if match:
+                return ("movie_id", match.group(1))
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        text = getattr(candidate, "text", None)
+        if not isinstance(text, str):
+            continue
+        stripped = text.strip()
+        if not stripped.startswith("/start"):
+            continue
+        parts = stripped.split(maxsplit=1)
+        if len(parts) < 2:
+            continue
+        payload = parts[1].strip()
+        if not payload or payload.startswith("ref_") or payload.startswith("pass"):
+            continue
+        return ("code", payload)
+    return None
 
 
 async def seed_main_channel(db: Database, settings: Any) -> bool:

@@ -60,18 +60,6 @@ def build_keyboard(rows: Sequence[Sequence[InlineKeyboardButton]]) -> InlineKeyb
 # ---------------------------------------------------------------------------
 # روابط المشاهدة (السيرفرات الثلاثة)
 # ---------------------------------------------------------------------------
-SERVER_LABELS: tuple[str, ...] = (
-    "🎬 المشاهدة - السيرفر الأساسي",
-    "⚡ المشاهدة - سيرفر احتياطي 1",
-    "🔥 المشاهدة - سيرفر احتياطي 2",
-)
-SERVER_LABELS_EN: tuple[str, ...] = (
-    "🎬 Watch - Primary server",
-    "⚡ Watch - Backup server 1",
-    "🔥 Watch - Backup server 2",
-)
-
-
 def deep_link(username: str, code: str) -> str:
     """رابط عميق لبدء محادثة مع بوت مع رمز العمل."""
     return f"https://t.me/{username.lstrip('@')}?start={code}"
@@ -89,28 +77,63 @@ def resolve_servers(configured: Sequence[str], fallback_username: str | None) ->
     return servers
 
 
+def channel_button_labels(lang: str, is_series: bool = False) -> list[str]:
+    """
+    نصوص أزرار منشور القناة بالترتيب:
+
+        1) مشاهدة الفيلم/المسلسل
+        2) تحميل السيرفر الرئيسي
+        3) تحميل سيرفر احتياطي
+    """
+    return [
+        tr("btn_watch_series" if is_series else "btn_watch_movie", lang),
+        tr("btn_download_primary", lang),
+        tr("btn_download_backup", lang),
+    ]
+
+
+def channel_watch_rows(
+    code: str,
+    servers: Sequence[str],
+    lang: str = "ar",
+    is_series: bool = False,
+) -> list[list[InlineKeyboardButton]]:
+    """
+    صفوف أزرار المشاهدة الثلاثة — كل زر في سطر مستقل بعرض الشاشة.
+
+    الترتيب (مطابقاً للقالب المعتمد):
+        1) «🎬 مشاهدة الفيلم»    -> البوت الأساسي
+        2) «📥 تحميل السيرفر الرئيسي» -> البوت الاحتياطي الأول
+        3) «🔄 تحميل سيرفر احتياطي»  -> البوت الاحتياطي الثاني
+
+    كل زر يفتح البوت الذي يخصّه مع رمز العمل، فيبدأ تشغيل البوت مباشرةً.
+    """
+    labels = channel_button_labels(lang, is_series)
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, username in enumerate(list(servers)[:3]):
+        label = labels[index] if index < len(labels) else labels[0]
+        rows.append(
+            [
+                styled_button(
+                    label,
+                    url=deep_link(username, code),
+                    style=STYLE_DANGER,
+                )
+            ]
+        )
+    return rows
+
+
 def channel_post_keyboard(
     code: str,
     servers: Sequence[str],
     lang: str = "ar",
+    is_series: bool = False,
 ) -> InlineKeyboardMarkup:
     """
-    لوحة أزرار منشور القناة: ثلاثة أزرار حمراء للمشاهدة.
-
-    كل زر يفتح البوت الذي يخصّه مع رمز العمل، فيبدأ تشغيل البوت مباشرةً.
+    لوحة أزرار منشور القناة: ثلاثة أزرار حمراء، كل واحد في سطر مستقل.
     """
-    labels = SERVER_LABELS if lang == "ar" else SERVER_LABELS_EN
-    buttons: list[InlineKeyboardButton] = []
-    for index, username in enumerate(servers):
-        label = labels[index] if index < len(labels) else f"▶️ {SERVER_LABELS[0]}"
-        buttons.append(
-            styled_button(
-                label,
-                url=deep_link(username, code),
-                style=STYLE_DANGER,
-            )
-        )
-    return build_keyboard([buttons])
+    return build_keyboard(channel_watch_rows(code, servers, lang, is_series))
 
 
 # ---------------------------------------------------------------------------
@@ -190,30 +213,37 @@ def movie_keyboard(
     is_series: bool = False,
 ) -> InlineKeyboardMarkup:
     """
-    لوحة بطاقة العمل: المواسم/الحلقات، التقييم، القائمة، البلاغ، والعودة.
+    لوحة بطاقة العمل داخل البوت.
+
+    * الأفلام: زر واحد «▶️ مشاهدة الفيلم الآن» يُسلّم الملف الفعلي
+      مباشرةً دون فتح قائمة حلقات.
+    * المسلسلات: زر «▶️ مشاهدة المسلسل الآن» يفتح قائمة المواسم.
+
+    ثم تأتي أزرار التقييم والقائمة والبلاغ والعودة.
     """
     rows: list[list[InlineKeyboardButton]] = []
 
-    if is_series and has_episodes:
-        rows.append(
-            [
-                styled_button(
-                    tr("btn_seasons", lang),
-                    callback_data=f"mv:{movie_id}:seasons",
-                    style=STYLE_PRIMARY,
-                )
-            ]
-        )
     if has_episodes:
-        rows.append(
-            [
-                styled_button(
-                    tr("btn_episodes", lang),
-                    callback_data=f"mv:{movie_id}:episodes",
-                    style=STYLE_PRIMARY,
-                )
-            ]
-        )
+        if is_series:
+            rows.append(
+                [
+                    styled_button(
+                        tr("btn_watch_now_series", lang),
+                        callback_data=f"mv:{movie_id}:seasons",
+                        style=STYLE_DANGER,
+                    )
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    styled_button(
+                        tr("btn_watch_now", lang),
+                        callback_data=f"mv:{movie_id}:play",
+                        style=STYLE_DANGER,
+                    )
+                ]
+            )
 
     rows.append(
         [
@@ -518,24 +548,16 @@ def admin_preview_full_keyboard(
     code: str,
     servers: Sequence[str],
     lang: str,
+    is_series: bool = False,
 ) -> InlineKeyboardMarkup:
     """
     لوحة المعاينة الكاملة قبل النشر: أزرار المشاهدة الحمراء الثلاثة
-    (كما ستظهر في القناة) مع أزرار التعديل والتأكيد.
+    (كما ستظهر في القناة تماماً، كل زر في سطر مستقل) مع أزرار التعديل
+    والتأكيد.
     """
-    labels = SERVER_LABELS if lang == "ar" else SERVER_LABELS_EN
-    rows: list[list[InlineKeyboardButton]] = []
-
-    watch_buttons = [
-        styled_button(
-            labels[index] if index < len(labels) else labels[0],
-            url=deep_link(username, code),
-            style=STYLE_DANGER,
-        )
-        for index, username in enumerate(servers)
-    ]
-    for button in watch_buttons:
-        rows.append([button])
+    rows: list[list[InlineKeyboardButton]] = list(
+        channel_watch_rows(code, servers, lang, is_series)
+    )
 
     rows.append(
         [

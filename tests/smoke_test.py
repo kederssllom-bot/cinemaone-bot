@@ -54,7 +54,7 @@ import user_handlers
 from config import settings
 from database import Database
 from locales import TEXT, channel_name, clean_ai_text, tr
-from services import build_movie_caption, build_short_link
+from services import build_channel_caption, build_movie_caption, build_short_link
 
 PASSED: list[str] = []
 FAILED: list[str] = []
@@ -411,8 +411,18 @@ async def test_keyboards() -> None:
     check(all(b.style == "danger" for b in buttons), "كل أزرار المشاهدة حمراء (danger)")
     check(buttons[0].url == "https://t.me/BotA?start=CODE123", "الرابط العميق صحيح")
     check(
-        all("المشاهدة" in b.text for b in buttons),
-        "نصوص أزرار المشاهدة بالعربية الفصحى",
+        all(len(row) == 1 for row in kb.inline_keyboard),
+        "كل زر في سطر مستقل بعرض الشاشة",
+    )
+    check(
+        [b.text for b in buttons]
+        == ["🎬 مشاهدة الفيلم", "📥 تحميل السيرفر الرئيسي", "🔄 تحميل سيرفر احتياطي"],
+        "نصوص أزرار منشور القناة بالقالب المعتمد",
+    )
+    check(
+        buttons[1].url == "https://t.me/BotB?start=CODE123"
+        and buttons[2].url == "https://t.me/BotC?start=CODE123",
+        "روابط السيرفرات الاحتياطية صحيحة",
     )
 
     lang_kb = language_keyboard()
@@ -446,6 +456,24 @@ async def test_services() -> None:
     check("1,234" in caption, "عداد المشاهدات بصيغة منسّقة")
     check("12" in caption, "عدد الحلقات في البطاقة")
     check(build_movie_caption(movie, "en", views=1).startswith("🎬"), "البطاقة بالإنجليزية")
+
+    # قالب منشور القناة
+    post = build_channel_caption(
+        {**movie, "overview_en": "English story."},
+        lang="ar",
+        views=1234,
+        episodes_count=12,
+    )
+    check(post.startswith("📺 مسلسل : صراع العروش (2011)"), "سطر العنوان في المنشور")
+    check("⭐ التقييم : 8.4 / 10" in post, "سطر التقييم")
+    check("🎭 التصنيف : #صراع_العروش" in post, "وسوم التصنيف")
+    check("📅 سنة الإنتاج : 2011" in post, "سطر سنة الإنتاج")
+    check("📚 عدد المواسم : 8" in post, "سطر عدد المواسم")
+    check("🎞️ عدد الحلقات : 12" in post, "سطر عدد الحلقات")
+    check("🎙️ اللغة / الترجمة : مترجم للعربية" in post, "سطر اللغة")
+    check("⚙️ روابط التحميل والمشاهدة 👇" in post, "تذييل روابط المشاهدة")
+    check("<blockquote>قصة العمل.</blockquote>" in post, "القصة العربية في اقتباس")
+    check("<blockquote>English story.</blockquote>" in post, "القصة الإنجليزية في اقتباس")
 
     link = build_short_link("https://short.example/{target}", "https://t.me/Bot?start=pass")
     check("https%3A%2F%2Ft.me%2FBot" in link, "رابط الاختصار مع ترميز الهدف")

@@ -26,6 +26,7 @@ from config import Settings
 from database import Database
 from locales import normalize_language, tr
 from subscription import (
+    extract_delivery_intent,
     extract_user_id,
     is_language_event,
     is_subscription_check_event,
@@ -164,6 +165,12 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         # زر التحقق من الاشتراك واختيار اللغة يمرّان دائماً
         if is_subscription_check_event(event) or is_language_event(event):
+            return await handler(event, data)
+
+        # طلبات التشغيل (فتح رابط فيلم من القناة أو «▶️ مشاهدة الفيلم الآن»)
+        # تمرّ إلى المعالج، فيتحقق من الاشتراك بنفسه ويحفظ النية حتى
+        # تُسلَّم فور تأكيد المستخدم لاشتراكه.
+        if extract_delivery_intent(event) is not None:
             return await handler(event, data)
 
         bot = data.get("bot")
