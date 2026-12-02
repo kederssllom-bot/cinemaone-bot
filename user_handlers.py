@@ -57,6 +57,11 @@ from services import (
     notify_admin,
     send_movie_card,
 )
+from subscription import (
+    check_subscription,
+    enforce_subscription,
+    subscribe_keyboard,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +306,15 @@ async def cmd_start(
             await message.answer(
                 tr("welcome_ref_body", lang, points=settings.points_per_referral)
             )
-        await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
+        # الاشتراك الإجباري يُفحص قبل فتح القائمة الرئيسية
+        if await enforce_subscription(
+            bot=message.bot,
+            db=db,
+            settings=settings,
+            user_id=user_id,
+            lang=lang,
+        ):
+            await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
         return
 
     # --- فتح التصريح عبر رابط الاختصار ---
@@ -311,6 +324,15 @@ async def cmd_start(
 
     # --- رمز عمل ---
     if payload:
+        # الاشتراك الإجباري: لا تُفتح بطاقة العمل قبل التحقق من الاشتراك
+        if not await enforce_subscription(
+            bot=message.bot,
+            db=db,
+            settings=settings,
+            user_id=user_id,
+            lang=lang,
+        ):
+            return
         movie = await db.get_movie_by_code(payload)
         if movie is None:
             await message.answer(tr("error_not_found", lang))
@@ -334,6 +356,16 @@ async def cmd_start(
         )
         return
 
+    # الاشتراك الإجباري: لا تُفتح القائمة قبل التحقق من الاشتراك
+    if not await enforce_subscription(
+        bot=message.bot,
+        db=db,
+        settings=settings,
+        user_id=user_id,
+        lang=lang,
+    ):
+        return
+
     await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
 
 
@@ -353,6 +385,21 @@ async def cb_change_language(
     await db.set_language(callback.from_user.id, code)
     await state.clear()
     await state.update_data(lang=code)
+
+    # الاشتراك الإجباري قبل فتح القائمة الرئيسية
+    if not await enforce_subscription(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        user_id=callback.from_user.id,
+        lang=code,
+    ):
+        try:
+            await callback.message.edit_text(text=tr("lang_changed", code))
+        except TelegramAPIError:
+            pass
+        await callback.answer(tr("subscribe_alert", code))
+        return
 
     text = (
         f"{tr('choose_language_title', code)}\n\n"
@@ -377,8 +424,69 @@ async def cb_change_language(
 # ===========================================================================
 # 2) القائمة الرئيسية
 # ===========================================================================
+@router.callback_query(F.data == "sub:check")
+async def cb_check_subscription(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    التحقق الفعلي من اشتراك المستخدم (زر «تحققت من الاشتراك»).
+
+    يُعاد الفحص من تيليجرام دون الاعتماد على الذاكرة المؤقتة، وعند النجاح
+    تُفتح القائمة الرئيسية مباشرة.
+    """
+    await callback.answer(tr("subscribe_checking", lang))
+
+    ok, missing = await check_subscription(
+        callback.bot, db, settings, callback.from_user.id, force=True
+    )
+
+    if ok:
+        try:
+            await callback.message.edit_text(
+                text=tr("subscribe_success", lang),
+                parse_mode="HTML",
+            )
+        except TelegramAPIError:
+            await callback.message.answer(
+                text=tr("subscribe_success", lang), parse_mode="HTML"
+            )
+        await show_main_menu(bot=callback.bot, chat_id=callback.from_user.id, lang=lang)
+        return
+
+    try:
+        await callback.message.edit_text(
+            text=tr("subscribe_failed", lang),
+            parse_mode="HTML",
+            reply_markup=subscribe_keyboard(lang, missing),
+        )
+    except TelegramAPIError:
+        await callback.message.answer(
+            text=tr("subscribe_failed", lang),
+            parse_mode="HTML",
+            reply_markup=subscribe_keyboard(lang, missing),
+        )
+
+
 @router.callback_query(F.data == "menu:home")
-async def cb_home(callback: CallbackQuery, db: Database, lang: str) -> None:
+async def cb_home(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """العودة للقائمة الرئيسية — بعد التأكد من الاشتراك."""
+    if not await enforce_subscription(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        user_id=callback.from_user.id,
+        lang=lang,
+    ):
+        await callback.answer(tr("subscribe_alert", lang))
+        return
     await show_main_menu(bot=callback.bot, chat_id=callback.from_user.id, lang=lang)
     await callback.answer()
 
@@ -874,7 +982,11 @@ async def send_episode_file(
         user_id=user_id,
         lang=lang,
         caption=caption,
+        db=db,
     )
+    if delivered is None:
+        # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً
+        return
     if not delivered:
         await callback.message.answer(
             tr("send_failed", lang),
@@ -1265,7 +1377,7 @@ async def grant_pass_from_link(
         episode = await db.get_episode(int(episode_id))
         movie = await db.get_movie(int(movie_id))
         if episode and movie:
-            await deliver_episode(
+            delivered = await deliver_episode(
                 bot=message.bot,
                 settings=settings,
                 episode=episode,
@@ -1275,7 +1387,10 @@ async def grant_pass_from_link(
                     f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
                     f"🎥 {episode.get('quality') or '720p'}"
                 ),
+                db=db,
             )
+            if delivered is None:
+                return
             await db.register_view(user_id, int(movie_id), int(episode_id))
             await db.increment_watch_count(user_id)
             await db.set_last_watched(user_id, int(movie_id), int(episode_id))
@@ -1390,7 +1505,7 @@ async def cb_pass_verify(
         episode = await db.get_episode(int(episode_id))
         movie = await db.get_movie(int(movie_id))
         if episode and movie:
-            await deliver_episode(
+            delivered = await deliver_episode(
                 bot=callback.bot,
                 settings=settings,
                 episode=episode,
@@ -1400,7 +1515,10 @@ async def cb_pass_verify(
                     f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
                     f"🎥 {episode.get('quality') or '720p'}"
                 ),
+                db=db,
             )
+            if delivered is None:
+                return
             await db.register_view(user_id, int(movie_id), int(episode_id))
             await db.increment_watch_count(user_id)
             await db.set_last_watched(user_id, int(movie_id), int(episode_id))
@@ -1453,7 +1571,7 @@ async def cb_pass_points(
         episode = await db.get_episode(int(episode_id))
         movie = await db.get_movie(int(movie_id))
         if episode and movie:
-            await deliver_episode(
+            delivered = await deliver_episode(
                 bot=callback.bot,
                 settings=settings,
                 episode=episode,
@@ -1463,7 +1581,10 @@ async def cb_pass_points(
                     f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
                     f"🎥 {episode.get('quality') or '720p'}"
                 ),
+                db=db,
             )
+            if delivered is None:
+                return
             await db.register_view(user_id, int(movie_id), int(episode_id))
             await db.increment_watch_count(user_id)
             await db.set_last_watched(user_id, int(movie_id), int(episode_id))

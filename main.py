@@ -286,6 +286,22 @@ async def selftest_handler(request: web.Request) -> web.Response:
     if ai_report:
         payload["ai"] = ai_report
 
+    # فحص الاشتراك الإجباري (?sub=1) — يتحقق من قدرة الخادم المنشور
+    # على قراءة عضوية الأعضاء في القناة الرئيسية فعلياً.
+    if request.query.get("sub") in ("1", "true", "yes"):
+        try:
+            from subscription import check_subscription
+
+            db_ref = request.app.get("db")
+            is_sub, missing = await check_subscription(
+                bot, db_ref, settings, settings.admin_id, force=True
+            )
+            payload["subscription"] = (
+                f"admin subscribed: {is_sub} | missing: {missing}"
+            )
+        except Exception as exc:  # pragma: no cover - تشخيص فقط
+            payload["subscription"] = f"error: {type(exc).__name__}: {exc}"
+
     return web.Response(
         text="تم بنجاح | " + json.dumps(payload, ensure_ascii=False),
         content_type="text/plain",
@@ -398,6 +414,22 @@ async def on_startup(
         await bot.set_my_commands(COMMANDS)
     except Exception as exc:  # pragma: no cover - شبكة
         logger.warning("تعذّر ضبط أوامر البوت: %s", exc)
+
+    # --- التحقق من جاهزية فحص الاشتراك الإجباري ---
+    # (يتطلب أن يكون البوت مشرفاً في القناة الرئيسية)
+    try:
+        await bot.get_chat_member(settings.main_channel_id, bot.id)
+        logger.info(
+            "فحص الاشتراك الإجباري جاهز على القناة %s.",
+            settings.main_channel_id,
+        )
+    except Exception as exc:  # pragma: no cover - تشخيص فقط
+        logger.warning(
+            "تعذّر فحص العضوية في القناة الرئيسية %s: %s — تأكد أن البوت "
+            "مشرف فيها (مع صلاحية قراءة الأعضاء) وإلا لن يتمكّن أحد من المشاهدة.",
+            settings.main_channel_id,
+            exc,
+        )
 
     # --- نبض حياة البوت (للتشخيص متعدد البوتات) ---
     token_hash = hashlib.sha256(settings.bot_token.encode()).hexdigest()[:16]

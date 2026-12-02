@@ -123,6 +123,10 @@ class Settings:
     media_delete_after: int = 60                  # ثوانٍ لحذف الملف بعد الإرسال
     delete_warning_enabled: bool = True
 
+    # --- الاشتراك الإجباري ---
+    force_subscribe_enabled: bool = True
+    force_subscribe_channels: tuple[str, ...] = field(default_factory=tuple)
+
     # --- نظام التصاريح والنقاط ---
     watch_pass_hours: int = 24
     points_per_referral: int = 10
@@ -240,6 +244,8 @@ def load_settings() -> Settings:
         ai_enabled=_get_bool("AI_ENABLED", True),
         media_delete_after=_get_int("MEDIA_DELETE_AFTER", 60),
         delete_warning_enabled=_get_bool("DELETE_WARNING_ENABLED", True),
+        force_subscribe_enabled=_get_bool("FORCE_SUBSCRIBE_ENABLED", True),
+        force_subscribe_channels=_get_list("FORCE_SUBSCRIBE_CHANNELS"),
         watch_pass_hours=_get_int("WATCH_PASS_HOURS", 24),
         points_per_referral=_get_int("POINTS_PER_REFERRAL", 10),
         points_to_unlock=_get_int("POINTS_TO_UNLOCK", 20),

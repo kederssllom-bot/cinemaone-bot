@@ -62,6 +62,11 @@ services:
         value: https://cinemaone-bot.onrender.com
       - key: AI_SITE_NAME
         value: Cinema One Bot
+      # --- الاشتراك الإجباري ---
+      - key: FORCE_SUBSCRIBE_ENABLED
+        value: "true"
+      - key: FORCE_SUBSCRIBE_CHANNELS
+        sync: false          # قنوات إضافية (تُدار أساساً من لوحة الأدمن)
       # --- الحماية والتصاريح ---
       - key: SHORTENER_ENABLED
         value: "false"

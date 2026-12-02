@@ -635,10 +635,73 @@ def admin_settings_keyboard(lang: str, shortener_on: bool) -> InlineKeyboardMark
                 )
             ],
             [
+                styled_button(
+                    tr("admin_btn_force_sub", lang),
+                    callback_data="adm:force_sub",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
                 styled_button(tr("btn_back", lang), callback_data="adm:menu"),
             ],
         ]
     )
+
+
+def admin_force_sub_keyboard(
+    lang: str,
+    extra_channels: Sequence[str],
+    enabled: bool,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة إدارة قنوات الاشتراك الإجباري.
+
+    تعرض القناة الرئيسية (لا تُزال) ثم القنوات الإضافية مع زر إزالة لكل
+    منها، وزر إضافة قناة جديدة، ومفتاح تفعيل/تعطيل الميزة.
+    """
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            styled_button(
+                tr("admin_btn_force_sub", lang)
+                + ": "
+                + tr("admin_state_on" if enabled else "admin_state_off", lang),
+                callback_data="adm:tgl_force_sub",
+                style=STYLE_SUCCESS if enabled else STYLE_DANGER,
+            )
+        ]
+    ]
+
+    for index, channel in enumerate(extra_channels):
+        link = None
+        name = channel.lstrip("@")
+        if not name.lstrip("-").isdigit():
+            link = f"https://t.me/{name}"
+        rows.append(
+            [
+                styled_button(
+                    f"📢 {name}",
+                    url=link,
+                    style=STYLE_PRIMARY,
+                ),
+                styled_button(
+                    tr("admin_force_sub_remove_btn", lang),
+                    callback_data=f"adm:force_sub_remove:{index}",
+                    style=STYLE_DANGER,
+                ),
+            ]
+        )
+
+    rows.append(
+        [
+            styled_button(
+                tr("admin_force_sub_add_btn", lang),
+                callback_data="adm:force_sub_add",
+                style=STYLE_SUCCESS,
+            )
+        ]
+    )
+    rows.append([styled_button(tr("btn_back", lang), callback_data="adm:settings")])
+    return build_keyboard(rows)
 
 
 def admin_requests_keyboard(requests: Sequence[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:

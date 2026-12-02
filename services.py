@@ -207,19 +207,37 @@ async def deliver_episode(
     lang: str,
     *,
     caption: str | None = None,
-) -> bool:
+    db: Any | None = None,
+) -> bool | None:
     """
     إرسال حلقة إلى المستخدم مع التحذير والحذف التلقائي.
 
     تسلسل العمل:
+        0. **حارس الاشتراك الإجباري**: لا يُسلَّم أي ملف قبل أن يؤكد
+           تيليجرام أن المستخدم مشترك في القناة الرئيسية (وأي قنوات
+           إجبارية إضافية).
         1. نسخ الرسالة من قناة الأرشيف (copy_message) — وهذا ما يجعل
            الملف متاحاً للبوتات الاحتياطية كلها.
         2. إن تعذّر النسخ، يُرسل file_id مباشرةً (يعمل للبوت الناشر فقط).
         3. إرسال رسالة تحذير فصحى تذكر مهلة الحذف.
         4. جدولة حذف الملف والتحذير معاً عبر asyncio.create_task.
 
-    تعيد True عند النجاح و False عند الفشل.
+    تعيد True عند النجاح، False عند الفشل، وNone عند الحجب بسبب
+    عدم الاشتراك (وفي هذه الحالة أُرسلت رسالة الطلب مسبقاً).
     """
+    if db is not None:
+        from subscription import enforce_subscription
+
+        allowed = await enforce_subscription(
+            bot=bot, db=db, settings=settings, user_id=user_id, lang=lang
+        )
+        if not allowed:
+            logger.info(
+                "تم منع تسليم الحلقة %s للمستخدم %s (غير مشترك).",
+                episode.get("id"), user_id,
+            )
+            return None
+
     sent_id: int | None = None
 
     archive_chat_id = episode.get("archive_chat_id")

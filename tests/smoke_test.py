@@ -180,10 +180,30 @@ class FakeBot:
         self.copies: list[dict[str, Any]] = []
         # محاكاة دقيقة لـ aiogram: Bot.me طريقة غير متزامنة وليست خاصية
         self._me = SimpleNamespace(id=1, username="CinemaOne1_Bot")
+        self.member_status = "member"
+        self.member_is_member = True
+        self.documents: list[dict[str, Any]] = []
 
     async def me(self) -> SimpleNamespace:
         """محاكاة Bot.me() في aiogram 3 (Cached alias for getMe)."""
         return self._me
+
+    async def get_chat_member(self, chat_id: Any, user_id: int) -> Any:
+        """محاكاة getChatMember — تعكس عضوية المستخدم في القناة."""
+        return SimpleNamespace(
+            status=self.member_status,
+            is_member=self.member_is_member,
+        )
+
+    async def get_chat(self, chat_id: Any) -> Any:
+        """محاكاة getChat."""
+        return SimpleNamespace(id=-100, type="channel", username="TestChannel")
+
+    async def send_document(self, chat_id: int, document: str, **kwargs: Any) -> FakeMessage:
+        """محاكاة إرسال ملف."""
+        message = FakeMessage(chat_id=chat_id)
+        self.documents.append({"chat_id": chat_id, "document": document, **kwargs})
+        return message
 
     async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> FakeMessage:
         message = FakeMessage(text=text, chat_id=chat_id)
@@ -1122,6 +1142,247 @@ async def test_free_chat(db: Database) -> None:
     )
 
 
+
+# ---------------------------------------------------------------------------
+# 13) الاشتراك الإجباري (Force Subscribe)
+# ---------------------------------------------------------------------------
+async def test_force_subscribe(db: Database) -> None:
+    """اختبارات الاشتراك الإجباري: التحقق الحقيقي والمنع ولوحة الأدمن."""
+    import subscription as sub
+
+    settings = SimpleNamespace(
+        main_channel_id="@CinemaOne_AR",
+        force_subscribe_enabled=True,
+        admin_id=111,
+    )
+
+    check(sub.normalize_channel("MyChannel") == "@MyChannel", "توحيد اسم القناة")
+    check(sub.normalize_channel("@MyChannel") == "@MyChannel", "توحيد اسم القناة مع @")
+    check(
+        sub.normalize_channel("-1001234567890") == "-1001234567890",
+        "الإبقاء على المعرّف الرقمي",
+    )
+    check(
+        sub.channel_public_link("@CinemaOne_AR") == "https://t.me/CinemaOne_AR",
+        "رابط الانضمام المباشر",
+    )
+    check(
+        sub.channel_public_link("-1001234567890") is None,
+        "لا رابط مباشر للقنوات الرقمية",
+    )
+
+    check(
+        await sub.is_force_subscribe_enabled(db, settings),
+        "الاشتراك الإجباري مفعّل افتراضياً",
+    )
+    await db.set_setting(sub.SETTING_ENABLED, "0")
+    check(
+        not await sub.is_force_subscribe_enabled(db, settings),
+        "إمكانية تعطيل الميزة من لوحة الأدمن",
+    )
+    await db.set_setting(sub.SETTING_ENABLED, "1")
+
+    required = await sub.get_required_channels(db, settings)
+    check("@CinemaOne_AR" in required, "القناة الرئيسية مطلوبة دائماً")
+    check(required == ["@CinemaOne_AR"], "لا قنوات إضافية افتراضياً")
+
+    await sub.set_extra_channels(db, ["@ExtraOne", "-100999"])
+    extras = await sub.get_extra_channels(db)
+    check(len(extras) == 2, "إضافة قنوات إجبارية إضافية")
+    check(
+        len(await sub.get_required_channels(db, settings)) == 3,
+        "الدمج مع القناة الرئيسية",
+    )
+    await sub.set_extra_channels(db, extras[:1])
+    check(
+        len(await sub.get_extra_channels(db)) == 1,
+        "إزالة قناة إجبارية إضافية",
+    )
+    await sub.set_extra_channels(db, [])
+
+    bot = FakeBot()
+    bot.member_status = "member"
+    sub._cache.clear()
+    check(
+        await sub.is_subscribed_to(bot, "@CinemaOne_AR", 555),
+        "المشترك المؤكَّد يُقبل",
+    )
+    bot.member_status = "left"
+    sub._cache.clear()
+    check(
+        not await sub.is_subscribed_to(bot, "@CinemaOne_AR", 555),
+        "غير المشترك يُرفض",
+    )
+    bot.member_status = "restricted"
+    bot.member_is_member = True
+    sub._cache.clear()
+    check(
+        await sub.is_subscribed_to(bot, "@CinemaOne_AR", 555),
+        "العضو المقيّد المشترك يُقبل",
+    )
+    bot.member_status = "left"
+
+    sub._cache.clear()
+    ok, missing = await sub.check_subscription(bot, db, settings, 555)
+    check(not ok, "المستخدم غير المشترك لا يجتاز الفحص")
+    check(missing == ["@CinemaOne_AR"], "القناة الناقصة مُبلَّغ عنها")
+
+    bot2 = FakeBot()
+    bot2.member_status = "left"
+    sub._cache.clear()
+    allowed = await sub.enforce_subscription(
+        bot=bot2, db=db, settings=settings, user_id=555, lang="ar"
+    )
+    check(not allowed, "الحارس يمنع المتابعة عند عدم الاشتراك")
+    check(len(bot2.messages) == 1, "إرسال رسالة طلب الاشتراك")
+    if bot2.messages:
+        text = bot2.messages[0].get("text") or ""
+        check("@CinemaOne_AR" in text, "ذكر القناة الرئيسية في الرسالة")
+        check("اشتراك في القناة مطلوب" in text, "نص الطلب صحيح")
+        markup = bot2.messages[0].get("reply_markup")
+        buttons = markup.inline_keyboard if markup else []
+        labels = [b.text for row in buttons for b in row]
+        check(
+            any("تحققت من الاشتراك" in label for label in labels),
+            "زر التحقق من الاشتراك موجود",
+        )
+        check(
+            any("اشترك في القناة" in label for label in labels),
+            "زر الاشتراك المباشر موجود",
+        )
+        check(
+            any(getattr(b, "url", None) for row in buttons for b in row),
+            "زر الانتقال إلى القناة",
+        )
+
+    bot3 = FakeBot()
+    bot3.member_status = "member"
+    sub._cache.clear()
+    allowed = await sub.enforce_subscription(
+        bot=bot3, db=db, settings=settings, user_id=555, lang="ar"
+    )
+    check(allowed, "المشترك يمرّ دون رسالة")
+    check(not bot3.messages, "لا رسالة طلب للمشتركين")
+
+    await db.set_setting(sub.SETTING_ENABLED, "0")
+    sub._cache.clear()
+    bot4 = FakeBot()
+    bot4.member_status = "left"
+    allowed = await sub.enforce_subscription(
+        bot=bot4, db=db, settings=settings, user_id=555, lang="ar"
+    )
+    check(allowed, "تعطيل الميزة يلغي الحارس")
+    check(not bot4.messages, "لا رسالة طلب عند تعطيل الميزة")
+    await db.set_setting(sub.SETTING_ENABLED, "1")
+
+    from services import deliver_episode
+
+    sub._cache.clear()
+    bot5 = FakeBot()
+    bot5.member_status = "left"
+    result = await deliver_episode(
+        bot=bot5,
+        settings=SimpleNamespace(
+            media_delete_after=60,
+            delete_warning_enabled=True,
+            main_channel_id="@CinemaOne_AR",
+            force_subscribe_enabled=True,
+        ),
+        episode={"id": 1, "file_id": "FAKE_FILE_ID", "quality": "720p"},
+        user_id=555,
+        lang="ar",
+        db=db,
+    )
+    check(result is None, "لا يُسلَّم الملف لغير المشترك")
+    check(not bot5.documents, "لم يُرسل أي ملف لغير المشترك")
+    check(not bot5.copies, "لم يُنسخ أي ملف من الأرشيف لغير المشترك")
+
+    sub._cache.clear()
+    bot6 = FakeBot()
+    bot6.member_status = "member"
+    result = await deliver_episode(
+        bot=bot6,
+        settings=SimpleNamespace(
+            media_delete_after=60,
+            delete_warning_enabled=True,
+            main_channel_id="@CinemaOne_AR",
+            force_subscribe_enabled=True,
+        ),
+        episode={"id": 1, "file_id": "FAKE_FILE_ID", "quality": "720p"},
+        user_id=555,
+        lang="ar",
+        db=db,
+    )
+    check(result is True, "تسليم الملف للمشترك يعمل")
+    check(len(bot6.documents) == 1, "أُرسل الملف للمشترك")
+
+    bot7 = FakeBot()
+    bot7.member_status = "left"
+    sub._cache.clear()
+    callback = FakeCallbackQuery(data="sub:check", message=FakeMessage(text="اشتراك"))
+    callback.bot = bot7
+    await user_handlers.cb_check_subscription(
+        callback=callback,
+        db=db,
+        settings=settings,
+        lang="ar",
+    )
+    texts7 = [m.get("text") or "" for m in bot7.messages] + [
+        m.get("text") or "" for m in bot7.edits
+    ]
+    check(
+        any("لم يتم التحقق" in text for text in texts7),
+        "رسالة فشل التحقق عند عدم الاشتراك",
+    )
+
+    bot8 = FakeBot()
+    bot8.member_status = "member"
+    sub._cache.clear()
+    callback = FakeCallbackQuery(data="sub:check", message=FakeMessage(text="اشتراك"))
+    callback.bot = bot8
+    await user_handlers.cb_check_subscription(
+        callback=callback,
+        db=db,
+        settings=settings,
+        lang="ar",
+    )
+    texts8 = [m.get("text") or "" for m in bot8.messages] + [
+        m.get("text") or "" for m in bot8.edits
+    ]
+    check(
+        any("تم التحقق" in text for text in texts8),
+        "رسالة نجاح التحقق بعد الاشتراك",
+    )
+
+    from admin_handlers import cb_admin_force_sub
+
+    bot9 = FakeBot()
+    admin_callback = FakeCallbackQuery(
+        data="adm:force_sub", message=FakeMessage(text="/admin"), user_id=111
+    )
+    admin_callback.bot = bot9
+    await cb_admin_force_sub(
+        callback=admin_callback,
+        db=db,
+        settings=settings,
+        lang="ar",
+    )
+    check(len(bot9.messages) == 1, "لوحة إدارة قنوات الاشتراك في الأدمن")
+    if bot9.messages:
+        markup = bot9.messages[0].get("reply_markup")
+        labels = [
+            b.text for row in (markup.inline_keyboard if markup else []) for b in row
+        ]
+        check(
+            any("إضافة قناة" in label for label in labels),
+            "زر إضافة قناة إجبارية في الأدمن",
+        )
+        check(
+            any("الاشتراك الإجباري" in label for label in labels),
+            "زر تفعيل/تعطيل في الأدمن",
+        )
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
@@ -1149,6 +1410,7 @@ async def main() -> int:
         await test_bot_username_resolution(db)
         await test_ai_and_branding(db)
         await test_free_chat(db)
+        await test_force_subscribe(db)
 
         await db.close()
 

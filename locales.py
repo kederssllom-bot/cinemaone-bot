@@ -488,6 +488,120 @@ TEXT: dict[str, dict[str, str]] = {
         "en": "🎁 Your invite was registered. {points} points were added to your balance.",
     },
 
+
+    # =======================================================================
+    # الاشتراك الإجباري (Force Subscribe)
+    # =======================================================================
+    "subscribe_required_title": {
+        "ar": "📢 اشتراك في القناة مطلوب",
+        "en": "📢 A subscription is required",
+    },
+    "subscribe_required_body": {
+        "ar": "للمتابعة واستخدام البوت ومشاهدة الأفلام والمسلسلات، "
+              "اشترك أولاً في القنوات التالية:",
+        "en": "To continue, use the bot and watch movies and series, "
+              "please subscribe to the following channels first:",
+    },
+    "subscribe_required_note": {
+        "ar": "بعد الاشتراك، اضغط زر «تحققت من الاشتراك» وسنتحقق من اشتراكك "
+              "فوراً للدخول.",
+        "en": "After subscribing, tap \"I've subscribed\" and we will verify "
+              "it immediately.",
+    },
+    "subscribe_btn_join": {
+        "ar": "📢 اشترك في القناة",
+        "en": "📢 Subscribe to the channel",
+    },
+    "subscribe_btn_check": {
+        "ar": "✅ تحققت من الاشتراك",
+        "en": "✅ I've subscribed",
+    },
+    "subscribe_checking": {
+        "ar": "🔄 جارٍ التحقق من اشتراكك...",
+        "en": "🔄 Verifying your subscription...",
+    },
+    "subscribe_success": {
+        "ar": "✅ تم التحقق من اشتراكك. أهلاً بك! 🎬",
+        "en": "✅ Your subscription is verified. Welcome! 🎬",
+    },
+    "subscribe_failed": {
+        "ar": "⚠️ لم يتم التحقق بعد. تأكد أنك اشتركت في القناة ثم أعد المحاولة.",
+        "en": "⚠️ Not verified yet. Make sure you subscribed, then try again.",
+    },
+    "subscribe_check_error": {
+        "ar": "⚠️ تعذّر التحقق الآن. حاول بعد قليل.",
+        "en": "⚠️ Could not verify right now. Please try again shortly.",
+    },
+    "subscribe_alert": {
+        "ar": "📢 اشترك في القناة أولاً للمتابعة.",
+        "en": "📢 Please subscribe to the channel first.",
+    },
+
+    # =======================================================================
+    # لوحة الأدمن — الاشتراك الإجباري
+    # =======================================================================
+    "admin_btn_force_sub": {
+        "ar": "📢 قنوات الاشتراك الإجباري",
+        "en": "📢 Mandatory subscription channels",
+    },
+    "admin_force_sub_title": {
+        "ar": "📢 <b>الاشتراك الإجباري</b>\n\nالحالة: {state}\n\n"
+              "<b>القنوات المطلوبة للاشتراك:</b>\n{channels}\n\n"
+              "{main_hint}",
+        "en": "📢 <b>Mandatory subscription</b>\n\nStatus: {state}\n\n"
+              "<b>Channels users must join:</b>\n{channels}\n\n"
+              "{main_hint}",
+    },
+    "admin_force_sub_channel_line": {
+        "ar": "• {channel}",
+        "en": "• {channel}",
+    },
+    "admin_force_sub_main_note": {
+        "ar": "ℹ️ القناة الرئيسية مطلوبة دائماً ولا يمكن إزالتها.",
+        "en": "ℹ️ The main channel is always required and cannot be removed.",
+    },
+    "admin_force_sub_empty": {
+        "ar": "لا توجد قنوات إجبارية إضافية.",
+        "en": "There are no additional mandatory channels.",
+    },
+    "admin_force_sub_add_btn": {
+        "ar": "➕ إضافة قناة إجبارية",
+        "en": "➕ Add a mandatory channel",
+    },
+    "admin_force_sub_remove_btn": {
+        "ar": "🗑 إزالة",
+        "en": "🗑 Remove",
+    },
+    "admin_force_sub_prompt": {
+        "ar": "📎 أرسل اسم القناة (مثال: <code>@MyChannel</code>) أو معرّفها "
+              "الرقمي (<code>-1001234567890</code>).\n\n"
+              "يجب أن يكون البوت مشرفاً في القناة مع صلاحية قراءة الأعضاء، "
+              "وأن تكون القناة عامة لتظهر زر الاشتراك المباشر.\n\n"
+              "أرسل <code>إلغاء</code> للتراجع.",
+        "en": "📎 Send the channel username (e.g. <code>@MyChannel</code>) or its "
+              "numeric id (<code>-1001234567890</code>).\n\n"
+              "The bot must be an admin there with member-reading rights, and "
+              "the channel must be public for the direct subscribe button.\n\n"
+              "Send <code>cancel</code> to abort.",
+    },
+    "admin_force_sub_added": {
+        "ar": "✅ تمت إضافة القناة <b>{channel}</b> إلى قنوات الاشتراك الإجباري.",
+        "en": "✅ Channel <b>{channel}</b> was added to the mandatory list.",
+    },
+    "admin_force_sub_removed": {
+        "ar": "✅ تمت إزالة القناة <b>{channel}</b>.",
+        "en": "✅ Channel <b>{channel}</b> was removed.",
+    },
+    "admin_force_sub_invalid": {
+        "ar": "⚠️ تعذّر التحقق من القناة. تأكد أن البوت مشرف فيها (مع صلاحية "
+              "قراءة الأعضاء) وأن المعرّف صحيح.",
+        "en": "⚠️ Could not verify that channel. Make sure the bot is an admin "
+              "there (with member-reading rights) and that the id is correct.",
+    },
+    "admin_force_sub_duplicate": {
+        "ar": "ℹ️ هذه القناة مضافة مسبقاً.",
+        "en": "ℹ️ That channel is already on the list.",
+    },
     # =======================================================================
     # نظام التصاريح والنقاط
     # =======================================================================

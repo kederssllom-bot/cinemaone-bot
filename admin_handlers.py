@@ -52,6 +52,7 @@ from keyboards import (
     admin_reports_keyboard,
     admin_requests_keyboard,
     admin_search_results_keyboard,
+    admin_force_sub_keyboard,
     admin_settings_keyboard,
     build_keyboard,
     channel_post_keyboard,
@@ -61,6 +62,12 @@ from keyboards import (
 from locales import channel_name, tr
 from middlewares import is_admin, resolve_bot_username
 from services import build_movie_caption, format_number, notify_admin
+from subscription import (
+    get_extra_channels,
+    is_force_subscribe_enabled,
+    normalize_channel,
+    set_extra_channels,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +101,7 @@ class AdminFlow(StatesGroup):
     waiting_custom_buttons = State()  # أزرار المنشور المخصص
     waiting_vip = State()           # منح عضوية VIP
     waiting_import = State()        # انتظار ملف CSV للاستيراد
+    waiting_force_sub = State()     # انتظار قناة اشتراك إجباري
 
 
 # ---------------------------------------------------------------------------
@@ -1497,6 +1505,188 @@ async def cb_admin_toggle_shortener(
         tr("admin_state_on" if new_state else "admin_state_off", lang)
     )
 
+
+
+# ===========================================================================
+# 7.1) إدارة قنوات الاشتراك الإجباري
+# ===========================================================================
+@router.callback_query(F.data == "adm:force_sub")
+async def cb_admin_force_sub(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض لوحة إدارة قنوات الاشتراك الإجباري."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    enabled = await is_force_subscribe_enabled(db, settings)
+    extras = await get_extra_channels(db)
+    main = normalize_channel(str(settings.main_channel_id or ""))
+
+    lines = [tr("admin_force_sub_channel_line", lang, channel=main or "—")]
+    for channel in extras:
+        lines.append(tr("admin_force_sub_channel_line", lang, channel=channel))
+
+    await callback.message.answer(
+        text=tr(
+            "admin_force_sub_title",
+            lang,
+            state=tr("admin_state_on" if enabled else "admin_state_off", lang),
+            channels="\n".join(lines),
+            main_hint=tr("admin_force_sub_main_note", lang),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_force_sub_keyboard(lang, extras, enabled),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:tgl_force_sub")
+async def cb_admin_toggle_force_sub(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """تفعيل/تعطيل الاشتراك الإجباري."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    new_state = await db.toggle_bool_setting(
+        "force_subscribe_enabled",
+        bool(getattr(settings, "force_subscribe_enabled", True)),
+    )
+    extras = await get_extra_channels(db)
+    main = normalize_channel(str(settings.main_channel_id or ""))
+    lines = [tr("admin_force_sub_channel_line", lang, channel=main or "—")]
+    for channel in extras:
+        lines.append(tr("admin_force_sub_channel_line", lang, channel=channel))
+
+    await callback.message.answer(
+        text=tr(
+            "admin_force_sub_title",
+            lang,
+            state=tr("admin_state_on" if new_state else "admin_state_off", lang),
+            channels="\n".join(lines),
+            main_hint=tr("admin_force_sub_main_note", lang),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_force_sub_keyboard(lang, extras, new_state),
+    )
+    await callback.answer(
+        tr("admin_state_on" if new_state else "admin_state_off", lang)
+    )
+
+
+@router.callback_query(F.data.startswith("adm:force_sub_remove:"))
+async def cb_admin_force_sub_remove(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """إزالة قناة إجبارية إضافية (القناة الرئيسية لا تُزال)."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        index = int(parts[-1])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    extras = await get_extra_channels(db)
+    if index < 0 or index >= len(extras):
+        await callback.answer()
+        return
+
+    removed = extras.pop(index)
+    await set_extra_channels(db, extras)
+    await callback.message.answer(
+        text=tr("admin_force_sub_removed", lang, channel=removed),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:force_sub_add")
+async def cb_admin_force_sub_add(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب اسم القناة الإجبارية الإضافية."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_force_sub)
+    await callback.message.answer(
+        text=tr("admin_force_sub_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_force_sub)
+async def on_admin_force_sub_input(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    bot: Any,
+) -> None:
+    """استقبال القناة الإجبارية الإضافية والتحقق منها قبل الحفظ."""
+    if not is_admin(message, settings):
+        return
+
+    raw = (message.text or "").strip()
+    if raw.lower() in {"إلغاء", "الغاء", "cancel", "/cancel"}:
+        await state.clear()
+        await message.answer(tr("btn_cancel", lang))
+        return
+
+    channel = normalize_channel(raw)
+    if not channel:
+        await message.answer(tr("admin_force_sub_invalid", lang))
+        return
+
+    extras = await get_extra_channels(db)
+    main = normalize_channel(str(settings.main_channel_id or ""))
+    if channel == main or channel in extras:
+        await message.answer(tr("admin_force_sub_duplicate", lang))
+        return
+
+    # التحقق الفعلي: القناة موجودة، والبوت مشرف فيها ويستطيع قراءة الأعضاء
+    try:
+        await bot.get_chat(channel)
+        await bot.get_chat_member(channel, message.from_user.id)
+    except Exception:
+        await message.answer(tr("admin_force_sub_invalid", lang))
+        return
+
+    extras.append(channel)
+    await set_extra_channels(db, extras)
+    await state.clear()
+    await message.answer(
+        text=tr("admin_force_sub_added", lang, channel=channel),
+        parse_mode="HTML",
+        reply_markup=admin_force_sub_keyboard(
+            lang, extras, await is_force_subscribe_enabled(db, settings)
+        ),
+    )
 
 # ===========================================================================
 # 8) منح عضوية VIP
