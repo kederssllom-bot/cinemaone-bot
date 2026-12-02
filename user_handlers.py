@@ -26,7 +26,9 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 
 from database import Database
@@ -42,6 +44,11 @@ from keyboards import (
     main_menu_keyboard,
     movie_keyboard,
     pass_keyboard,
+    admin_payments_keyboard,
+    profile_keyboard,
+    premium_exhausted_keyboard,
+    premium_methods_keyboard,
+    premium_plans_keyboard,
     qualities_keyboard,
     rating_keyboard,
     seasons_keyboard,
@@ -49,6 +56,7 @@ from keyboards import (
     watchlist_keyboard,
 )
 from locales import channel_name, clean_ai_text, rank_name, rank_next_threshold, tr
+import premium
 from services import (
     build_file_caption,
     build_movie_caption,
@@ -89,6 +97,7 @@ class UserFlow(StatesGroup):
     waiting_request = State()   # انتظار اسم العمل المطلوب
     waiting_search = State()    # انتظار كلمة البحث
     waiting_ai = State()        # انتظار سؤال المساعد الذكي
+    waiting_payment_proof = State()  # انتظار صورة إثبات الدفع
 
 
 # ---------------------------------------------------------------------------
@@ -219,25 +228,53 @@ async def render_movie(
     )
 
 
-async def needs_watch_pass(db: Database, settings: Any, user_id: int) -> bool:
+async def evaluate_content_access(
+    db: Database,
+    settings: Any,
+    user_id: int,
+) -> dict[str, Any]:
     """
-    هل يحتاج المستخدم إلى تصريح مشاهدة قبل التشغيل؟
+    تقييم صلاحية المستخدم للوصول إلى المحتوى.
 
-    تُعتمد البوابة التالية:
-        * نظام اختصار الروابط مفعّل.
-        * المستخدم ليس عضو VIP.
-        * لا يوجد تصريح مشاهدة سارٍ.
+    يعتمد على وحدة premium التي تجمع:
+        * عضوية VIP — تسري على البوتات الثلاثة معاً (جدول users).
+        * تصريح المشاهدة الممنوح باستبدال النقاط.
+        * المشاهدات المجانية اليومية — موحّدة عبر قاعدة البيانات المشتركة.
+        * رابط الاختصار المربح.
+
+    تُعيد قاموساً فيه:
+        level      : direct | quota | exhausted
+        needs_link : هل يجب المرور برابط الاختصار؟
+        consume    : هل تُحتسب مشاهدة مجانية عند التسليم؟
     """
-    enabled = await db.get_bool_setting(
-        "shortener_enabled", settings.shortener_enabled_default
+    return await premium.evaluate_access(db, settings, user_id)
+
+
+async def show_quota_exhausted(
+    bot: Any,
+    chat_id: int,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    عرض خيارات ما بعد نفاد المشاهدات اليومية.
+
+    ثلاثة مخارج: شراء VIP، أو استبدال النقاط، أو دعوة الأصدقاء.
+    """
+    quota = await premium.get_quota(db, settings, chat_id)
+    hours = int(quota.get("window_hours") or 24)
+    text = (
+        f"{tr('premium_exhausted_title', lang)}\n\n"
+        f"{tr('premium_exhausted_body', lang)}\n\n"
+        f"{tr('premium_exhausted_renew', lang, hours=hours)}"
     )
-    if not enabled:
-        return False
-    if await db.is_vip(user_id):
-        return False
-    if await db.get_watch_pass(user_id):
-        return False
-    return True
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        parse_mode="HTML",
+        reply_markup=premium_exhausted_keyboard(lang),
+    )
 
 
 async def show_pass_gate(
@@ -251,20 +288,37 @@ async def show_pass_gate(
     state: FSMContext,
 ) -> None:
     """
-    عرض بوابة التصريح: إمّا رابط الاختصار (بلا مقابل) أو.points المدفوعة.
+    عرض بوابة التصريح: إمّا رابط الاختصار (بلا مقابل) أو النقاط المدفوعة.
     """
     await state.update_data(
         pending_movie_id=movie_id,
         pending_episode_id=episode_id,
     )
+    # الحفظ في قاعدة البيانات أيضاً: يضمن تسليم المحتوى حتى لو
+    # أُعيد تشغيل البوت أو تغيّر الجهاز بين الطلب والعودة من الرابط.
+    await db.set_pending_content(callback.from_user.id, movie_id, episode_id)
+
     points_needed = int(settings.points_to_unlock)
-    has_link = bool(settings.shortener_base_url)
+    shortener = await premium.get_shortener_config(db, settings)
+    has_link = bool(shortener["enabled"] and shortener["base_url"])
     keyboard = pass_keyboard(lang, points_needed, has_link)
 
-    text = (
-        f"{tr('pass_title', lang)}\n\n"
-        f"{tr('pass_body', lang, hours=settings.watch_pass_hours, points=points_needed)}"
-    )
+    quota = await premium.get_quota(db, settings, callback.from_user.id)
+    lines = [
+        tr("pass_title", lang),
+        tr("pass_body", lang, hours=settings.watch_pass_hours, points=points_needed),
+    ]
+    if quota["limit"]:
+        lines.append(
+            tr(
+                "premium_quota_line",
+                lang,
+                remaining=quota["remaining"],
+                limit=quota["limit"],
+            )
+        )
+    text = "\n\n".join(lines)
+
     try:
         await callback.message.edit_text(
             text=text,
@@ -633,10 +687,20 @@ async def cb_profile(callback: CallbackQuery, db: Database, settings: Any, lang:
         pass_status=pass_status,
         vip_status=vip_status,
     )
+
+    quota = await premium.get_quota(db, settings, user_id)
+    if await premium.is_enabled(db, settings) and quota["limit"]:
+        text += "\n" + tr(
+            "profile_quota_line",
+            lang,
+            remaining=quota["remaining"],
+            limit=quota["limit"],
+        )
+
     await callback.message.answer(
         text=text,
         parse_mode="HTML",
-        reply_markup=home_only_keyboard(lang),
+        reply_markup=profile_keyboard(lang, bool(vip_until)),
     )
     await callback.answer()
 
@@ -979,7 +1043,19 @@ async def cb_play_movie(
         await callback.answer(tr("movie_no_file", lang), show_alert=True)
         return
 
-    if await needs_watch_pass(db, settings, user_id):
+    access = await evaluate_content_access(db, settings, user_id)
+    if access["level"] == premium.ACCESS_EXHAUSTED:
+        await show_quota_exhausted(
+            bot=callback.bot,
+            chat_id=user_id,
+            db=db,
+            settings=settings,
+            lang=lang,
+        )
+        await callback.answer()
+        return
+
+    if access["needs_link"]:
         await show_pass_gate(
             bot=callback.bot,
             callback=callback,
@@ -1017,6 +1093,9 @@ async def cb_play_movie(
     await db.increment_watch_count(user_id)
     await db.set_last_watched(user_id, movie_id, int(episode["id"]))
 
+    if access and access.get("consume"):
+        await premium.consume_free_view(db, settings, user_id)
+
 
 @router.callback_query(F.data.regexp(r"^mv:\d+:ep:\d+$"))
 async def cb_play_episode(
@@ -1046,7 +1125,19 @@ async def cb_play_episode(
 
     user_id = callback.from_user.id
 
-    if await needs_watch_pass(db, settings, user_id):
+    access = await evaluate_content_access(db, settings, user_id)
+    if access["level"] == premium.ACCESS_EXHAUSTED:
+        await show_quota_exhausted(
+            bot=callback.bot,
+            chat_id=user_id,
+            db=db,
+            settings=settings,
+            lang=lang,
+        )
+        await callback.answer()
+        return
+
+    if access["needs_link"]:
         await show_pass_gate(
             bot=callback.bot,
             callback=callback,
@@ -1066,6 +1157,7 @@ async def cb_play_episode(
         lang=lang,
         movie_id=movie_id,
         episode=episode,
+        access=access,
     )
 
 
@@ -1102,7 +1194,19 @@ async def cb_play_quality(
     chosen = variants[index]
     user_id = callback.from_user.id
 
-    if await needs_watch_pass(db, settings, user_id):
+    access = await evaluate_content_access(db, settings, user_id)
+    if access["level"] == premium.ACCESS_EXHAUSTED:
+        await show_quota_exhausted(
+            bot=callback.bot,
+            chat_id=user_id,
+            db=db,
+            settings=settings,
+            lang=lang,
+        )
+        await callback.answer()
+        return
+
+    if access["needs_link"]:
         await show_pass_gate(
             bot=callback.bot,
             callback=callback,
@@ -1122,6 +1226,7 @@ async def cb_play_quality(
         lang=lang,
         movie_id=movie_id,
         episode=chosen,
+        access=access,
     )
 
 
@@ -1132,6 +1237,7 @@ async def send_episode_file(
     lang: str,
     movie_id: int,
     episode: dict[str, Any],
+    access: dict[str, Any] | None = None,
 ) -> None:
     """إرسال ملف الحلقة مع تسجيل المشاهدة وتحديث «آخر حلقة»."""
     user_id = callback.from_user.id
@@ -1164,6 +1270,9 @@ async def send_episode_file(
     await db.register_view(user_id, movie_id, int(episode["id"]))
     await db.increment_watch_count(user_id)
     await db.set_last_watched(user_id, movie_id, int(episode["id"]))
+
+    if access and access.get("consume"):
+        await premium.consume_free_view(db, settings, user_id)
 
 
 # ===========================================================================
@@ -1515,6 +1624,63 @@ async def on_search_text(
 # ===========================================================================
 # 6) نظام التصاريح والنقاط
 # ===========================================================================
+async def _deliver_pending(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    lang: str,
+    user_id: int,
+    state: FSMContext,
+    *,
+    consume: bool,
+) -> bool:
+    """
+    تسليم المحتوى المعلَّق بعد اجتياز البوابة.
+
+    تُعيد True إذا سُلّم الملف بنجاح.
+    """
+    data = await state.get_data()
+    movie_id = data.get("pending_movie_id")
+    episode_id = data.get("pending_episode_id")
+
+    if not (movie_id and episode_id):
+        # استرجاع النية من قاعدة البيانات (لو أُعيد تشغيل البوت أو
+        # كان الطلب من بوت آخر يشارك نفس القاعدة).
+        stored_movie, stored_episode = await db.get_pending_content(user_id)
+        movie_id = movie_id or stored_movie
+        episode_id = episode_id or stored_episode
+
+    if not (movie_id and episode_id):
+        return False
+
+    episode = await db.get_episode(int(episode_id))
+    movie = await db.get_movie(int(movie_id))
+    if not episode or not movie:
+        return False
+
+    delivered = await deliver_episode(
+        bot=bot,
+        settings=settings,
+        episode=episode,
+        user_id=user_id,
+        lang=lang,
+        caption=build_file_caption(movie, episode, lang),
+        db=db,
+    )
+    if not delivered:
+        return False
+
+    await db.register_view(user_id, int(movie_id), int(episode_id))
+    await db.increment_watch_count(user_id)
+    await db.set_last_watched(user_id, int(movie_id), int(episode_id))
+
+    if consume:
+        await premium.consume_free_view(db, settings, user_id)
+
+    await db.set_pending_content(user_id, None, None)
+    return True
+
+
 async def grant_pass_from_link(
     message: Message,
     db: Database,
@@ -1523,44 +1689,60 @@ async def grant_pass_from_link(
     state: FSMContext,
 ) -> None:
     """
-    منح تصريح المشاهدة عند عودة المستخدم من رابط الاختصار.
+    منح صلاحية المشاهدة عند عودة المستخدم من رابط الاختصار.
 
     المسار: المستخدم يفتح رابط الاختصار -> يعيد التوجيه إلى
-    https://t.me/<bot>?start=pass -> يُمنح التصريح لمدة 24 ساعة.
+    https://t.me/<bot>?start=pass.
+
+    مع نظام الاشتراكات مفعّل: تُحتسب مشاهدة مجانية واحدة من رصيده
+    اليومي. ومع تعطيل النظام: يُمنح تصريح مشاهدة لمدة 24 ساعة
+    (السلوك القديم).
     """
     user_id = message.from_user.id
     await db.set_link_used(user_id)
-    until = await db.set_watch_pass(user_id, settings.watch_pass_hours)
 
-    await message.answer(
-        text=tr("pass_granted", lang, hours=settings.watch_pass_hours),
-        parse_mode="HTML",
+    premium_mode = await premium.is_enabled(db, settings)
+    if not premium_mode:
+        await db.set_watch_pass(user_id, settings.watch_pass_hours)
+
+    access = await evaluate_content_access(db, settings, user_id)
+    if access["level"] == premium.ACCESS_EXHAUSTED:
+        await message.answer(
+            text=(
+                f"{tr('premium_exhausted_title', lang)}\n\n"
+                f"{tr('premium_exhausted_body', lang)}"
+            ),
+            parse_mode="HTML",
+            reply_markup=premium_exhausted_keyboard(lang),
+        )
+        return
+
+    quota = await premium.get_quota(db, settings, user_id)
+    if premium_mode:
+        await message.answer(
+            text=tr(
+                "premium_quota_used",
+                lang,
+                index=quota["used"] + 1,
+                limit=quota["limit"],
+            ),
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            text=tr("pass_granted", lang, hours=settings.watch_pass_hours),
+            parse_mode="HTML",
+        )
+
+    await _deliver_pending(
+        bot=message.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=user_id,
+        state=state,
+        consume=bool(access.get("consume")),
     )
-
-    data = await state.get_data()
-    movie_id = data.get("pending_movie_id")
-    episode_id = data.get("pending_episode_id")
-    if movie_id and episode_id:
-        episode = await db.get_episode(int(episode_id))
-        movie = await db.get_movie(int(movie_id))
-        if episode and movie:
-            delivered = await deliver_episode(
-                bot=message.bot,
-                settings=settings,
-                episode=episode,
-                user_id=user_id,
-                lang=lang,
-                caption=(
-                    f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
-                    f"🎥 {episode.get('quality') or '720p'}"
-                ),
-                db=db,
-            )
-            if delivered is None:
-                return
-            await db.register_view(user_id, int(movie_id), int(episode_id))
-            await db.increment_watch_count(user_id)
-            await db.set_last_watched(user_id, int(movie_id), int(episode_id))
 
     await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
 
@@ -1574,11 +1756,12 @@ async def cb_pass_link(
     bot_username: str | None,
 ) -> None:
     """
-    عرض رابط الاختصار الذي يمنح المستخدم تصريح مشاهدة.
+    عرض رابط الاختصار المربح الذي يمنح المستخدم مشاهدة مجانية.
     """
     username = bot_username or "CinemaOne1_Bot"
     target = f"https://t.me/{username.lstrip('@')}?start=pass"
-    link = build_short_link(settings.shortener_base_url, target)
+    shortener = await premium.get_shortener_config(db, settings)
+    link = build_short_link(shortener["base_url"], target)
 
     if not link:
         await callback.answer(tr("link_missing", lang), show_alert=True)
@@ -1604,11 +1787,28 @@ async def cb_pass_link(
         ]
     )
 
-    text = (
-        f"{tr('pass_title', lang)}\n\n"
-        f"{tr('pass_body', lang, hours=settings.watch_pass_hours, points=settings.points_to_unlock)}\n\n"
-        f"🔗 <code>{link}</code>"
-    )
+    quota = await premium.get_quota(db, settings, callback.from_user.id)
+    lines = [
+        f"{tr('pass_title', lang)}\n",
+        tr(
+            "pass_body",
+            lang,
+            hours=settings.watch_pass_hours,
+            points=settings.points_to_unlock,
+        ),
+    ]
+    if quota["limit"]:
+        lines.append(
+            tr(
+                "premium_quota_line",
+                lang,
+                remaining=quota["remaining"],
+                limit=quota["limit"],
+            )
+        )
+    lines.append(f"🔗 <code>{link}</code>")
+    text = "\n\n".join(lines)
+
     try:
         await callback.message.edit_text(
             text=text,
@@ -1652,43 +1852,55 @@ async def cb_pass_verify(
         await callback.answer(tr("link_missing", lang), show_alert=True)
         return
 
-    await db.set_watch_pass(user_id, settings.watch_pass_hours)
-    await callback.answer(tr("pass_granted", lang, hours=settings.watch_pass_hours), show_alert=True)
+    premium_mode = await premium.is_enabled(db, settings)
+    if not premium_mode:
+        await db.set_watch_pass(user_id, settings.watch_pass_hours)
 
-    data = await state.get_data()
-    movie_id = data.get("pending_movie_id")
-    episode_id = data.get("pending_episode_id")
+    access = await evaluate_content_access(db, settings, user_id)
+    if access["level"] == premium.ACCESS_EXHAUSTED:
+        await callback.message.answer(
+            text=(
+                f"{tr('premium_exhausted_title', lang)}\n\n"
+                f"{tr('premium_exhausted_body', lang)}"
+            ),
+            parse_mode="HTML",
+            reply_markup=premium_exhausted_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    quota = await premium.get_quota(db, settings, user_id)
+    if premium_mode:
+        await callback.answer(
+            tr("premium_quota_used", lang, index=quota["used"] + 1, limit=quota["limit"])
+        )
+    else:
+        await callback.answer(
+            tr("pass_granted", lang, hours=settings.watch_pass_hours), show_alert=True
+        )
 
     try:
         await callback.message.edit_text(
-            text=tr("pass_granted", lang, hours=settings.watch_pass_hours),
+            text=(
+                tr("premium_quota_used", lang, index=quota["used"] + 1, limit=quota["limit"])
+                if premium_mode
+                else tr("pass_granted", lang, hours=settings.watch_pass_hours)
+            ),
             parse_mode="HTML",
             reply_markup=home_only_keyboard(lang),
         )
     except TelegramAPIError:
         pass
 
-    if movie_id and episode_id:
-        episode = await db.get_episode(int(episode_id))
-        movie = await db.get_movie(int(movie_id))
-        if episode and movie:
-            delivered = await deliver_episode(
-                bot=callback.bot,
-                settings=settings,
-                episode=episode,
-                user_id=user_id,
-                lang=lang,
-                caption=(
-                    f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
-                    f"🎥 {episode.get('quality') or '720p'}"
-                ),
-                db=db,
-            )
-            if delivered is None:
-                return
-            await db.register_view(user_id, int(movie_id), int(episode_id))
-            await db.increment_watch_count(user_id)
-            await db.set_last_watched(user_id, int(movie_id), int(episode_id))
+    await _deliver_pending(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=user_id,
+        state=state,
+        consume=bool(access.get("consume")),
+    )
 
 
 @router.callback_query(F.data == "pass:points")
@@ -1699,7 +1911,7 @@ async def cb_pass_points(
     lang: str,
     state: FSMContext,
 ) -> None:
-    """استبدال نقاط المستخدم بتصريح مشاهدة."""
+    """استبدال نقاط المستخدم بتصريح مشاهدة (يعمل بلا تعارض مع VIP)."""
     user_id = callback.from_user.id
     needed = int(settings.points_to_unlock)
     balance = await db.get_points(user_id)
@@ -1719,11 +1931,9 @@ async def cb_pass_points(
         return
 
     await db.set_watch_pass(user_id, settings.watch_pass_hours)
-    await callback.answer(tr("pass_granted", lang, hours=settings.watch_pass_hours), show_alert=True)
-
-    data = await state.get_data()
-    movie_id = data.get("pending_movie_id")
-    episode_id = data.get("pending_episode_id")
+    await callback.answer(
+        tr("pass_granted", lang, hours=settings.watch_pass_hours), show_alert=True
+    )
 
     try:
         await callback.message.edit_text(
@@ -1734,27 +1944,425 @@ async def cb_pass_points(
     except TelegramAPIError:
         pass
 
-    if movie_id and episode_id:
-        episode = await db.get_episode(int(episode_id))
-        movie = await db.get_movie(int(movie_id))
-        if episode and movie:
-            delivered = await deliver_episode(
-                bot=callback.bot,
-                settings=settings,
-                episode=episode,
-                user_id=user_id,
-                lang=lang,
-                caption=(
-                    f"🎬 <b>{movie.get('title_ar') or movie.get('title_en')}</b>\n"
-                    f"🎥 {episode.get('quality') or '720p'}"
-                ),
-                db=db,
+    # تصريح المشاهدة يمنح وصولاً بلا حدود، فلا تُحتسب مشاهدة مجانية.
+    await _deliver_pending(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=user_id,
+        state=state,
+        consume=False,
+    )
+
+
+# ===========================================================================
+# 6.1) الاشتراكات والربح: باقات VIP وطرق الدفع
+# ===========================================================================
+async def show_vip_plans(
+    bot: Any,
+    chat_id: int,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض باقات VIP مع أسعارها الحالية."""
+    prices = await premium.get_prices(db, settings)
+    vip_until = await db.get_vip_until(chat_id)
+
+    lines: list[str] = []
+    if vip_until:
+        lines.append(
+            tr("premium_vip_active", lang, date=vip_until.strftime("%Y-%m-%d %H:%M"))
+        )
+    lines.append(tr("premium_vip_features", lang))
+    lines.append("")
+    for plan, key in (
+        (premium.PLAN_WEEKLY, "premium_plan_weekly"),
+        (premium.PLAN_MONTHLY, "premium_plan_monthly"),
+    ):
+        info = prices[plan]
+        lines.append(
+            f"• <b>{tr(key, lang, days=info['days'])}</b> — "
+            f"{tr('premium_price_line', lang, old=info['old'], new=info['new'])}"
+        )
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"{tr('premium_plans_title', lang)}\n\n" + "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=premium_plans_keyboard(lang),
+    )
+
+
+@router.message(Command("vip"))
+async def cmd_vip(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """فتح صفحة باقات VIP."""
+    await show_vip_plans(
+        bot=message.bot,
+        chat_id=message.from_user.id,
+        db=db,
+        settings=settings,
+        lang=lang,
+    )
+
+
+@router.callback_query(F.data == "vip:plans")
+async def cb_vip_plans(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض باقات VIP."""
+    await show_vip_plans(
+        bot=callback.bot,
+        chat_id=callback.from_user.id,
+        db=db,
+        settings=settings,
+        lang=lang,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "vip:invite")
+async def cb_vip_invite(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    bot_username: str | None,
+) -> None:
+    """عرض رابط الدعوة ورصيد النقاط."""
+    username = bot_username or "CinemaOne1_Bot"
+    user_id = callback.from_user.id
+    link = f"https://t.me/{username.lstrip('@')}?start=ref_{user_id}"
+    balance = await db.get_points(user_id)
+
+    await callback.message.answer(
+        text=tr(
+            "premium_invite_body",
+            lang,
+            link=link,
+            points=settings.points_per_referral,
+            balance=balance,
+        ),
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^vip:plan:(weekly|monthly)$"))
+async def cb_vip_plan(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض طرق الدفع المتاحة لباقة معيّنة."""
+    plan = (callback.data or "").split(":")[-1]
+    if plan not in premium.PLAN_DAYS:
+        await callback.answer()
+        return
+
+    prices = await premium.get_prices(db, settings)
+    methods_cfg = await premium.get_payment_methods(db, settings)
+    info = prices[plan]
+
+    available: list[str] = []
+    for method in premium.PAYMENT_METHODS:
+        cfg = methods_cfg.get(method) or {}
+        if not cfg.get("enabled"):
+            continue
+        if method == premium.METHOD_SHAMCASH and not cfg.get("account"):
+            continue
+        if method == premium.METHOD_USDT and not cfg.get("address"):
+            continue
+        available.append(method)
+
+    if not available:
+        await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+        return
+
+    plan_label = tr(
+        "premium_plan_weekly" if plan == premium.PLAN_WEEKLY else "premium_plan_monthly",
+        lang,
+        days=info["days"],
+    )
+    labels = {
+        premium.METHOD_STARS: "premium_method_stars",
+        premium.METHOD_SHAMCASH: "premium_method_shamcash",
+        premium.METHOD_USDT: "premium_method_usdt",
+    }
+
+    lines = [f"<b>{plan_label}</b>", ""]
+    for method in available:
+        if method == premium.METHOD_STARS:
+            detail = tr(
+                "premium_stars_line",
+                lang,
+                amount=methods_cfg[method].get(plan, 0),
             )
-            if delivered is None:
-                return
-            await db.register_view(user_id, int(movie_id), int(episode_id))
-            await db.increment_watch_count(user_id)
-            await db.set_last_watched(user_id, int(movie_id), int(episode_id))
+        else:
+            detail = tr(
+                "premium_price_line",
+                lang,
+                old=info["old"],
+                new=info["new"],
+            )
+        lines.append(f"• {tr(labels[method], lang)} — {detail}")
+
+    await callback.message.answer(
+        text=f"{tr('premium_choose_method', lang)}\n\n" + "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=premium_methods_keyboard(lang, available, plan),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^vip:pay:(weekly|monthly):(stars|shamcash|usdt)$"))
+async def cb_vip_pay(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء الدفع بالباقة المختارة عبر الطريقة المختارة."""
+    parts = (callback.data or "").split(":")
+    plan, method = parts[2], parts[3]
+    user_id = callback.from_user.id
+
+    prices = await premium.get_prices(db, settings)
+    methods_cfg = await premium.get_payment_methods(db, settings)
+    info = prices[plan]
+    cfg = methods_cfg.get(method) or {}
+
+    if not cfg.get("enabled"):
+        await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+        return
+
+    plan_label = tr(
+        "premium_plan_weekly" if plan == premium.PLAN_WEEKLY else "premium_plan_monthly",
+        lang,
+        days=info["days"],
+    )
+
+    # ---------------- Telegram Stars (دفع تلقائي وفوري) ----------------
+    if method == premium.METHOD_STARS:
+        amount = int(cfg.get(plan) or 0)
+        if amount <= 0:
+            await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+            return
+
+        request_id = await db.create_payment_request(
+            user_id=user_id,
+            method=method,
+            plan=plan,
+            amount=amount,
+            currency=premium.STARS_CURRENCY,
+        )
+        payload = premium.build_invoice_payload(user_id, plan, method, request_id)
+        await db.set_payment_status(
+            request_id, premium.PAYMENT_PENDING, payload=payload
+        )
+
+        try:
+            await callback.bot.send_invoice(
+                chat_id=user_id,
+                title=tr("premium_invoice_title", lang, plan=plan_label)[:32],
+                description=tr(
+                    "premium_invoice_desc", lang, days=info["days"]
+                )[:255],
+                payload=payload,
+                provider_token="",   # مطلوب لدفع Telegram Stars
+                currency=premium.STARS_CURRENCY,
+                prices=[LabeledPrice(label="VIP", amount=amount)],
+            )
+        except TelegramAPIError as exc:
+            logger.error("تعذّر إرسال فاتورة النجوم: %s", exc)
+            await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+            return
+        await callback.answer()
+        return
+
+    # ---------------- شام كاش / USDT (إثبات يدوي) ----------------
+    amount_text = tr(
+        "premium_price_line", lang, old=info["old"], new=info["new"]
+    )
+
+    if method == premium.METHOD_SHAMCASH:
+        if not cfg.get("account"):
+            await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+            return
+        text = tr(
+            "premium_shamcash_instructions",
+            lang,
+            account=cfg["account"],
+            holder=cfg.get("holder") or "—",
+            amount=amount_text,
+            note=cfg.get("note") or "",
+        )
+    else:
+        if not cfg.get("address"):
+            await callback.answer(tr("premium_pay_failed", lang), show_alert=True)
+            return
+        text = tr(
+            "premium_usdt_instructions",
+            lang,
+            address=cfg["address"],
+            network=cfg.get("network") or "—",
+            amount=amount_text,
+        )
+
+    await state.set_state(UserFlow.waiting_payment_proof)
+    await state.update_data(
+        payment_method=method,
+        payment_plan=plan,
+        payment_amount=info["old"],
+    )
+
+    await callback.message.answer(
+        text=f"{text}\n\n{tr('premium_proof_prompt', lang)}",
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.message(UserFlow.waiting_payment_proof)
+async def on_payment_proof(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """استلام إثبات الدفع وإرساله إلى الأدمن للمراجعة."""
+    data = await state.get_data()
+    method = data.get("payment_method")
+    plan = data.get("payment_plan")
+    amount = int(data.get("payment_amount") or 0)
+
+    if not method or not plan:
+        await state.clear()
+        return
+
+    proof: str | None = None
+    if message.photo:
+        proof = message.photo[-1].file_id
+    elif message.document:
+        proof = message.document.file_id
+
+    if not proof:
+        await message.answer(text=tr("premium_proof_prompt", lang))
+        return
+
+    user_id = message.from_user.id
+    request_id = await db.create_payment_request(
+        user_id=user_id,
+        method=method,
+        plan=plan,
+        amount=amount,
+        proof=proof,
+    )
+    await state.clear()
+
+    method_label = {
+        premium.METHOD_SHAMCASH: tr("premium_method_shamcash", lang),
+        premium.METHOD_USDT: tr("premium_method_usdt", lang),
+    }.get(method, method)
+
+    await notify_admin(
+        bot=message.bot,
+        settings=settings,
+        text=(
+            f"💳 <b>طلب دفع جديد</b>\n"
+            f"{tr('admin_payment_line', lang, id=request_id, user=user_id, method=method_label, amount=amount)}\n\n"
+            f"{tr('premium_proof_prompt', lang)}"
+        ),
+        reply_markup=admin_payments_keyboard([{"id": request_id}], lang),
+    )
+
+    await message.answer(
+        text=(
+            f"{tr('premium_proof_received', lang)}\n"
+            f"{tr('premium_request_number', lang, request_id=request_id)}\n"
+            f"{tr('premium_pay_pending', lang)}"
+        ),
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+    )
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+    """تأكيد الاستعداد للدفع (Telegram Stars)."""
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """تفعيل عضوية VIP فوراً بعد نجاح الدفع بالنجوم."""
+    payment = message.successful_payment
+    payload = getattr(payment, "invoice_payload", "") or ""
+    parsed = premium.parse_invoice_payload(payload)
+    request = await db.get_payment_request_by_payload(payload)
+
+    if parsed is None or request is None:
+        await message.answer(text=tr("premium_pay_failed", lang))
+        return
+
+    request_id = int(request["id"])
+    approved, reason = await premium.approve_payment_request(db, request_id)
+
+    if not approved:
+        if reason == "already":
+            until = await db.get_vip_until(parsed["user_id"])
+            await message.answer(
+                text=tr(
+                    "premium_pay_success",
+                    lang,
+                    date=until.strftime("%Y-%m-%d %H:%M") if until else "—",
+                ),
+                parse_mode="HTML",
+            )
+        else:
+            await message.answer(text=tr("premium_pay_failed", lang))
+        return
+
+    until = await db.get_vip_until(parsed["user_id"])
+    await message.answer(
+        text=tr(
+            "premium_pay_success",
+            lang,
+            date=until.strftime("%Y-%m-%d %H:%M") if until else "—",
+        ),
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+    )
+
+    await notify_admin(
+        bot=message.bot,
+        settings=settings,
+        text=tr(
+            "admin_payment_approved",
+            lang,
+            id=request_id,
+            user=parsed["user_id"],
+        ),
+    )
 
 
 # ===========================================================================
@@ -1871,10 +2479,19 @@ async def cmd_profile(message: Message, db: Database, settings: Any, lang: str) 
             else tr("vip_status_none", lang)
         ),
     )
+    quota = await premium.get_quota(db, settings, message.from_user.id)
+    if await premium.is_enabled(db, settings) and quota["limit"]:
+        text += "\n" + tr(
+            "profile_quota_line",
+            lang,
+            remaining=quota["remaining"],
+            limit=quota["limit"],
+        )
+
     await message.answer(
         text=text,
         parse_mode="HTML",
-        reply_markup=home_only_keyboard(lang),
+        reply_markup=profile_keyboard(lang, bool(vip_until)),
     )
 
 

@@ -82,6 +82,7 @@ logger = logging.getLogger("ximaplus")
 # روابط الأقسام في ||
 # ---------------------------------------------------------------------------
 COMMANDS: list[BotCommand] = [
+    BotCommand(command="vip", description="عضوية VIP والاشتراكات"),
     BotCommand(command="start", description="البدء / فتح عمل"),
     BotCommand(command="catalog", description="تصفح الأعمال المنشورة"),
     BotCommand(command="profile", description="حسابي ونقاطي ورتبتي"),

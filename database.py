@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS users (
     watch_pass_until  TEXT,
     link_used_at      TEXT,
     pending_movie_code TEXT,
+    pending_movie_id  INTEGER,
+    pending_episode_id INTEGER,
     watch_count       INTEGER NOT NULL DEFAULT 0,
     last_movie_id     INTEGER,
     last_episode_id   INTEGER,
@@ -183,6 +185,27 @@ CREATE TABLE IF NOT EXISTS requests (
     created_at        TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS daily_usage (
+    user_id      INTEGER PRIMARY KEY,
+    used         INTEGER NOT NULL DEFAULT 0,
+    window_start TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payment_requests (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    method       TEXT    NOT NULL,
+    plan         TEXT    NOT NULL,
+    amount       INTEGER NOT NULL DEFAULT 0,
+    currency     TEXT    NOT NULL DEFAULT '',
+    status       TEXT    NOT NULL DEFAULT 'pending',
+    proof        TEXT,
+    payload      TEXT,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key               TEXT PRIMARY KEY,
     value             TEXT
@@ -209,6 +232,8 @@ CREATE INDEX IF NOT EXISTS idx_ratings_movie   ON ratings(movie_id);
 CREATE INDEX IF NOT EXISTS idx_reports_status  ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
+CREATE INDEX IF NOT EXISTS idx_payment_status    ON payment_requests(status);
+CREATE INDEX IF NOT EXISTS idx_payment_user      ON payment_requests(user_id);
 """
 
 
@@ -260,7 +285,11 @@ class Database:
         """
         expected: dict[str, dict[str, str]] = {
             "movies": {"overview_en": "TEXT NOT NULL DEFAULT ''"},
-            "users": {"pending_movie_code": "TEXT"},
+            "users": {
+                "pending_movie_code": "TEXT",
+                "pending_movie_id": "INTEGER",
+                "pending_episode_id": "INTEGER",
+            },
         }
         for table, columns in expected.items():
             async with self._lock:
@@ -1018,11 +1047,19 @@ class Database:
         )
 
     async def get_requests(self, limit: int = 20, only_open: bool = True) -> list[dict[str, Any]]:
-        query = "SELECT * FROM requests"
-        params: list[Any] = []
+        """
+        الطلبات الواردة — طلبات أعضاء VIP تتصدّر القائمة (أولوية الطلب).
+        """
+        query = (
+            "SELECT r.*, "
+            "  CASE WHEN u.is_vip = 1 AND u.vip_until > ? THEN 1 ELSE 0 END AS is_vip "
+            "FROM requests r "
+            "LEFT JOIN users u ON u.user_id = r.user_id"
+        )
+        params: list[Any] = [to_iso(utcnow())]
         if only_open:
-            query += " WHERE status = 'open'"
-        query += " ORDER BY id DESC LIMIT ?"
+            query += " WHERE r.status = 'open'"
+        query += " ORDER BY is_vip DESC, r.id DESC LIMIT ?"
         params.append(int(limit))
         return await self._fetch_all(query, params)
 
@@ -1068,6 +1105,162 @@ class Database:
         new_value = not current
         await self.set_setting(key, "1" if new_value else "0")
         return new_value
+
+    # ==================================================================
+    # نظام الاشتراكات: المشاهدات اليومية وطلبات الدفع
+    # ==================================================================
+    async def get_daily_usage(self, user_id: int) -> dict[str, Any] | None:
+        """سجل استهلاك المشاهدات المجانية للمستخدم."""
+        return await self._fetch_one(
+            "SELECT * FROM daily_usage WHERE user_id = ?", (int(user_id),)
+        )
+
+    async def reset_daily_usage(self, user_id: int, window_start: str) -> None:
+        """فتح نافذة مشاهدات جديدة (تجديد تلقائي كل 24 ساعة)."""
+        await self._execute(
+            """
+            INSERT INTO daily_usage (user_id, used, window_start, updated_at)
+            VALUES (?, 0, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE
+               SET used = 0,
+                   window_start = excluded.window_start,
+                   updated_at = excluded.updated_at
+            """,
+            (int(user_id), window_start, to_iso(utcnow())),
+        )
+
+    async def increment_daily_usage(
+        self, user_id: int, limit: int, window_start: str
+    ) -> bool:
+        """
+        استهلاك مشاهدة مجانية واحدة.
+
+        العملية ذرّية: لا تزداد العدّاد إلا إذا كان أقل من الحد المسموح،
+        وإلا لا يتغيّر شيء وتُعاد False. هكذا لا يتجاوز المستخدم الحد
+        اليومي حتى مع عدّة بوتات تعمل على قاعدة البيانات نفسها.
+        """
+        async with self._lock:
+            cursor = await self.conn.execute(
+                """
+                INSERT INTO daily_usage (user_id, used, window_start, updated_at)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE
+                   SET used = daily_usage.used + 1,
+                       updated_at = excluded.updated_at
+                 WHERE daily_usage.used < ?
+                """,
+                (int(user_id), window_start, to_iso(utcnow()), int(limit)),
+            )
+            await self.conn.commit()
+            return cursor.rowcount > 0
+
+    async def create_payment_request(
+        self,
+        user_id: int,
+        method: str,
+        plan: str,
+        amount: int,
+        currency: str = "",
+        proof: str | None = None,
+        payload: str | None = None,
+    ) -> int:
+        """إنشاء طلب دفع جديد بحالة «بانتظار المراجعة»."""
+        now = to_iso(utcnow())
+        return await self._insert(
+            """
+            INSERT INTO payment_requests
+                (user_id, method, plan, amount, currency, status, proof, payload,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            """,
+            (
+                int(user_id), method, plan, int(amount), currency,
+                proof, payload, now, now,
+            ),
+        )
+
+    async def get_payment_request(self, request_id: int) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            "SELECT * FROM payment_requests WHERE id = ?", (int(request_id),)
+        )
+
+    async def get_payment_request_by_payload(self, payload: str) -> dict[str, Any] | None:
+        """البحث عن الطلب عبر حمولة الفاتورة (Telegram Stars)."""
+        if not payload:
+            return None
+        return await self._fetch_one(
+            "SELECT * FROM payment_requests WHERE payload = ? ORDER BY id DESC LIMIT 1",
+            (payload,),
+        )
+
+    async def list_payment_requests(
+        self, status: str | None = "pending", limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """قائمة طلبات الدفع (الأحدث أولاً)."""
+        if status:
+            return await self._fetch_all(
+                "SELECT * FROM payment_requests WHERE status = ? ORDER BY id DESC LIMIT ?",
+                (status, int(limit)),
+            )
+        return await self._fetch_all(
+            "SELECT * FROM payment_requests ORDER BY id DESC LIMIT ?", (int(limit),)
+        )
+
+    async def set_payment_status(
+        self,
+        request_id: int,
+        status: str,
+        *,
+        proof: str | None = None,
+        payload: str | None = None,
+    ) -> None:
+        """تحديث حالة طلب الدفع (مع حفظ الإثبات أو الحمولة عند الحاجة)."""
+        sets = ["status = ?", "updated_at = ?"]
+        params: list[Any] = [status, to_iso(utcnow())]
+        if proof is not None:
+            sets.append("proof = ?")
+            params.append(proof)
+        if payload is not None:
+            sets.append("payload = ?")
+            params.append(payload)
+        params.append(int(request_id))
+        await self._execute(
+            f"UPDATE payment_requests SET {', '.join(sets)} WHERE id = ?",
+            tuple(params),
+        )
+
+    async def set_pending_content(
+        self, user_id: int, movie_id: int | None, episode_id: int | None
+    ) -> None:
+        """
+        حفظ المحتوى المطلوب مؤقتاً في قاعدة البيانات.
+
+        يضمن ذلك تسليم الملف بعد عودة المستخدم من رابط الاختصار
+        حتى لو أُعيد تشغيل البوت أو تغيّر الجهاز بين الطلب والعودة.
+        """
+        await self._execute(
+            """
+            UPDATE users
+               SET pending_movie_id = ?, pending_episode_id = ?, updated_at = ?
+             WHERE user_id = ?
+            """,
+            (movie_id, episode_id, to_iso(utcnow()), int(user_id)),
+        )
+
+    async def get_pending_content(self, user_id: int) -> tuple[int | None, int | None]:
+        """استرجاع آخر محتوى معلّق للمستخدم (فيلم + حلقة)."""
+        row = await self._fetch_one(
+            "SELECT pending_movie_id, pending_episode_id FROM users WHERE user_id = ?",
+            (int(user_id),),
+        )
+        if not row:
+            return None, None
+        movie_id = row.get("pending_movie_id")
+        episode_id = row.get("pending_episode_id")
+        return (
+            int(movie_id) if movie_id else None,
+            int(episode_id) if episode_id else None,
+        )
 
     # ==================================================================
     # نبض البوتات (للتشخيص)

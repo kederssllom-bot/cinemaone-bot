@@ -30,7 +30,7 @@ from aiogram.types import (
 )
 
 from config import Settings
-from locales import tr
+from locales import escape_html, tr
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +350,83 @@ async def delete_messages_later(
             logger.info("تعذّر حذف الرسالة %s: %s", message_id, exc)
 
 
+async def _try_copy(
+    bot: Bot,
+    user_id: int,
+    from_chat_id: int,
+    message_id: int,
+    caption: str | None,
+) -> int | None:
+    """
+    محاولة نسخ رسالة واحدة من قناة الأرشيف إلى المستخدم.
+
+    تعيد رقم الرسالة المُرسلة، أو None عند الفشل (مع تسجيل السبب).
+    """
+    try:
+        copied = await bot.copy_message(
+            chat_id=user_id,
+            from_chat_id=from_chat_id,
+            message_id=int(message_id),
+            caption=caption,
+            parse_mode="HTML",
+            protect_content=True,
+        )
+        return int(copied.message_id)
+    except TelegramAPIError as exc:
+        logger.warning(
+            "تعذّر نسخ الملف من الأرشيف (%s / %s): %s",
+            from_chat_id, message_id, exc,
+        )
+        return None
+
+
+async def copy_from_archive(
+    bot: Bot,
+    settings: Settings,
+    episode: dict[str, Any],
+    user_id: int,
+    caption: str | None = None,
+) -> int | None:
+    """
+    تسليم الملف إلى المستخدم عبر نسخه من قناة الأرشيف (copy_message).
+
+    لماذا copy_message وليس send_video(file_id)؟
+        لأن file_id مرتبط بوت واحد فقط (الذي رفع الملف)، فيرفض تيليجرام
+        استخدامه في البوتات الأخرى. أما نسخ رسالة الأرشيف فيعمل مع
+        البوتات الثلاثة جميعاً لأن الثلاثة مشرفة في القناة نفسها.
+
+    تُجرَّب المراجع بالترتيب:
+        1) مرجع الأرشيف المحفوظ مع الحلقة (archive_chat_id + archive_message_id).
+        2) قناة الأرشيف العامة ARCHIVE_CHANNEL_ID مع رقم الرسالة المحفوظ.
+        3) البحث داخل قناة الأرشيف عبر file_unique_id أو file_id.
+
+    تعيد رقم الرسالة المُرسلة أو None عند تعذّر النسخ.
+    """
+    archive_chat_id = episode.get("archive_chat_id")
+    archive_message_id = episode.get("archive_message_id")
+    settings_archive = int(getattr(settings, "archive_channel_id", 0) or 0)
+
+    candidates: list[tuple[int, int]] = []
+    if archive_chat_id and archive_message_id:
+        candidates.append((int(archive_chat_id), int(archive_message_id)))
+    if settings_archive and archive_message_id:
+        pair = (settings_archive, int(archive_message_id))
+        if pair not in candidates:
+            candidates.append(pair)
+
+    for chat_id, message_id in candidates:
+        sent = await _try_copy(bot, user_id, chat_id, message_id, caption)
+        if sent is not None:
+            return sent
+
+    # لا مرجع صالح: يُبحث عن الرسالة داخل قناة الأرشيف
+    located = await find_archive_message(bot, settings, episode)
+    if located is not None:
+        return await _try_copy(bot, user_id, located[0], located[1], caption)
+
+    return None
+
+
 async def deliver_episode(
     bot: Bot,
     settings: Settings,
@@ -389,51 +466,24 @@ async def deliver_episode(
             )
             return None
 
-    sent_id: int | None = None
-
-    archive_chat_id = episode.get("archive_chat_id")
-    archive_message_id = episode.get("archive_message_id")
-
-    if archive_chat_id and archive_message_id:
-        try:
-            copied = await bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=archive_chat_id,
-                message_id=int(archive_message_id),
-                caption=caption,
-                parse_mode="HTML",
-            )
-            sent_id = copied.message_id
-        except TelegramAPIError as exc:
-            logger.warning(
-                "تعذّر نسخ الحلقة من الأرشيف (%s / %s): %s",
-                archive_chat_id, archive_message_id, exc,
-            )
+    # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
+    sent_id: int | None = await copy_from_archive(
+        bot=bot,
+        settings=settings,
+        episode=episode,
+        user_id=user_id,
+        caption=caption,
+    )
 
     if sent_id is None:
-        # لا مرجع أرشيف محفوظ: يُبحث عن الرسالة في قناة الأرشيف بالـ file_unique_id
-        located = await find_archive_message(bot, settings, episode)
-        if located is not None:
-            found_chat, found_message = located
-            try:
-                copied = await bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=found_chat,
-                    message_id=found_message,
-                    caption=caption,
-                    parse_mode="HTML",
-                )
-                sent_id = copied.message_id
-            except TelegramAPIError as exc:
-                logger.warning(
-                    "تعذّر نسخ الملف من الأرشيف بعد البحث (%s / %s): %s",
-                    found_chat, found_message, exc,
-                )
-
-    if sent_id is None:
+        # ملاذ أخير فقط: file_id صالح للبوت الذي رفع الملف (الناشر غالباً).
+        # البوتات الاحتياطية لا تصلح له — ولهذاcopy_message هو المسار الأساسي.
         file_id = episode.get("file_id")
         if not file_id:
-            logger.error("لا يوجد ملف ولا مرجع أرشيف للحلقة %s", episode.get("id"))
+            logger.error(
+                "تعذّر تسليم الحلقة %s: لا يوجد مرجع في قناة الأرشيف ولا ملف احتياطي.",
+                episode.get("id"),
+            )
             return False
         try:
             sent = await bot.send_document(
@@ -441,10 +491,14 @@ async def deliver_episode(
                 document=file_id,
                 caption=caption,
                 parse_mode="HTML",
+                protect_content=True,
             )
             sent_id = sent.message_id
         except TelegramAPIError as exc:
-            logger.error("تعذّر إرسال الملف للمستخدم %s: %s", user_id, exc)
+            logger.error(
+                "تعذّر إرسال الملف للمستخدم %s (ملاذ أخير بـ file_id): %s",
+                user_id, exc,
+            )
             return False
 
     warning_id: int | None = None
@@ -489,26 +543,71 @@ async def find_archive_message(
     البوتات الثلاثة.
     """
     unique_id = episode.get("file_unique_id")
-    archive_chat = getattr(settings, "archive_channel_id", 0)
-    if not unique_id or not archive_chat:
+    file_id = episode.get("file_id")
+    if not unique_id and not file_id:
         return None
 
-    try:
-        messages = await bot.get_chat_history(archive_chat, limit=limit)
-    except TelegramAPIError as exc:
-        logger.warning("تعذّر قراءة قناة الأرشيف (%s): %s", archive_chat, exc)
-        return None
-    except Exception as exc:  # pragma: no cover - شبكة
-        logger.warning("خطأ غير متوقع أثناء قراءة الأرشيف: %s", exc)
-        return None
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    episode_chat = episode.get("archive_chat_id")
 
-    for message in messages:
-        for media in (message.document, message.video, message.animation):
-            if media is None:
-                continue
-            if getattr(media, "file_unique_id", None) == unique_id:
-                return int(archive_chat), int(message.message_id)
+    chats: list[int] = []
+    if episode_chat:
+        chats.append(int(episode_chat))
+    if archive_chat and archive_chat not in chats:
+        chats.append(archive_chat)
+
+    for chat in chats:
+        try:
+            messages = await bot.get_chat_history(chat, limit=limit)
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر قراءة قناة الأرشيف (%s): %s", chat, exc)
+            continue
+        except Exception as exc:  # pragma: no cover - شبكة
+            logger.warning("خطأ غير متوقع أثناء قراءة الأرشيف: %s", exc)
+            continue
+
+        for message in messages:
+            for media in (message.document, message.video, message.animation):
+                if media is None:
+                    continue
+                if unique_id and getattr(media, "file_unique_id", None) == unique_id:
+                    return int(chat), int(message.message_id)
+                if file_id and getattr(media, "file_id", None) == file_id:
+                    return int(chat), int(message.message_id)
     return None
+
+
+async def ensure_archive_reference(
+    bot: Bot,
+    settings: Settings,
+    message: Message,
+) -> tuple[int | None, int | None]:
+    """
+    ضمان وجود نسخة من الملف داخل قناة الأرشيف.
+
+    حين يرفع الأدمن الملف مباشرةً إلى محادثة البوت (بدل إعادة توجيهه
+    من قناة الأرشيف) لا يوجد مرجع صالح لبقية البوتات، لأن file_id
+    مرتبط بالبوت الذي رفعه وحده. لذلك تُنسخ الرسالة إلى قناة الأرشيف
+    ويُحفظ رقمها، فيصبح الملف قابلاً للتسليم من البوتات الثلاثة جميعاً.
+
+    تعيد (معرّف القناة، رقم الرسالة) أو (None, None) عند الفشل.
+    """
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    if not archive_chat or message is None:
+        return None, None
+    try:
+        copied = await bot.copy_message(
+            chat_id=archive_chat,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+        return archive_chat, int(copied.message_id)
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر حفظ الملف في قناة الأرشيف (%s): %s", archive_chat, exc)
+        return None, None
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("خطأ غير متوقع أثناء حفظ الملف في الأرشيف: %s", exc)
+        return None, None
 
 
 def episode_quality_rank(quality: str) -> int:
@@ -555,8 +654,9 @@ def build_file_caption(
     lang: str,
 ) -> str:
     """تعليق الملف المُسلَّم إلى المستخدم."""
-    title = movie.get("title_ar") or movie.get("title_en") or "—"
-    quality = episode.get("quality") or "720p"
+    # تُهرَّب رموز HTML حتى لا يفشل نسخ الرسالة (copy_message) بسبب عنوان غريب
+    title = escape_html(movie.get("title_ar") or movie.get("title_en") or "—")
+    quality = escape_html(episode.get("quality") or "720p")
     is_series = movie.get("media_type") == "tv"
 
     if is_series:

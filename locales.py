@@ -683,19 +683,20 @@ TEXT: dict[str, dict[str, str]] = {
     },
     "pass_body": {
         "ar": (
-            "هذا العمل يتطلّب تصريح مشاهدة قبل التشغيل. اختر طريقة واحدة:\n\n"
-            "• <b>الرابط:</b> افتح رابط الاختصار مرة واحدة، فيُمنح لك تصريح "
-            "لمدة {hours} ساعة.\n"
+            "هذا العمل يتطلّب المرور برابط الاختصار المربح أو استبدال نقاطك. "
+            "اختر طريقة واحدة:\n\n"
+            "• <b>الرابط:</b> افتح رابط الاختصار مرة واحدة لتحصل على المشاهدة "
+            "(تُحتسب من مشاهداتك المجانية اليومية).\n"
             "• <b>النقاط:</b> استبدل {points} نقطة من رصيدك مقابل تصريح "
-            "لمدة {hours} ساعة."
+            "مشاهدة مدتها {hours} ساعة."
         ),
         "en": (
-            "This title requires a watch pass before playback. Choose one "
-            "method:\n\n"
-            "• <b>Link:</b> open the shortened link once to receive a pass "
-            "valid for {hours} hours.\n"
+            "This title requires passing the monetized short link or spending "
+            "points. Choose one method:\n\n"
+            "• <b>Link:</b> open the shortened link once to unlock the view "
+            "(counted from your daily free views).\n"
             "• <b>Points:</b> exchange {points} points from your balance for a "
-            "pass valid for {hours} hours."
+            "watch pass valid for {hours} hours."
         ),
     },
     "pass_option_link": {
@@ -1203,6 +1204,412 @@ TEXT: dict[str, dict[str, str]] = {
     "error_banned": {
         "ar": "🚫 تم تقييد حسابك. يرجى التواصل مع الإدارة.",
         "en": "🚫 Your account has been restricted. Please contact the management.",
+    },
+
+    # =======================================================================
+    # نظام الاشتراكات والربح (Freemium + VIP)
+    # =======================================================================
+    "premium_title": {
+        "ar": "💎 <b>عضوية VIP</b> | Cinema One",
+        "en": "💎 <b>VIP membership</b> | Cinema One",
+    },
+    "premium_vip_active": {
+        "ar": "✅ عضويتك VIP سارية حتى <b>{date}</b>.",
+        "en": "✅ Your VIP membership is active until <b>{date}</b>.",
+    },
+    "premium_vip_features": {
+        "ar": (
+            "⭐ مشاهدة وتحميل فوري بضغطة واحدة\n"
+            "🚫 بلا روابط مختصرة\n"
+            "♾️ بلا حدود يومية للمشاهدات\n"
+            "⚡ أولوية في طلب الأفلام"
+        ),
+        "en": (
+            "⭐ Instant one-tap watching and downloading\n"
+            "🚫 No shortened links\n"
+            "♾️ No daily viewing limits\n"
+            "⚡ Priority in movie requests"
+        ),
+    },
+    "premium_plans_title": {
+        "ar": "🎬 <b>اختر الباقة</b>",
+        "en": "🎬 <b>Choose a plan</b>",
+    },
+    "premium_plan_weekly": {
+        "ar": "أسبوعي — {days} أيام",
+        "en": "Weekly — {days} days",
+    },
+    "premium_plan_monthly": {
+        "ar": "شهري — {days} يوماً",
+        "en": "Monthly — {days} days",
+    },
+    "premium_price_line": {
+        "ar": "💰 {old} ل.س قديمة ({new} ل.س جديدة)",
+        "en": "💰 {old} old SYP ({new} new SYP)",
+    },
+    "premium_stars_line": {
+        "ar": "⭐ {amount} نجمة",
+        "en": "⭐ {amount} Stars",
+    },
+    "premium_choose_method": {
+        "ar": "💳 <b>اختر طريقة الدفع</b>",
+        "en": "💳 <b>Choose a payment method</b>",
+    },
+    "premium_method_stars": {
+        "ar": "⭐ Telegram Stars",
+        "en": "⭐ Telegram Stars",
+    },
+    "premium_method_shamcash": {
+        "ar": "💵 شام كاش (ShamCash)",
+        "en": "💵 ShamCash",
+    },
+    "premium_method_usdt": {
+        "ar": "🪙 USDT",
+        "en": "🪙 USDT",
+    },
+    "premium_invoice_title": {
+        "ar": "عضوية VIP — {plan}",
+        "en": "VIP membership — {plan}",
+    },
+    "premium_invoice_desc": {
+        "ar": "عضوية VIP لمدة {days} أيام — تفعيل فوري بعد إتمام الدفع.",
+        "en": "VIP membership for {days} days — activated instantly after payment.",
+    },
+    "premium_pay_success": {
+        "ar": "✅ تم الدفع بنجاح! فُعّلت عضوية VIP حتى <b>{date}</b>.",
+        "en": "✅ Payment successful! VIP membership activated until <b>{date}</b>.",
+    },
+    "premium_pay_failed": {
+        "ar": "❌ لم تكتمل عملية الدفع. يُرجى المحاولة مرة أخرى.",
+        "en": "❌ The payment was not completed. Please try again.",
+    },
+    "premium_pay_pending": {
+        "ar": "⏳ طلبك قيد المراجعة، وسيصلك إشعار فور اعتماد الدفع.",
+        "en": "⏳ Your request is under review; you will be notified once approved.",
+    },
+    "premium_request_number": {
+        "ar": "رقم الطلب: <code>#{request_id}</code>",
+        "en": "Request number: <code>#{request_id}</code>",
+    },
+    "premium_shamcash_instructions": {
+        "ar": (
+            "💵 <b>الدفع عبر شام كاش</b>\n\n"
+            "حوّل المبلغ إلى المحفظة:\n<code>{account}</code>\n\n"
+            "اسم المحفظة: {holder}\n"
+            "المبلغ المطلوب: <b>{amount}</b>\n"
+            "{note}\n\n"
+            "بعد إتمام التحويل أرسل صورة إثبات الدفع، وسيراجعها المالك."
+        ),
+        "en": (
+            "💵 <b>Pay with ShamCash</b>\n\n"
+            "Transfer the amount to:\n<code>{account}</code>\n\n"
+            "Wallet holder: {holder}\n"
+            "Amount due: <b>{amount}</b>\n"
+            "{note}\n\n"
+            "Once the transfer is done, send the payment proof for review."
+        ),
+    },
+    "premium_usdt_instructions": {
+        "ar": (
+            "🪙 <b>الدفع عبر USDT</b>\n\n"
+            "عنوان المحفظة:\n<code>{address}</code>\n\n"
+            "الشبكة: <b>{network}</b>\n"
+            "المبلغ المطلوب: <b>{amount}</b>\n\n"
+            "بعد إتمام التحويل أرسل صورة إثبات الدفع، وسيراجعها المالك."
+        ),
+        "en": (
+            "🪙 <b>Pay with USDT</b>\n\n"
+            "Wallet address:\n<code>{address}</code>\n\n"
+            "Network: <b>{network}</b>\n"
+            "Amount due: <b>{amount}</b>\n\n"
+            "Once the transfer is done, send the payment proof for review."
+        ),
+    },
+    "premium_proof_prompt": {
+        "ar": "📸 أرسل الآن صورة إثبات الدفع (لقطة شاشة عملية التحويل).",
+        "en": "📸 Send the payment proof now (a screenshot of the transfer).",
+    },
+    "premium_proof_received": {
+        "ar": "✅ تم استلام إثبات الدفع وإرساله إلى المالك للمراجعة.",
+        "en": "✅ Payment proof received and sent to the owner for review.",
+    },
+    "premium_approved": {
+        "ar": "✅ تم قبول الدفع! فُعّلت عضوية VIP حتى <b>{date}</b>.",
+        "en": "✅ Payment approved! VIP membership activated until <b>{date}</b>.",
+    },
+    "premium_rejected": {
+        "ar": "❌ تم رفض طلب الدفع. تواصل مع الإدارة إن كنت تعتقد أن ذلك خطأ.",
+        "en": "❌ Your payment request was rejected. Contact the management if you believe this is a mistake.",
+    },
+    "premium_quota_title": {
+        "ar": "🎁 <b>مشاهداتك المجانية</b>",
+        "en": "🎁 <b>Your free views</b>",
+    },
+    "premium_quota_line": {
+        "ar": "المشاهدات المتبقية اليوم: <b>{remaining}</b> من <b>{limit}</b>",
+        "en": "Remaining views today: <b>{remaining}</b> of <b>{limit}</b>",
+    },
+    "premium_quota_renew": {
+        "ar": "🔄 تتجدد تلقائياً كل {hours} ساعة.",
+        "en": "🔄 Renews automatically every {hours} hours.",
+    },
+    "premium_quota_used": {
+        "ar": "♻️ مشاهدة مجانية رقم {index} من {limit}.",
+        "en": "♻️ Free view #{index} of {limit}.",
+    },
+    "premium_exhausted_title": {
+        "ar": "⛔ <b>انتهت مشاهداتك المجانية اليوم</b>",
+        "en": "⛔ <b>Your free views for today are over</b>",
+    },
+    "premium_exhausted_body": {
+        "ar": (
+            "يمكنك المتابعة بإحدى الطرق التالية:\n\n"
+            "💎 اشترك في VIP — مشاهدة بلا حدود وبلا روابط\n"
+            "🎁 استبدل نقاطك بتصريح مشاهدة\n"
+            "👥 ادعُ أصدقاءك واكسب نقاطاً"
+        ),
+        "en": (
+            "You can continue in one of these ways:\n\n"
+            "💎 Subscribe to VIP — unlimited watching, no links\n"
+            "🎁 Redeem your points for a viewing pass\n"
+            "👥 Invite friends and earn points"
+        ),
+    },
+    "premium_exhausted_renew": {
+        "ar": "🕒 تتجدد مشاهداتك مجاناً خلال {hours} ساعة.",
+        "en": "🕒 Your free views renew in {hours} hours.",
+    },
+    "btn_buy_vip": {
+        "ar": "💎 اشترك في VIP",
+        "en": "💎 Subscribe to VIP",
+    },
+    "btn_use_points": {
+        "ar": "🎁 استبدل نقاطك",
+        "en": "🎁 Redeem points",
+    },
+    "btn_invite_friends": {
+        "ar": "👥 ادعُ أصدقاءك",
+        "en": "👥 Invite friends",
+    },
+    "btn_pay_stars": {
+        "ar": "⭐ الدفع بالنجوم",
+        "en": "⭐ Pay with Stars",
+    },
+    "btn_pay_shamcash": {
+        "ar": "💵 الدفع بشام كاش",
+        "en": "💵 Pay with ShamCash",
+    },
+    "btn_pay_usdt": {
+        "ar": "🪙 الدفع بـ USDT",
+        "en": "🪙 Pay with USDT",
+    },
+    "premium_points_balance": {
+        "ar": "🎁 رصيدك الحالي: <b>{points}</b> نقطة",
+        "en": "🎁 Your balance: <b>{points}</b> points",
+    },
+    "premium_points_needed": {
+        "ar": "تحتاج <b>{needed}</b> نقطة مقابل تصريح مشاهدة مدته {hours} ساعة.",
+        "en": "You need <b>{needed}</b> points for a {hours}-hour viewing pass.",
+    },
+    "premium_invite_body": {
+        "ar": (
+            "👥 <b>ادعُ أصدقاءك</b>\n\n"
+            "رابط الدعوة الخاص بك:\n<code>{link}</code>\n\n"
+            "ربح <b>{points}</b> نقطة عن كل صديق ينضم،\n"
+            "رصيدك الآن: <b>{balance}</b>\n\n"
+            "ثم استبدل نقاطك بتصريح مشاهدة من زر «استبدل نقاطك»."
+        ),
+        "en": (
+            "👥 <b>Invite your friends</b>\n\n"
+            "Your referral link:\n<code>{link}</code>\n\n"
+            "Earn <b>{points}</b> points for every friend who joins,\n"
+            "your balance: <b>{balance}</b>\n\n"
+            "Then redeem your points for a viewing pass."
+        ),
+    },
+    "profile_quota_line": {
+        "ar": "🎬 مشاهدات مجانية اليوم: {remaining} من {limit}",
+        "en": "🎬 Free views today: {remaining} of {limit}",
+    },
+    "premium_link_note": {
+        "ar": "💡 مرّ عبر الرابط المختصر لفتح المحتوى — كل مشاهدة مجانية تُحتسب من رصيدك اليومي.",
+        "en": "💡 Pass through the short link to unlock the content.",
+    },
+
+    # =======================================================================
+    # لوحة الأدمن: الاشتراكات والربح
+    # =======================================================================
+    "admin_btn_money": {
+        "ar": "💰 الاشتراكات والربح",
+        "en": "💰 Subscriptions & revenue",
+    },
+    "admin_money_title": {
+        "ar": "💰 <b>إعدادات الاشتراكات والربح</b>\n\n{lines}",
+        "en": "💰 <b>Subscriptions & revenue settings</b>\n\n{lines}",
+    },
+    "admin_money_line_system": {
+        "ar": "🔁 نظام المشاهدات المجانية: {state}",
+        "en": "🔁 Free views system: {state}",
+    },
+    "admin_money_line_views": {
+        "ar": "🎁 المشاهدات المجانية يومياً: <b>{value}</b>",
+        "en": "🎁 Free views per day: <b>{value}</b>",
+    },
+    "admin_money_line_renew": {
+        "ar": "🔄 تجديد المشاهدات كل <b>{value}</b> ساعة",
+        "en": "🔄 Views renew every <b>{value}</b> hours",
+    },
+    "admin_money_line_weekly": {
+        "ar": "📅 الباقة الأسبوعية: <b>{value}</b>",
+        "en": "📅 Weekly plan: <b>{value}</b>",
+    },
+    "admin_money_line_monthly": {
+        "ar": "📅 الباقة الشهرية: <b>{value}</b>",
+        "en": "📅 Monthly plan: <b>{value}</b>",
+    },
+    "admin_money_line_stars": {
+        "ar": "⭐ النجوم: أسبوعي <b>{weekly}</b> / شهري <b>{monthly}</b>",
+        "en": "⭐ Stars: weekly <b>{weekly}</b> / monthly <b>{monthly}</b>",
+    },
+    "admin_money_line_shamcash": {
+        "ar": "💵 شام كاش: {state}",
+        "en": "💵 ShamCash: {state}",
+    },
+    "admin_money_line_usdt": {
+        "ar": "🪙 USDT: {state}",
+        "en": "🪙 USDT: {state}",
+    },
+    "admin_money_line_shortener": {
+        "ar": "🔗 رابط الاختصار: {state}",
+        "en": "🔗 Shortener: {state}",
+    },
+    "admin_btn_tgl_system": {
+        "ar": "🔁 تفعيل نظام المشاهدات المجانية: {state}",
+        "en": "🔁 Free views system: {state}",
+    },
+    "admin_btn_set_views": {
+        "ar": "🎁 عدد المشاهدات المجانية يومياً",
+        "en": "🎁 Free views per day",
+    },
+    "admin_btn_set_renew": {
+        "ar": "🔄 مدة تجديد المشاهدات (ساعات)",
+        "en": "🔄 Renew window (hours)",
+    },
+    "admin_btn_set_weekly": {
+        "ar": "📅 سعر الباقة الأسبوعية",
+        "en": "📅 Weekly plan price",
+    },
+    "admin_btn_set_monthly": {
+        "ar": "📅 سعر الباقة الشهرية",
+        "en": "📅 Monthly plan price",
+    },
+    "admin_btn_set_stars": {
+        "ar": "⭐ أسعار النجوم",
+        "en": "⭐ Stars prices",
+    },
+    "admin_btn_set_shamcash": {
+        "ar": "💵 بيانات شام كاش",
+        "en": "💵 ShamCash details",
+    },
+    "admin_btn_set_usdt": {
+        "ar": "🪙 بيانات USDT",
+        "en": "🪙 USDT details",
+    },
+    "admin_btn_set_shortener": {
+        "ar": "🔗 رابط الاختصار",
+        "en": "🔗 Shortener link",
+    },
+    "admin_btn_set_shortener_key": {
+        "ar": "🔑 مفتاح API للمختصر",
+        "en": "🔑 Shortener API key",
+    },
+    "admin_btn_tgl_stars": {
+        "ar": "⭐ تفعيل/تعطيل النجوم",
+        "en": "⭐ Toggle Stars",
+    },
+    "admin_btn_tgl_shamcash": {
+        "ar": "💵 تفعيل/تعطيل شام كاش",
+        "en": "💵 Toggle ShamCash",
+    },
+    "admin_btn_tgl_usdt": {
+        "ar": "🪙 تفعيل/تعطيل USDT",
+        "en": "🪙 Toggle USDT",
+    },
+    "admin_btn_tgl_shortener": {
+        "ar": "🔗 تفعيل/تعطيل الاختصار",
+        "en": "🔗 Toggle shortener",
+    },
+    "admin_btn_payments": {
+        "ar": "💳 طلبات الدفع",
+        "en": "💳 Payment requests",
+    },
+    "admin_money_prompt_int": {
+        "ar": "أرسل قيمة رقمية ({hint}).",
+        "en": "Send a numeric value ({hint}).",
+    },
+    "admin_money_prompt_price": {
+        "ar": "أرسل السعر بالشكل: <code>القديمة,الجديدة</code> (مثال: <code>10000,100</code>).",
+        "en": "Send the price as: <code>old,new</code> (e.g. <code>10000,100</code>).",
+    },
+    "admin_money_prompt_stars": {
+        "ar": "أرسل سعرَي النجوم بالشكل: <code>أسبوعي,شهري</code> (مثال: <code>100,300</code>).",
+        "en": "Send the Stars prices as: <code>weekly,monthly</code> (e.g. <code>100,300</code>).",
+    },
+    "admin_money_prompt_shamcash": {
+        "ar": "أرسل بيانات شام كاش بالشكل: <code>رقم المحفظة,اسم المالك,ملاحظة</code>.",
+        "en": "Send the ShamCash details as: <code>wallet,holder,note</code>.",
+    },
+    "admin_money_prompt_usdt": {
+        "ar": "أرسل بيانات USDT بالشكل: <code>عنوان المحفظة,الشبكة</code>.",
+        "en": "Send the USDT details as: <code>wallet address,network</code>.",
+    },
+    "admin_money_prompt_text": {
+        "ar": "أرسل النص المطلوب:",
+        "en": "Send the required text:",
+    },
+    "admin_money_saved": {
+        "ar": "✅ تم الحفظ: <b>{field}</b>",
+        "en": "✅ Saved: <b>{field}</b>",
+    },
+    "admin_money_invalid": {
+        "ar": "⚠️ قيمة غير صالحة — أعد الإرسال.",
+        "en": "⚠️ Invalid value — please send it again.",
+    },
+    "admin_payments_title": {
+        "ar": "💳 <b>طلبات الدفع</b>\n\n{lines}",
+        "en": "💳 <b>Payment requests</b>\n\n{lines}",
+    },
+    "admin_payments_empty": {
+        "ar": "لا توجد طلبات دفع بانتظار المراجعة.",
+        "en": "There are no payment requests awaiting review.",
+    },
+    "admin_payment_line": {
+        "ar": "#{id} — المستخدم <code>{user}</code> — {method} — <b>{amount}</b>",
+        "en": "#{id} — user <code>{user}</code> — {method} — <b>{amount}</b>",
+    },
+    "admin_payment_approve": {
+        "ar": "✅ قبول وتفعيل VIP",
+        "en": "✅ Approve & activate VIP",
+    },
+    "admin_payment_reject": {
+        "ar": "❌ رفض",
+        "en": "❌ Reject",
+    },
+    "admin_payment_approved": {
+        "ar": "✅ تم قبول الطلب #{id} وتفعيل VIP للمستخدم {user}.",
+        "en": "✅ Request #{id} approved and VIP activated for {user}.",
+    },
+    "admin_payment_rejected": {
+        "ar": "❌ تم رفض الطلب #{id}.",
+        "en": "❌ Request #{id} rejected.",
+    },
+    "admin_requests_vip_badge": {
+        "ar": "💎 VIP",
+        "en": "💎 VIP",
+    },
+    "admin_requests_priority_note": {
+        "ar": "💎 طلبات أعضاء VIP تظهر أولاً في القائمة.",
+        "en": "💎 VIP member requests are listed first.",
     },
 }
 
