@@ -178,7 +178,12 @@ class FakeBot:
         self.edits: list[dict[str, Any]] = []
         self.deletions: list[dict[str, Any]] = []
         self.copies: list[dict[str, Any]] = []
-        self.me = SimpleNamespace(id=1, username="CimaPlus_TV_Bot")
+        # محاكاة دقيقة لـ aiogram: Bot.me طريقة غير متزامنة وليست خاصية
+        self._me = SimpleNamespace(id=1, username="CimaPlus_TV_Bot")
+
+    async def me(self) -> SimpleNamespace:
+        """محاكاة Bot.me() في aiogram 3 (Cached alias for getMe)."""
+        return self._me
 
     async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> FakeMessage:
         message = FakeMessage(text=text, chat_id=chat_id)
@@ -857,6 +862,65 @@ async def test_lifecycle_registration() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 11) استخراج اسم البوت (bot.me دالة غير متزامنة وليست خاصية)
+# ---------------------------------------------------------------------------
+async def test_bot_username_resolution(db: Database) -> None:
+    """
+    حارس ضد تكرار الخطأ الذي كان يُسقط **كل** التحديثات:
+
+        data["bot_username"] = getattr(bot, "me", None).username
+        AttributeError: 'function' object has no attribute 'username'
+
+    في aiogram 3 خاصية Bot.me هي **طريقة غير متزامنة** (Cached alias for
+    getMe)، فاستخدامها كقيمة مباشرة يُسقط التحديث داخل الوسيط.
+    """
+    from middlewares import DatabaseMiddleware, resolve_bot_username
+
+    class MethodBot:
+        """محاكاة aiogram الحقيقية: me() طريقة غير متزامنة."""
+
+        async def me(self) -> SimpleNamespace:
+            return SimpleNamespace(id=7, username="MethodBot")
+
+    class AttrBot:
+        """شكل قديم: me خاصية."""
+
+        me = SimpleNamespace(id=8, username="AttrBot")
+
+    check(
+        await resolve_bot_username(MethodBot()) == "MethodBot",
+        "استخراج اسم البوت حين me دالة غير متزامنة",
+    )
+    check(
+        await resolve_bot_username(AttrBot()) == "AttrBot",
+        "استخراج اسم البوت حين me خاصية",
+    )
+    check(
+        await resolve_bot_username(None) is None,
+        "لا اسم عند غياب كائن البوت",
+    )
+
+    # الوسيط كاملاً: يجب أن يمرّ بلا استثناء (كان يُسقط كل التحديثات)
+    mw = DatabaseMiddleware(
+        db=db, settings=SimpleNamespace(admin_id=111), tmdb=None, ai=None
+    )
+    user = SimpleNamespace(id=555, username="u", full_name="U")
+    data: dict[str, Any] = {"event_from_user": user, "bot": MethodBot()}
+    state = {"called": False}
+
+    async def handler(event: Any, d: dict[str, Any]) -> str:
+        state["called"] = True
+        return "ok"
+
+    result = await mw(handler, None, data)
+    check(result == "ok" and state["called"], "الوسيط يمرّر التحديث بلا استثناء")
+    check(
+        data.get("bot_username") == "MethodBot",
+        "الوسيط يمرّر اسم البوت الصحيح في data",
+    )
+
+
+# ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
     print("اختبار دخان CimaPlus TV")
@@ -880,6 +944,7 @@ async def main() -> int:
         await test_bulk_import(db, bot)
         test_run_all_launcher()
         await test_lifecycle_registration()
+        await test_bot_username_resolution(db)
 
         await db.close()
 

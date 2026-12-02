@@ -22,6 +22,7 @@ import hashlib
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -43,6 +44,7 @@ from config import settings
 from database import Database
 from locales import TEXT
 from middlewares import DatabaseMiddleware, UserStateMiddleware
+from services import notify_admin
 from tmdb_api import TMDBClient
 from user_handlers import router as user_router
 
@@ -177,6 +179,18 @@ async def root_handler(request: web.Request) -> web.Response:
                     f"[{beat.get('role') or '?'}] "
                     f"last heartbeat: {age}s ago"
                 )
+
+        try:
+            diagnostics = await db.get_diagnostics()
+        except Exception:  # pragma: no cover - تشخيص فقط
+            diagnostics = {}
+
+        if diagnostics.get("updates_seen"):
+            lines.append(f"updates seen: {diagnostics['updates_seen']}")
+        if diagnostics.get("last_update"):
+            lines.append(f"last update: {diagnostics['last_update']}")
+        if diagnostics.get("last_error"):
+            lines.append(f"last error: {diagnostics['last_error'][:600]}")
 
     return web.Response(text="\n".join(lines), content_type="text/plain")
 
@@ -365,6 +379,88 @@ async def on_shutdown(
 # ---------------------------------------------------------------------------
 # نقطة التشغيل
 # ---------------------------------------------------------------------------
+def build_dispatcher(
+    bot: Bot,
+    db: Database,
+    tmdb: TMDBClient,
+    ai: AIAssistant,
+    settings: Any,
+    runtime: dict[str, Any],
+) -> Dispatcher:
+    """
+    بناء الموزّع (Dispatcher) بكل الوسائط والراوترات.
+
+    منفصل عن main() ليكون قابلاً للاختبار: يمكن تغذية تحديثات حقيقية
+    عبر dp.feed_update(...) للتحقق من سلسلة المعالجة كاملة.
+    """
+    dp = Dispatcher(storage=MemoryStorage())
+
+    # الوسائط الخارجية (خارجية تحديث واحد تنطبق على كل أنواع التحديثات)
+    # ملاحظة: في aiogram 3 تُنفَّذ الوسائط الخارجية بترتيب عكسي للتسجيل،
+    # لذلك نُسجّل وسائط قاعدة البيانات أولاً لتكون UserStateMiddleware
+    # هي الأ outermost (تُنشئ المستخدم قبل قراءة لغته).
+    dp.update.outer_middleware(
+        DatabaseMiddleware(db=db, settings=settings, tmdb=tmdb, ai=ai)
+    )
+    dp.update.outer_middleware(UserStateMiddleware(db=db))
+
+    # الراوترات: المستخدم أولاً ثم لوحة الأدمن
+    dp.include_router(user_router)
+    dp.include_router(admin_router)
+
+    # معالج الأخطاء العام — يحفظ الخطأ في قاعدة البيانات ليظهر في صفحة الحالة
+    last_alert_at: float = 0.0
+
+    @dp.errors()
+    async def error_handler(event: Any, update: Any) -> bool:
+        logger.exception("خطأ أثناء معالجة التحديث: %s", update)
+        try:
+            import traceback
+
+            exc = getattr(event, "exception", None)
+            detail = (
+                "".join(
+                    traceback.format_exception(
+                        type(exc), exc, exc.__traceback__
+                    )[-5:]
+                )
+                if exc
+                else ""
+            )
+            await db.set_diagnostic(
+                "last_error",
+                f"{type(exc).__name__}: {exc}\n{detail}"[:1200] if exc else "unknown error",
+            )
+            await db.set_diagnostic(
+                "last_error_at", datetime.now(timezone.utc).isoformat()
+            )
+        except Exception:  # pragma: no cover - تشخيص فقط
+            pass
+
+        # --- شبكة أمان: إشعار المالك فوراً بأي خطأ غير معالَج ---
+        # (بدون ذلك يبتلع معالج الأخطاء الاستثناء بصمت ولا يُعرف أن البوت متوقف)
+        try:
+            nonlocal last_alert_at
+            exc = getattr(event, "exception", None)
+            now = time.monotonic()
+            if exc is not None and (now - last_alert_at) > 60:
+                last_alert_at = now
+                update_id = getattr(update, "update_id", "?")
+                await notify_admin(
+                    bot,
+                    settings,
+                    "⚠️ <b>خطأ في البوت</b>\n"
+                    f"<code>{type(exc).__name__}</code>: {str(exc)[:300]}\n\n"
+                    f"<i>update_id: {update_id}</i>",
+                )
+        except Exception:  # pragma: no cover - إشعار فقط
+            pass
+        return True
+
+    register_lifecycle(dp, bot, db, tmdb, ai, runtime)
+    return dp
+
+
 def register_lifecycle(
     dp: Dispatcher,
     bot: Bot,
@@ -424,27 +520,8 @@ async def main() -> None:
         channel_context=settings.channel_rules,
     )
 
-    # الوسائط الخارجية (خارجية تحديث واحد تنطبق على كل أنواع التحديثات)
-    # ملاحظة: في aiogram 3 تُنفَّذ الوسائط الخارجية بترتيب عكسي للتسجيل،
-    # لذلك نُسجّل وسائط قاعدة البيانات أولاً لتكون UserStateMiddleware
-    # هي الأ outermost (تُنشئ المستخدم قبل قراءة لغته).
-    dp.update.outer_middleware(
-        DatabaseMiddleware(db=db, settings=settings, tmdb=tmdb, ai=ai)
-    )
-    dp.update.outer_middleware(UserStateMiddleware(db=db))
-
-    # الراوترات: المستخدم أولاً ثم لوحة الأدمن
-    dp.include_router(user_router)
-    dp.include_router(admin_router)
-
-    # معالج الأخطاء العام
-    @dp.errors()
-    async def error_handler(event: Any, update: Any) -> bool:
-        logger.exception("خطأ أثناء معالجة التحديث: %s", update)
-        return True
-
     runtime: dict[str, Any] = {}
-    register_lifecycle(dp, bot, db, tmdb, ai, runtime)
+    dp = build_dispatcher(bot, db, tmdb, ai, settings, runtime)
 
     backup_task: asyncio.Task | None = None
 

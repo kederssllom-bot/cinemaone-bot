@@ -15,6 +15,7 @@ middlewares.py — الوسائط (Middlewares)
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
@@ -25,6 +26,35 @@ from database import Database
 from locales import normalize_language
 
 logger = logging.getLogger(__name__)
+
+
+async def resolve_bot_username(bot: Any) -> str | None:
+    """
+    استخراج اسم المستخدم (@username) من كائن البوت.
+
+    ملاحظة حرجة (سبب توقف البوت عن الرد سابقاً):
+        في aiogram 3 خاصية \"me\" هي **طريقة غير متزامنة** (Cached alias for
+        getMe) وليست خاصية بيانات. فاستخدامها كقيمة مباشرة —
+        `getattr(bot, "me", None).username` — يُنتج
+        AttributeError: 'function' object has no attribute 'username'
+        داخل الوسيط، فتُسقط **كل** التحديثات قبل وصولها إلى أي معالج
+        (ويبتلع معالج الأخطاء الاستثناء بصمت).
+
+    لذلك ننتظر الدالة إن كانت قابلة للاستدعاء، ونقرأ الخاصية إن كانت كائناً.
+    """
+    if bot is None:
+        return None
+
+    me = getattr(bot, "me", None)
+    if callable(me):
+        try:
+            me = await me()
+        except Exception as exc:  # pragma: no cover - شبكة فقط
+            logger.warning("تعذّر جلب بيانات البوت: %s", exc)
+            return None
+
+    username = getattr(me, "username", None)
+    return username or None
 
 
 class DatabaseMiddleware(BaseMiddleware):
@@ -74,8 +104,7 @@ class DatabaseMiddleware(BaseMiddleware):
         data["lang"] = normalize_language(data["user"].get("language") if data["user"] else None)
 
         bot = data.get("bot")
-        me = getattr(bot, "me", None) if bot is not None else None
-        data["bot_username"] = me.username if me else None
+        data["bot_username"] = await resolve_bot_username(bot)
 
         return await handler(event, data)
 
@@ -89,6 +118,7 @@ class UserStateMiddleware(BaseMiddleware):
     def __init__(self, db: Database) -> None:
         super().__init__()
         self.db = db
+        self._count = 0
 
     async def __call__(
         self,
@@ -112,7 +142,39 @@ class UserStateMiddleware(BaseMiddleware):
         data["user"] = record
         data["is_new"] = is_new
 
-        return await handler(event, data)
+        # --- عدّاد التحديثات + التقاط الأخطاء (لتشخيص الخدمة من الخارج) ---
+        try:
+            await self.db.set_diagnostic(
+                "last_update", f"{event.__class__.__name__} @ {datetime.now(timezone.utc).isoformat()}"
+            )
+            await self.db.set_diagnostic("updates_seen", str(self._count + 1))
+            self._count += 1
+        except Exception:  # pragma: no cover - التشخيص لا يجب أن يُعطّل الخدمة
+            pass
+
+        try:
+            return await handler(event, data)
+        except Exception as exc:
+            await self._record_error(exc)
+            raise
+
+    async def _record_error(self, exc: Exception) -> None:
+        """حفظ آخر خطأ في قاعدة البيانات ليظهر في صفحة الحالة."""
+        import traceback
+
+        detail = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)[-4:]
+        )
+        try:
+            await self.db.set_diagnostic(
+                "last_error",
+                f"{type(exc).__name__}: {exc}\n{detail}"[:1200],
+            )
+            await self.db.set_diagnostic(
+                "last_error_at", datetime.now(timezone.utc).isoformat()
+            )
+        except Exception:  # pragma: no cover
+            pass
 
 
 class AdminFilter:

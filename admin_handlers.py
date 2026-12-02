@@ -59,7 +59,7 @@ from keyboards import (
     styled_button,
 )
 from locales import channel_name, tr
-from middlewares import is_admin
+from middlewares import is_admin, resolve_bot_username
 from services import build_movie_caption, format_number, notify_admin
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ async def send_preview(
     caption = movie.get("custom_caption") or build_movie_caption(
         movie, lang, views=views, episodes_count=len(episodes)
     )
-    servers = resolve_servers(settings.server_bots, getattr(bot.me, "username", None))
+    servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
     keyboard = admin_preview_full_keyboard(movie["id"], movie["code"], servers, lang)
     photo = poster_path or movie.get("poster_path")
 
@@ -240,7 +240,7 @@ async def publish_movie(
     caption = movie.get("custom_caption") or build_movie_caption(
         movie, lang, views=views, episodes_count=len(episodes)
     )
-    servers = resolve_servers(settings.server_bots, getattr(bot.me, "username", None))
+    servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
     keyboard = channel_post_keyboard(movie["code"], servers, lang)
     poster = movie.get("poster_path")
 

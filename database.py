@@ -183,6 +183,12 @@ CREATE TABLE IF NOT EXISTS settings (
     value             TEXT
 );
 
+CREATE TABLE IF NOT EXISTS diagnostics (
+    key               TEXT PRIMARY KEY,
+    value             TEXT,
+    updated_at        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bot_heartbeats (
     token_hash        TEXT PRIMARY KEY,
     username          TEXT,
@@ -1044,6 +1050,27 @@ class Database:
         await self._execute(
             "DELETE FROM bot_heartbeats WHERE token_hash = ?", (token_hash,)
         )
+
+    # ==================================================================
+    # التشخيص (مشارك بين العمليات)
+    # ==================================================================
+    async def set_diagnostic(self, key: str, value: str) -> None:
+        """حفظ قيمة تشخيصية (تُعرض في صفحة الحالة)."""
+        await self._execute(
+            """
+            INSERT INTO diagnostics (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (key, str(value), to_iso(utcnow())),
+        )
+
+    async def get_diagnostics(self) -> dict[str, str]:
+        """كل القيم التشخيصية المحفوظة."""
+        rows = await self._fetch_all("SELECT key, value FROM diagnostics")
+        return {row["key"]: row.get("value") or "" for row in rows}
 
     # ==================================================================
     # إحصاءات عامة
