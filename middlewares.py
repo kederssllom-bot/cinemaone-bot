@@ -15,6 +15,7 @@ middlewares.py — الوسائط (Middlewares)
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -23,7 +24,15 @@ from aiogram.types import CallbackQuery, Message, TelegramObject, User
 
 from config import Settings
 from database import Database
-from locales import normalize_language
+from locales import normalize_language, tr
+from subscription import (
+    extract_user_id,
+    is_language_event,
+    is_subscription_check_event,
+    is_force_subscribe_enabled,
+    missing_channels,
+    prompt_subscribe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +116,108 @@ class DatabaseMiddleware(BaseMiddleware):
         data["bot_username"] = await resolve_bot_username(bot)
 
         return await handler(event, data)
+
+
+class SubscriptionMiddleware(BaseMiddleware):
+    """
+    حارس الاشتراك الإجباري — يمنع استخدام البوت بالكامل قبل التحقق.
+
+    يعمل على مستوى التحديث كله (قبل أي راوتر)، فيمنع:
+        * أوامر /start وأي رسالة نصية (ومنها المحادثة الحرّة مع الذكاء).
+        * الضغط على أي زر (callback_query).
+        * فتح بطاقة أي عمل أو طلب مشاهدة.
+
+    ولا يعترض على:
+        * زر «تحققت من الاشتراك» (وإلا استحال التحقق منه).
+        * أزرار اختيار اللغة (حتى يتمكّن المستخدم من ضبط لغته).
+        * حساب المالك (حماية من قفل الأدمن على نفسه).
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        throttle: int = 30,
+    ) -> None:
+        super().__init__()
+        self.db = db
+        self.settings = settings
+        self.throttle = throttle
+        self._last_prompt: dict[int, float] = {}
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if not await is_force_subscribe_enabled(self.db, self.settings):
+            return await handler(event, data)
+
+        user_id = extract_user_id(event)
+        if user_id is None:
+            return await handler(event, data)
+
+        # المالك لا يُحجب أبداً (حماية من القفل)
+        if user_id == getattr(self.settings, "admin_id", 0):
+            return await handler(event, data)
+
+        # زر التحقق من الاشتراك واختيار اللغة يمرّان دائماً
+        if is_subscription_check_event(event) or is_language_event(event):
+            return await handler(event, data)
+
+        bot = data.get("bot")
+        missing = await missing_channels(bot, self.db, self.settings, user_id)
+        if not missing:
+            return await handler(event, data)
+
+        await self._notify(bot, event, user_id, missing)
+
+        # عدم تمرير الحدث إلى الراوترات = حجب كامل
+        return None
+
+    async def _notify(
+        self,
+        bot: Any,
+        event: Any,
+        user_id: int,
+        missing: list[str],
+    ) -> None:
+        """إشعار المستخدم بالاشتراك المطلوب (مع منع التكرار السريع)."""
+        lang = "ar"
+        try:
+            record = await self.db.get_user(user_id)
+            if record:
+                lang = normalize_language(record.get("language"))
+        except Exception:  # pragma: no cover - قاعدة البيانات
+            pass
+
+        # زر مضغوط: تنبيه فوري وإيقاف مؤشر الانتظار.
+        # (الرسائل لا تدعم show_alert، فيُشترط وجود data في الحدث
+        # —which يعني استعلاماً عن زر— قبل استدعاء answer)
+        if getattr(event, "data", None) is not None and callable(
+            getattr(event, "answer", None)
+        ):
+            try:
+                await event.answer(tr("subscribe_alert", lang), show_alert=True)
+            except Exception:  # pragma: no cover - غير حرج
+                pass
+
+        now = time.monotonic()
+        if (now - self._last_prompt.get(user_id, 0.0)) < self.throttle:
+            return
+        self._last_prompt[user_id] = now
+
+        try:
+            await prompt_subscribe(
+                bot=bot,
+                db=self.db,
+                settings=self.settings,
+                user_id=user_id,
+                lang=lang,
+            )
+        except Exception as exc:  # pragma: no cover - غير حرج
+            logger.warning("تعذّر إرسال رسالة الاشتراك للمستخدم %s: %s", user_id, exc)
 
 
 class UserStateMiddleware(BaseMiddleware):

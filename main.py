@@ -45,7 +45,7 @@ from ai_assistant import AIAssistant
 from config import settings
 from database import Database
 from locales import TEXT
-from middlewares import DatabaseMiddleware, UserStateMiddleware
+from middlewares import DatabaseMiddleware, SubscriptionMiddleware, UserStateMiddleware
 from services import notify_admin
 from tmdb_api import TMDBClient
 from user_handlers import chat_router
@@ -415,6 +415,19 @@ async def on_startup(
     except Exception as exc:  # pragma: no cover - شبكة
         logger.warning("تعذّر ضبط أوامر البوت: %s", exc)
 
+    # --- تهيئة قنوات الاشتراك الإجباري ---
+    # تُضاف القناة الرئيسية تلقائياً إلى جدول القنوات، فتعمل الميزة
+    # حتى مع قاعدة بيانات جديدة تماماً.
+    try:
+        from subscription import seed_main_channel
+
+        if await seed_main_channel(db, settings):
+            logger.info(
+                "تمت تهيئة قناة الاشتراك الإجباري: %s", settings.main_channel_id
+            )
+    except Exception as exc:  # pragma: no cover - تشخيص فقط
+        logger.warning("تعذّرت تهيئة قنوات الاشتراك الإجباري: %s", exc)
+
     # --- التحقق من جاهزية فحص الاشتراك الإجباري ---
     # (يتطلب أن يكون البوت مشرفاً في القناة الرئيسية)
     try:
@@ -525,9 +538,16 @@ def build_dispatcher(
     dp = Dispatcher(storage=MemoryStorage())
 
     # الوسائط الخارجية (خارجية تحديث واحد تنطبق على كل أنواع التحديثات)
-    # ملاحظة: في aiogram 3 تُنفَّذ الوسائط الخارجية بترتيب عكسي للتسجيل،
-    # لذلك نُسجّل وسائط قاعدة البيانات أولاً لتكون UserStateMiddleware
-    # هي الأ outermost (تُنشئ المستخدم قبل قراءة لغته).
+    # ملاحظة: في aiogram 3 تُنفَّذ الوسائط الخارجية بترتيب التسجيل،
+    # فأول مسجَّل هو الأ outermost.
+    #
+    # 1) SubscriptionMiddleware أولاً: حارس الاشتراك الإجباري يمنع أي
+    #    استخدام للبوت قبل التحقق (رسائل وأزرار وذكاء اصطناعي).
+    # 2) DatabaseMiddleware: يحقن الخدمات (db/settings/tmdb/ai) في data.
+    # 3) UserStateMiddleware: ينشئ/يحدّث سجل المستخدم ويضبط is_new.
+    dp.update.outer_middleware(
+        SubscriptionMiddleware(db=db, settings=settings)
+    )
     dp.update.outer_middleware(
         DatabaseMiddleware(db=db, settings=settings, tmdb=tmdb, ai=ai)
     )

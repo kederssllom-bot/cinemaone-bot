@@ -1394,6 +1394,141 @@ async def test_force_subscribe(db: Database) -> None:
         )
 
 
+
+# ---------------------------------------------------------------------------
+# 14) الحارس العام للاشتراك الإجباري (منع استخدام البوت بالكامل)
+# ---------------------------------------------------------------------------
+async def test_subscription_gate(db: Database) -> None:
+    """الحارس يمنع أي استخدام للبوت قبل التحقق، مع استثناءات محدودة."""
+    import subscription as sub
+    from middlewares import SubscriptionMiddleware
+
+    settings = SimpleNamespace(
+        main_channel_id="@CinemaOne_AR",
+        force_subscribe_enabled=True,
+        admin_id=111,
+    )
+
+    # --- تهيئة القناة الرئيسية في الجدول ---
+    await sub.set_extra_channels(db, [])
+    seeded = await sub.seed_main_channel(db, settings)
+    check(seeded, "تهيئة القناة الرئيسية في جدول الاشتراك")
+    check(
+        "@CinemaOne_AR" in await sub.get_extra_channels(db),
+        "القناة الرئيسية مخزّنة في جدول قنوات الاشتراك",
+    )
+    check(
+        not await sub.seed_main_channel(db, settings),
+        "التهيئة لا تُكرّر نفسها",
+    )
+
+    # --- القناة الرئيسية لا تُزال من اللوحة ---
+    await sub.set_extra_channels(db, ["@CinemaOne_AR", "@ExtraOne"])
+    removable = await sub.get_removable_channels(db, settings)
+    check(
+        removable == ["@ExtraOne"],
+        "القناة الرئيسية غير قابلة للإزالة من لوحة الأدمن",
+    )
+    await sub.set_extra_channels(db, [])
+
+    bot = FakeBot()
+    bot.member_status = "left"
+    sub._cache.clear()
+    mw = SubscriptionMiddleware(db=db, settings=settings)
+
+    called = {"ok": False}
+
+    async def handler(event: Any, data: dict[str, Any]) -> str:
+        called["ok"] = True
+        return "handled"
+
+    # 1) رسالة عادية من غير مشترك -> محجوبة
+    called["ok"] = False
+    message = FakeMessage(text="/start")
+    message.bot = bot
+    result = await mw(handler, message, {"bot": bot})
+    check(result is None, "الحارس يحجب الرسالة")
+    check(not called["ok"], "المعالج لا يُستدعى لغير المشترك")
+    check(len(bot.messages) == 1, "إرسال رسالة الاشتراك عند الحجب")
+    if bot.messages:
+        text = bot.messages[0].get("text") or ""
+        check("@CinemaOne_AR" in text, "الرسالة تذكر القناة المطلوبة")
+
+    # 2) ضغط زر من غير مشترك -> محجوب + تنبيه
+    called["ok"] = False
+    bot2 = FakeBot()
+    bot2.member_status = "left"
+    sub._cache.clear()
+    mw2 = SubscriptionMiddleware(db=db, settings=settings)
+    callback = FakeCallbackQuery(data="menu:home", message=FakeMessage(text="x"))
+    callback.bot = bot2
+    result = await mw2(handler, callback, {"bot": bot2})
+    check(result is None, "الحارس يحجب ضغط الأزرار")
+    check(not called["ok"], "معالج الزر لا يُستدعى لغير المشترك")
+    check(bool(callback.answers), "تنبيه فوري على الزر المضغوط")
+    check(len(bot2.messages) == 1, "رسالة الاشتراك عند ضغط الزر")
+
+    # 3) المشترك يمرّ
+    called["ok"] = False
+    bot3 = FakeBot()
+    bot3.member_status = "member"
+    sub._cache.clear()
+    mw3 = SubscriptionMiddleware(db=db, settings=settings)
+    message3 = FakeMessage(text="/start")
+    message3.bot = bot3
+    result = await mw3(handler, message3, {"bot": bot3})
+    check(result == "handled", "المشترك يمرّ إلى المعالج")
+    check(called["ok"], "المعالج نُفّذ للمشترك")
+    check(not bot3.messages, "لا رسالة اشتراك للمشترك")
+
+    # 4) المالك لا يُحجب
+    called["ok"] = False
+    bot4 = FakeBot()
+    bot4.member_status = "left"
+    sub._cache.clear()
+    mw4 = SubscriptionMiddleware(db=db, settings=settings)
+    admin_message = FakeMessage(text="/admin", user_id=111)
+    admin_message.bot = bot4
+    result = await mw4(handler, admin_message, {"bot": bot4})
+    check(result == "handled", "المالك لا يُحجب")
+    check(not bot4.messages, "لا رسالة اشتراك للمالك")
+
+    # 5) زر «تحققت من الاشتراك» يمرّ دائماً
+    called["ok"] = False
+    bot5 = FakeBot()
+    bot5.member_status = "left"
+    sub._cache.clear()
+    mw5 = SubscriptionMiddleware(db=db, settings=settings)
+    check_callback = FakeCallbackQuery(data="sub:check", message=FakeMessage(text="x"))
+    check_callback.bot = bot5
+    result = await mw5(handler, check_callback, {"bot": bot5})
+    check(result == "handled", "زر التحقق من الاشتراك يمرّ دائماً")
+
+    # 6) اختيار اللغة يمرّ دائماً
+    called["ok"] = False
+    bot6 = FakeBot()
+    bot6.member_status = "left"
+    sub._cache.clear()
+    mw6 = SubscriptionMiddleware(db=db, settings=settings)
+    lang_callback = FakeCallbackQuery(data="lang:en", message=FakeMessage(text="x"))
+    lang_callback.bot = bot6
+    result = await mw6(handler, lang_callback, {"bot": bot6})
+    check(result == "handled", "اختيار اللغة يمرّ دائماً")
+
+    # 7) تعطيل الميزة يلغي الحارس
+    await db.set_setting(sub.SETTING_ENABLED, "0")
+    called["ok"] = False
+    bot7 = FakeBot()
+    bot7.member_status = "left"
+    sub._cache.clear()
+    mw7 = SubscriptionMiddleware(db=db, settings=settings)
+    message7 = FakeMessage(text="/start")
+    message7.bot = bot7
+    result = await mw7(handler, message7, {"bot": bot7})
+    check(result == "handled", "تعطيل الميزة يلغي الحارس")
+    await db.set_setting(sub.SETTING_ENABLED, "1")
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
@@ -1422,6 +1557,7 @@ async def main() -> int:
         await test_ai_and_branding(db)
         await test_free_chat(db)
         await test_force_subscribe(db)
+        await test_subscription_gate(db)
 
         await db.close()
 

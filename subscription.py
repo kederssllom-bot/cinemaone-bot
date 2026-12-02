@@ -162,6 +162,71 @@ async def set_extra_channels(db: Database, channels: Sequence[str]) -> None:
     await db.set_setting(SETTING_CHANNELS, json.dumps(clean, ensure_ascii=False))
 
 
+def extract_user_id(event: Any) -> int | None:
+    """
+    استخراج معرّف المستخدم من أي نوع من التحديثات.
+
+    يعمل مع الرسالة والاستعلام عن زر، ومع كائن التحديث نفسه.
+    """
+    inner = getattr(event, "event", None)
+    candidates = [inner, event]
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        user = getattr(candidate, "from_user", None)
+        if user is not None and getattr(user, "id", None):
+            return int(user.id)
+    return None
+
+
+def is_subscription_check_event(event: Any) -> bool:
+    """هل هذا الحدث هو زر «تحققت من الاشتراك»؟ (يجب أن يمرّ دائماً)."""
+    inner = getattr(event, "event", None)
+    for candidate in (inner, event):
+        if candidate is None:
+            continue
+        data = getattr(candidate, "data", None)
+        if isinstance(data, str) and data.startswith("sub:"):
+            return True
+    return False
+
+
+def is_language_event(event: Any) -> bool:
+    """هل هذا الحدث هو اختيار اللغة؟ (يُسمح به دائماً)."""
+    inner = getattr(event, "event", None)
+    for candidate in (inner, event):
+        if candidate is None:
+            continue
+        data = getattr(candidate, "data", None)
+        if isinstance(data, str) and data.startswith("lang:"):
+            return True
+    return False
+
+
+async def seed_main_channel(db: Database, settings: Any) -> bool:
+    """
+    تهيئة قناة الاشتراك الإجباري: إضافة القناة الرئيسية إلى جدول القنوات.
+
+    تُنفَّذ عند كل بدء تشغيل، فتعمل مع قاعدة بيانات جديدة تماماً.
+    تعيد True إذا أضافت القناة من جديد.
+    """
+    main = normalize_channel(str(getattr(settings, "main_channel_id", "") or ""))
+    if not main:
+        return False
+    channels = await get_extra_channels(db)
+    if main in channels:
+        return False
+    channels.insert(0, main)
+    await set_extra_channels(db, channels)
+    return True
+
+
+# القنوات الإضافية القابلة للإزالة (القناة الرئيسية لا تُزال)
+async def get_removable_channels(db: Database, settings: Any) -> list[str]:
+    main = normalize_channel(str(getattr(settings, "main_channel_id", "") or ""))
+    return [c for c in await get_extra_channels(db) if c != main]
+
+
 async def get_required_channels(db: Database, settings: Any) -> list[str]:
     """
     القنوات التي يجب الاشتراك فيها.

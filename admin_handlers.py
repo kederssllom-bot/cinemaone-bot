@@ -64,6 +64,7 @@ from middlewares import is_admin, resolve_bot_username
 from services import build_movie_caption, format_number, notify_admin
 from subscription import (
     get_extra_channels,
+    get_removable_channels,
     is_force_subscribe_enabled,
     normalize_channel,
     set_extra_channels,
@@ -1523,7 +1524,7 @@ async def cb_admin_force_sub(
         return
 
     enabled = await is_force_subscribe_enabled(db, settings)
-    extras = await get_extra_channels(db)
+    extras = await get_removable_channels(db, settings)
     main = normalize_channel(str(settings.main_channel_id or ""))
 
     lines = [tr("admin_force_sub_channel_line", lang, channel=main or "—")]
@@ -1560,7 +1561,7 @@ async def cb_admin_toggle_force_sub(
         "force_subscribe_enabled",
         bool(getattr(settings, "force_subscribe_enabled", True)),
     )
-    extras = await get_extra_channels(db)
+    extras = await get_removable_channels(db, settings)
     main = normalize_channel(str(settings.main_channel_id or ""))
     lines = [tr("admin_force_sub_channel_line", lang, channel=main or "—")]
     for channel in extras:
@@ -1601,13 +1602,14 @@ async def cb_admin_force_sub_remove(
         await callback.answer()
         return
 
-    extras = await get_extra_channels(db)
-    if index < 0 or index >= len(extras):
+    all_channels = await get_extra_channels(db)
+    removable = await get_removable_channels(db, settings)
+    if index < 0 or index >= len(removable):
         await callback.answer()
         return
 
-    removed = extras.pop(index)
-    await set_extra_channels(db, extras)
+    removed = removable[index]
+    await set_extra_channels(db, [c for c in all_channels if c != removed])
     await callback.message.answer(
         text=tr("admin_force_sub_removed", lang, channel=removed),
         parse_mode="HTML",
