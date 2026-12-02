@@ -76,6 +76,50 @@ def display_channel(channel: str) -> str:
     return f"قناة ({value})" if value else "—"
 
 
+# ذاكرة مؤقتة لروابط القنوات: (المعرّف) -> (وقت الانتهاء، الرابط)
+_link_cache: dict[str, tuple[float, str | None]] = {}
+
+
+async def resolve_channel_link(bot: Any, channel: str) -> str | None:
+    """
+    رابط الانضمام المباشر لقناة.
+
+    إن كانت القناة معرَّفة باسم مستخدم يُبنى الرابط مباشرة، وإن كانت معرَّفة
+    بمعرّف رقمي فيُستعلم من تيليجرام عن اسمها العام (فتعمل زر الاشتراك
+    حتى مع المعرّفات الرقمية).
+    """
+    value = normalize_channel(channel)
+    link = channel_public_link(value)
+    if link:
+        return link
+
+    cached = _link_cache.get(value)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+
+    resolved: str | None = None
+    try:
+        chat = await bot.get_chat(value)
+        username = getattr(chat, "username", None)
+        if username:
+            resolved = f"https://t.me/{str(username).lstrip('@')}"
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("تعذّر استنتاج رابط القناة %s: %s", value, exc)
+
+    _link_cache[value] = (time.monotonic() + 600, resolved)
+    return resolved
+
+
+async def resolve_channel_links(
+    bot: Any, channels: Sequence[str]
+) -> dict[str, str | None]:
+    """روابط الانضمام لكل القنوات المطلوبة."""
+    links: dict[str, str | None] = {}
+    for channel in channels:
+        links[channel] = await resolve_channel_link(bot, channel)
+    return links
+
+
 # ---------------------------------------------------------------------------
 # القنوات المطلوبة
 # ---------------------------------------------------------------------------
@@ -224,15 +268,20 @@ async def check_subscription(
 # ---------------------------------------------------------------------------
 # الواجهة مع المستخدم
 # ---------------------------------------------------------------------------
-def subscribe_keyboard(lang: str, channels: Sequence[str]) -> InlineKeyboardMarkup:
+def subscribe_keyboard(
+    lang: str,
+    channels: Sequence[str],
+    links: dict[str, str | None] | None = None,
+) -> InlineKeyboardMarkup:
     """
     لوحة أزرار طلب الاشتراك:
-        * زر انتقال مباشر لكل قناة (إن كان لها اسم مستخدم).
+        * زر انتقال مباشر لكل قناة (إن كان لها رابط).
         * زر «تحققت من الاشتراك» للتحقق الفعلي.
     """
+    links = links or {}
     rows: list[list[Any]] = []
     for channel in channels:
-        link = channel_public_link(channel)
+        link = links.get(channel) or channel_public_link(channel)
         if link:
             rows.append(
                 [
@@ -289,10 +338,11 @@ async def prompt_subscribe(
         return
 
     try:
+        links = await resolve_channel_links(bot, missing)
         await bot.send_message(
             chat_id=chat_id or user_id,
             text=subscribe_text(lang, missing),
-            reply_markup=subscribe_keyboard(lang, missing),
+            reply_markup=subscribe_keyboard(lang, missing, links),
             disable_web_page_preview=True,
             **kwargs,
         )

@@ -1170,6 +1170,17 @@ async def test_force_subscribe(db: Database) -> None:
         sub.channel_public_link("-1001234567890") is None,
         "لا رابط مباشر للقنوات الرقمية",
     )
+    link_bot = FakeBot()
+    check(
+        await sub.resolve_channel_link(link_bot, "-1001234567890")
+        == "https://t.me/TestChannel",
+        "استنتاج رابط القناة الرقمية من اسمها العام",
+    )
+    check(
+        await sub.resolve_channel_link(link_bot, "@CinemaOne_AR")
+        == "https://t.me/CinemaOne_AR",
+        "رابط القناة المعرَّفة باسم مستخدم",
+    )
 
     check(
         await sub.is_force_subscribe_enabled(db, settings),
