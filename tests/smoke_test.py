@@ -37,7 +37,7 @@ os.environ["ADMIN_ID"] = "111"
 os.environ["MAIN_CHANNEL_ID"] = "-1001"
 os.environ["ARCHIVE_CHANNEL_ID"] = "-1002"
 os.environ["TMDB_API_KEY"] = "test-key"
-os.environ["SERVER_BOTS"] = "CimaPlus_TV_Bot,CimaPlus_TV_Bot2,CimaPlus_TV_Bot3"
+os.environ["SERVER_BOTS"] = "CinemaOne1_Bot,CinemaOne2_Bot,CinemaOne3_Bot"
 os.environ["AI_API_KEY"] = ""
 os.environ["SHORTENER_BASE_URL"] = "https://short.example/{target}"
 os.environ["MEDIA_DELETE_AFTER"] = "1"
@@ -53,7 +53,7 @@ import admin_handlers
 import user_handlers
 from config import settings
 from database import Database
-from locales import TEXT, tr
+from locales import TEXT, channel_name, clean_ai_text, tr
 from services import build_movie_caption, build_short_link
 
 PASSED: list[str] = []
@@ -179,7 +179,7 @@ class FakeBot:
         self.deletions: list[dict[str, Any]] = []
         self.copies: list[dict[str, Any]] = []
         # محاكاة دقيقة لـ aiogram: Bot.me طريقة غير متزامنة وليست خاصية
-        self._me = SimpleNamespace(id=1, username="CimaPlus_TV_Bot")
+        self._me = SimpleNamespace(id=1, username="CinemaOne1_Bot")
 
     async def me(self) -> SimpleNamespace:
         """محاكاة Bot.me() في aiogram 3 (Cached alias for getMe)."""
@@ -442,7 +442,7 @@ async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     message.bot = bot
     await user_handlers.cmd_start(
         message, state=state, db=db, settings=settings, lang="ar",
-        is_new=True, bot_username="CimaPlus_TV_Bot",
+        is_new=True, bot_username="CinemaOne1_Bot",
     )
     check(len(bot.messages) == 1, "رسالة اختيار اللغة أُرسلت")
     check(bot.messages[0]["reply_markup"] is not None, "أزرار اختيار اللغة موجودة")
@@ -459,7 +459,7 @@ async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     message.bot = bot
     await user_handlers.cmd_start(
         message, state=state, db=db, settings=settings, lang="en",
-        is_new=False, bot_username="CimaPlus_TV_Bot",
+        is_new=False, bot_username="CinemaOne1_Bot",
     )
     check(any(p.get("caption") for p in bot.photos), "بطاقة العمل أُرسلت مع البوستر")
 
@@ -744,7 +744,7 @@ async def test_web_server() -> None:
         web_enabled = True
         port = 8099
 
-    runner = await start_web_server(WebSettings(), "CimaPlus_TV_Bot")
+    runner = await start_web_server(WebSettings(), "CinemaOne1_Bot")
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(f"http://127.0.0.1:{port}/health") as response:
@@ -920,10 +920,212 @@ async def test_bot_username_resolution(db: Database) -> None:
     )
 
 
+
+# ---------------------------------------------------------------------------
+# 12) المساعد الذكي (OpenRouter) + هوية القناة + رسالة الإحالة
+# ---------------------------------------------------------------------------
+class FakeAI:
+    """مساعد ذكي وهمي يحاكي واجهة AIAssistant."""
+
+    def __init__(
+        self, answer: str | None = "إجابة تجريبية", available: bool = True
+    ) -> None:
+        self.answer_text = answer
+        self.available = available
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def is_available(self) -> bool:
+        return self.available
+
+    def build_catalog_context(self, movies: Any) -> str:
+        return "\n".join(
+            f"- {m.get('title_ar')} | الرمز: {m.get('code')}" for m in movies
+        )
+
+    async def ask(
+        self, question: str, language: str = "ar", context: str | None = None
+    ) -> str | None:
+        self.calls.append(
+            {"question": question, "language": language, "context": context}
+        )
+        return self.answer_text
+
+
+async def test_ai_and_branding(db: Database) -> None:
+    """اختبارات المساعد الذكي وهوية القناة ورسالة الإحالة."""
+    from ai_assistant import DEFAULT_FREE_MODELS, AIAssistant
+    from locales import CHANNEL_NAME_AR, CHANNEL_NAME_EN, escape_html
+
+    # --- هوية القناة ---
+    check(
+        channel_name("ar") == "سينما ون | أفلام ومسلسلات 🎬",
+        "اسم القناة العربي الرسمي الجديد",
+    )
+    check(
+        channel_name("en") == "Cinema One | Films & Series 🎬",
+        "اسم القناة الإنجليزي الجديد",
+    )
+    check("سيما بلس" not in CHANNEL_NAME_AR, "اختفاء الاسم القديم من هوية القناة")
+    check("CimaPlus" not in CHANNEL_NAME_EN, "اختفاء الاسم الإنجليزي القديم")
+
+    # --- رسالة الإحالة الجديدة ---
+    ref = tr("welcome_ref_body", "ar", points=10)
+    check("🎁 انضممت بدعوة من صديق!" in ref, "بداية رسالة الإحالة الجديدة")
+    check("تم منح صديقك 10 نقاط" in ref, "ذكر مكافأة المدعي في رسالة الإحالة")
+    check("ادعُ أصدقاءك" in ref, "إرشاد المدعو إلى قسم الدعوة")
+    check("تصريح مشاهدة مجاني" in ref, "ذكر التصريح المجاني في رسالة الإحالة")
+
+    # --- سلسلة النماذج الاحتياطية ---
+    ai = AIAssistant(
+        api_key="sk-or-test",
+        base_url="https://openrouter.ai/api/v1",
+        models=("m1", "m2", "m3"),
+    )
+    check(ai.is_available, "المساعد متاح مع مفتاح و base_url")
+    check(ai.models == ("m1", "m2", "m3"), "ترتيب سلسلة النماذج الاحتياطية")
+    check(ai.model == "m1", "النموذج الأساسي هو الأول في السلسلة")
+    ai2 = AIAssistant(
+        api_key="sk-or-test",
+        base_url="https://x/api/v1",
+        model="m0",
+        models=("m1",),
+    )
+    check(ai2.models == ("m0", "m1"), "النموذج الأساسي يتصدّر السلسلة")
+    check(
+        all(name.endswith(":free") for name in DEFAULT_FREE_MODELS),
+        "النماذج الافتراضية كلها مجانية",
+    )
+    check(len(set(DEFAULT_FREE_MODELS)) == len(DEFAULT_FREE_MODELS),
+          "لا تكرار في قائمة النماذج الافتراضية")
+
+    # --- تجميد النموذج الفاشل ---
+    ai3 = AIAssistant(
+        api_key="k", base_url="https://x/api/v1", models=("a", "b")
+    )
+    ai3._freeze("a", 120)
+    check(ai3._available_models() == ["b"], "استبعاد النموذج المجمّد من المحاولة")
+    ai3._cooldown.clear()
+    check(len(ai3._available_models()) == 2, "عودة النموذج بعد انتهاء التجميد")
+
+    # --- الانتقال إلى النموذج التالي عند الفشل ---
+    class FlakyAI(AIAssistant):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.tried: list[str] = []
+
+        async def _call_openai(
+            self, model: str, messages: list[dict[str, str]]
+        ) -> str | None:
+            self.tried.append(model)
+            if model == "bad":
+                return None
+            return "إجابة من " + model
+
+    flaky = FlakyAI(
+        api_key="k", base_url="https://x/api/v1", models=("bad", "good")
+    )
+    answer = await flaky._call("سؤال", "ar")
+    check(answer == "إجابة من good", "الانتقال إلى النموذج التالي بعد فشل الأول")
+    check(flaky.tried == ["bad", "good"], "تجربة النماذج بالترتيب")
+    check(flaky.last_model == "good", "تسجيل النموذج الذي أنتج الإجابة")
+
+    # --- سياق أرشيف القناة ---
+    ctx = ai.build_catalog_context(
+        [
+            {
+                "title_ar": "مسلسل تجريبي",
+                "year": 2024,
+                "code": "ABC123",
+                "genres": ["دراما"],
+                "rating": 8.2,
+                "total_episodes": 12,
+            }
+        ]
+    )
+    check("ABC123" in ctx, "سياق الأرشيف يحتوي رمز العمل")
+    check("دراما" in ctx, "سياق الأرشيف يحتوي التصنيفات")
+    check(ai.build_catalog_context([]) == "", "سياق فارغ عند غياب الأعمال")
+
+    # --- أمان النص ---
+    check(
+        escape_html("<b>x</b> & y") == "&lt;b&gt;x&lt;/b&gt; &amp; y",
+        "تهريب رموز HTML في إجابة المساعد",
+    )
+    check(
+        tr("ai_answer_short", "ar", answer="نص {أقواس}") == "🤖 نص {أقواس}",
+        "احترام الأقواس داخل إجابة المساعد",
+    )
+    check(tr("no_such_key", "ar") == "no_such_key", "نص احتياطي لمفتاح غير موجود")
+    check(
+        clean_ai_text("**نادي الأصحاب** — الرمز: `FTB002`")
+        == "نادي الأصحاب — الرمز: FTB002",
+        "تنظيف Markdown من إجابة المساعد",
+    )
+
+
+async def test_free_chat(db: Database) -> None:
+    """المحادثة الحرّة: أي رسالة نصية في الخاص تصل إلى المساعد الذكي."""
+    bot = FakeBot()
+    ai = FakeAI("أقترح عليك مسلسلاً كوميدياً خفيفاً")
+    message = FakeMessage(text="اقترح لي مسلسلاً كوميدياً")
+    message.bot = bot
+
+    await user_handlers.on_free_chat(
+        message,
+        db=db,
+        settings=SimpleNamespace(channel_rules="قوانين القناة"),
+        lang="ar",
+        ai=ai,
+    )
+
+    check(len(bot.messages) == 1, "رد المساعد الذكي على رسالة خاصة")
+    check(bool(ai.calls), "استدعاء المساعد الذكي عند وجود رسالة نصية")
+    if ai.calls:
+        check(ai.calls[0]["language"] == "ar", "لغة الرد عربية")
+        check(
+            "قوانين القناة" in (ai.calls[0]["context"] or ""),
+            "مرور سياق القناة إلى المساعد",
+        )
+
+    # الأوامر لا تُرسل إلى المساعد
+    bot2 = FakeBot()
+    ai2 = FakeAI()
+    command_message = FakeMessage(text="/admin")
+    command_message.bot = bot2
+    await user_handlers.on_free_chat(
+        command_message,
+        db=db,
+        settings=SimpleNamespace(channel_rules=""),
+        lang="ar",
+        ai=ai2,
+    )
+    check(not ai2.calls, "تجاهل الأوامر في المحادثة الحرّة")
+    check(not bot2.messages, "عدم الرد على الأوامر في المحادثة الحرّة")
+
+    # تعطّل المساعد: ردّ واضح بلا انهيار
+    bot3 = FakeBot()
+    ai3 = FakeAI(answer=None, available=False)
+    down_message = FakeMessage(text="مرحبا")
+    down_message.bot = bot3
+    await user_handlers.on_free_chat(
+        down_message,
+        db=db,
+        settings=SimpleNamespace(channel_rules=""),
+        lang="ar",
+        ai=ai3,
+    )
+    check(len(bot3.messages) == 1, "رسالة واضحة عند تعطّل المساعد الذكي")
+    check(
+        "غير متاح" in (bot3.messages[0].get("text") or ""),
+        "نص رسالة تعطّل المساعد صحيح",
+    )
+
+
 # ---------------------------------------------------------------------------
 async def main() -> int:
     print("=" * 68)
-    print("اختبار دخان CimaPlus TV")
+    print("اختبار دخان سينما ون")
     print("=" * 68)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -945,6 +1147,8 @@ async def main() -> int:
         test_run_all_launcher()
         await test_lifecycle_registration()
         await test_bot_username_resolution(db)
+        await test_ai_and_branding(db)
+        await test_free_chat(db)
 
         await db.close()
 

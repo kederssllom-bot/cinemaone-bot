@@ -16,6 +16,7 @@ locales.py — طبقة النصوص والترجمة (Localization Layer)
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 DEFAULT_LANGUAGE: str = "ar"
@@ -27,9 +28,9 @@ LANGUAGE_LABELS: dict[str, str] = {
     "en": "🇺🇸 English",
 }
 
-# الشعار / اسم القناة
-CHANNEL_NAME_AR: str = "أفلام ومسلسلات سيما بلس"
-CHANNEL_NAME_EN: str = "CimaPlus TV"
+# الشعار / اسم القناة الرسمي
+CHANNEL_NAME_AR: str = "سينما ون | أفلام ومسلسلات 🎬"
+CHANNEL_NAME_EN: str = "Cinema One | Films & Series 🎬"
 
 # ---------------------------------------------------------------------------
 # قاموس النصوص
@@ -93,12 +94,15 @@ TEXT: dict[str, dict[str, str]] = {
     },
     "welcome_ref_body": {
         "ar": (
-            "🎁 انضممت بدعوة من صديق. أُضيفت {points} نقطة إلى رصيدك. "
-            "يمكنك تحويل النقاط إلى تصريح مشاهدة."
+            "🎁 انضممت بدعوة من صديق! تم منح صديقك {points} نقاط مكافأة "
+            "لدعوتك. يمكنك أنت أيضاً دعوة أصدقائك من قسم (ادعُ أصدقاءك) "
+            "لجمع النقاط والحصول على تصريح مشاهدة مجاني!"
         ),
         "en": (
-            "🎁 You joined through a friend's invite. {points} points were "
-            "added to your balance. You can exchange points for a watch pass."
+            "🎁 You joined through a friend's invite! Your friend was credited "
+            "{points} bonus points for inviting you. You can also invite your own "
+            "friends from the (Invite your friends) section to collect points "
+            "and get a free watch pass!"
         ),
     },
     "welcome_back": {
@@ -458,7 +462,7 @@ TEXT: dict[str, dict[str, str]] = {
     "rank_new": {"ar": "مشاهد جديد", "en": "New viewer"},
     "rank_lover": {"ar": "عاشق السينما", "en": "Cinema lover"},
     "rank_critic": {"ar": "ناقد", "en": "Critic"},
-    "rank_ambassador": {"ar": "سفير سيما بلس", "en": "CimaPlus ambassador"},
+    "rank_ambassador": {"ar": "سفير سينما ون", "en": "Cinema One ambassador"},
     "rank_progress": {
         "ar": "المشاهدات المتبقية للترقية: {count}",
         "en": "Watches remaining for the next rank: {count}",
@@ -1028,6 +1032,50 @@ def normalize_language(lang: str | None) -> str:
     return code if code in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
 
 
+class _SafeDict(dict):
+    """
+    قاموس بديل آمن في دالة الترجمة.
+
+    عند غياب مفتاح لا يرمي استثناءً بل يبقي العنصر كما هو ({name}).
+    كما أنه لا يعيد معالجة الأقواس داخل القيم المستبدَلة — وهو ضروري لأن
+    إجابات المساعد الذكي قد تحتوي على أقواس مثل {title}.
+    """
+
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def escape_html(text: str) -> str:
+    """
+    تهريب رموز HTML في نص قادم من مصدر خارجي (إجابة المساعد الذكي).
+
+    يمنع كسر تنسيق الرسالة أو حقن وسوم في تيليجرام.
+    """
+    return (
+        (text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def clean_ai_text(text: str) -> str:
+    """
+    تنظيف إجابة المساعد الذكي لتُعرض بشكل صحيح في تيليجرام.
+
+    يزيل علامات Markdown (النجمة المزدوجة والنجمة والـ # والشرطات
+    والعلامات الناعمة) ثم يهرّب رموز HTML، لأن تيليجرام لا يفهم
+    Markdown ويكسر النص الخام عند وجود رموز HTML.
+    """
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", cleaned)
+    cleaned = re.sub(r"^\s{0,3}#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*]\s+", "• ", cleaned, flags=re.MULTILINE)
+    cleaned = cleaned.replace("`", "")
+    return escape_html(cleaned)
+
+
 def tr(key: str, lang: str | None = DEFAULT_LANGUAGE, **kwargs: Any) -> str:
     """
     جلب النص المترجَم حسب المفتاح واللغة، مع دعم الاستبدال النصي.
@@ -1044,7 +1092,7 @@ def tr(key: str, lang: str | None = DEFAULT_LANGUAGE, **kwargs: Any) -> str:
     text = entry.get(normalize_language(lang)) or entry.get(DEFAULT_LANGUAGE) or key
     if kwargs:
         try:
-            text = text.format(**kwargs)
+            text = text.format_map(_SafeDict(kwargs))
         except (KeyError, IndexError, ValueError):
             # لا يُسقط النص بسبب قيمة مفقودة
             pass

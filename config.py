@@ -31,6 +31,10 @@ DEFAULT_DATABASE_PATH: Path = DATA_DIR / "database.db"
 DEFAULT_LANGUAGE: str = "ar"
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("ar", "en")
 
+# إعدادات الذكاء الاصطناعي الافتراضية (OpenRouter — واجهة متوافقة مع OpenAI)
+DEFAULT_AI_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+DEFAULT_AI_BASE_URL: str = "https://openrouter.ai/api/v1"
+
 # ألوان الأزرار المتاحة في Bot API 7.0+ (danger = أحمر، success = أخضر، primary = أزرق)
 STYLE_DANGER: str = "danger"
 STYLE_SUCCESS: str = "success"
@@ -108,7 +112,11 @@ class Settings:
 
     # --- الذكاء الاصطناعي ---
     ai_api_key: str | None = None
-    ai_model: str = "gemini-2.0-flash"
+    ai_model: str = DEFAULT_AI_MODEL
+    ai_models: tuple[str, ...] = field(default_factory=tuple)
+    ai_base_url: str = ""
+    ai_site_url: str = ""
+    ai_site_name: str = "Cinema One Bot"
     ai_enabled: bool = True
 
     # --- الحماية والحذف ---
@@ -206,6 +214,11 @@ def load_settings() -> Settings:
 
     ai_key = _get("AI_API_KEY") or None
 
+    # عنوان الخدمة: OpenRouter افتراضياً لمفاتيحه (sk-or-)، وGemini لغيره
+    ai_base_url = _get("AI_BASE_URL").strip().rstrip("/")
+    if not ai_base_url and (ai_key or "").startswith("sk-or-"):
+        ai_base_url = DEFAULT_AI_BASE_URL
+
     return Settings(
         bot_token=bot_token,
         admin_id=admin_id,
@@ -217,7 +230,13 @@ def load_settings() -> Settings:
         bot_role=_get("BOT_ROLE", "primary").lower(),
         server_bots=_get_list("SERVER_BOTS"),
         ai_api_key=ai_key,
-        ai_model=_get("AI_MODEL", "gemini-2.0-flash"),
+        ai_model=_get("AI_MODEL", DEFAULT_AI_MODEL),
+        ai_models=tuple(
+            m.strip() for m in _get("AI_MODELS", "").split(",") if m.strip()
+        ),
+        ai_base_url=ai_base_url,
+        ai_site_url=_get("AI_SITE_URL"),
+        ai_site_name=_get("AI_SITE_NAME", "Cinema One Bot"),
         ai_enabled=_get_bool("AI_ENABLED", True),
         media_delete_after=_get_int("MEDIA_DELETE_AFTER", 60),
         delete_warning_enabled=_get_bool("DELETE_WARNING_ENABLED", True),

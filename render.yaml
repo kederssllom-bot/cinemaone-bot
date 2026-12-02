@@ -1,5 +1,5 @@
 # ============================================================
-# CimaPlus TV — نشر تلقائي على منصة Render (الخطة المجانية)
+# سينما ون | أفلام ومسلسلات — نشر تلقائي على منصة Render (الخطة المجانية)
 # ============================================================
 # الاستخدام:
 #   1. ارفع هذا الملف إلى مستودع GitHub (تم).
@@ -49,11 +49,19 @@ services:
         value: ar
       - key: TMDB_FALLBACK_LANGUAGE
         value: en
-      # --- الذكاء الاصطناعي ---
+      # --- الذكاء الاصطناعي (OpenRouter) ---
       - key: AI_API_KEY
-        sync: false
+        sync: false          # مفتاح OpenRouter من https://openrouter.ai/keys
+      - key: AI_BASE_URL
+        value: https://openrouter.ai/api/v1
       - key: AI_MODEL
-        value: gemini-2.0-flash
+        value: nvidia/nemotron-3-ultra-550b-a55b:free
+      - key: AI_MODELS
+        value: nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,baidu/ernie-5.5-flash-preview:free,nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,recursive/flint-v1.0:free
+      - key: AI_SITE_URL
+        value: https://cinemaone-bot.onrender.com
+      - key: AI_SITE_NAME
+        value: Cinema One Bot
       # --- الحماية والتصاريح ---
       - key: SHORTENER_ENABLED
         value: "false"

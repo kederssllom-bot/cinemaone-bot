@@ -48,6 +48,7 @@ from locales import TEXT
 from middlewares import DatabaseMiddleware, UserStateMiddleware
 from services import notify_admin
 from tmdb_api import TMDBClient
+from user_handlers import chat_router
 from user_handlers import router as user_router
 
 # ---------------------------------------------------------------------------
@@ -153,14 +154,14 @@ async def root_handler(request: web.Request) -> web.Response:
     فائدتها التشخيصية: تخبرك أي إصدار من الكود يعمل فعلياً على الخادم،
     وأي البوتات تعمل الآن — فيُستبعد الالتباس بين نسخة محلية وأخرى منشورة.
     """
-    username = request.app.get("bot_username") or "CimaPlus TV Bot"
+    username = request.app.get("bot_username") or "CinemaOne1_Bot"
     version = request.app.get("aiogram_version") or "?"
     commit = request.app.get("commit") or "local"
     port = request.app.get("port") or "?"
     db: Database | None = request.app.get("db")
 
     lines = [
-        f"CimaPlus TV Bot is running. @{username}",
+        f"Cinema One Bot is running. @{username}",
         f"aiogram: {version}",
         f"build: {commit}",
         f"port: {port}",
@@ -476,9 +477,14 @@ def build_dispatcher(
     )
     dp.update.outer_middleware(UserStateMiddleware(db=db))
 
-    # الراوترات: المستخدم أولاً ثم لوحة الأدمن
+    # الراوترات بالترتيب:
+    #   1) المستخدم (الأوامر والتصفح والتدفّقات)
+    #   2) لوحة الأدمن (أوامر الإدارة)
+    #   3) المحادثة الحرّة مع المساعد الذكي — أخيراً كي لا يبتلع
+    #      أوامر البوت أو الإدارة.
     dp.include_router(user_router)
     dp.include_router(admin_router)
+    dp.include_router(chat_router)
 
     # معالج الأخطاء العام — يحفظ الخطأ في قاعدة البيانات ليظهر في صفحة الحالة
     last_alert_at: float = 0.0
@@ -590,8 +596,12 @@ async def main() -> None:
     ai = AIAssistant(
         api_key=settings.ai_api_key,
         model=settings.ai_model,
+        models=settings.ai_models,
+        base_url=settings.ai_base_url,
         enabled=settings.ai_enabled,
         channel_context=settings.channel_rules,
+        site_url=settings.ai_site_url,
+        site_name=settings.ai_site_name,
     )
 
     runtime: dict[str, Any] = {}

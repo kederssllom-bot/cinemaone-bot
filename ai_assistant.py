@@ -1,17 +1,25 @@
 """
 ai_assistant.py — طبقة الذكاء الاصطناعي (AI Service Layer)
 ===========================================================
-تربط البوت بواجهة Gemini API للإجابة عن استفسارات المتابعين حول:
+تربط البوت بواجهة OpenRouter (أو أي مزوّد متوافق مع OpenAI) للرد على
+استفسارات المتابعين حول:
 
-    * تاريخ القناة ونشاطها.
-    * قوانين القناة ونظام النشر فيها.
-    * الأعمال المنشورة وأوصافها.
+    * اقتراح الأفلام والمسلسلات المناسبة لذوق كل متابع.
+    * البحث في أرشيف القناة (الأعمال المنشورة فعلياً).
+    * تاريخ القناة ونشاطها وقوانينها ونظام النشر فيها.
     * تحويل طلب المتابع (فيلم/مسلسل مطلوب) إلى صيغة منظّمة تُرسل للإدارة.
 
-المتغيّرات المطلوبة في ملف .env:
+الاتصال:
+    البنية الأساسية هي واجهة `chat/completions` المتوافقة مع OpenAI، ويشمل
+    ذلك OpenRouter عبر:
+        AI_BASE_URL=https://openrouter.ai/api/v1
+        AI_API_KEY=sk-or-v1-...
+        AI_MODELS=model1,model2,model3
 
-    AI_API_KEY=your_gemini_api_key
-    AI_MODEL=gemini-2.0-flash
+    وتُجرَّب النماذج بالترتيب حتى تنجح أول استجابة، مع فترة سماح (تجميد)
+    لأي نموذج يخطئ أو يُقيَّد، فلا يتوقف المساعد أبداً.
+
+    وإن لم يُضبط `AI_BASE_URL` يبقى المساعد على واجهة Gemini الأصلية.
 
 عند غياب المفتاح تبقى الوحدة صالحة للاستيراد، ويجيب البوت برسالة
 تفيد بتعذّر تشغيل المساعد (لا ينهار التطبيق).
@@ -22,15 +30,33 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any, Iterable
+import time
+from typing import Any, Iterable, Sequence
 
 import aiohttp
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+# سلسلة النماذج الاحتياطية المجانية على OpenRouter.
+# الترتيب مهم: الأقوى والأكثر استقراراً أولاً.
+# (تم التحقق عملياً من عمل هذه النماذج على واجهة chat/completions)
+DEFAULT_FREE_MODELS: tuple[str, ...] = (
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "baidu/ernie-5.5-flash-preview:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "recursive/flint-v1.0:free",
+)
+
+# مدّة تجميد النموذج بعد الفشل (بالثواني)
+COOLDOWN_SECONDS: int = 120
+COOLDOWN_SECONDS_PERMANENT: int = 900
+
 # سياق القناة الافتراضي — يُستكمل بما يضيفه الأدمن من لوحة الإعدادات
 DEFAULT_CHANNEL_CONTEXT = """
-أنت مساعد قناة "أفلام ومسلسلات سيما بلس | CimaPlus TV" على تيليجرام.
+أنت "مساعد سينما ون"، المرشد الذكي لقناة "سينما ون | أفلام ومسلسلات 🎬" على تيليجرام.
 
 • القناة متخصصة في نشر الأفلام والمسلسلات بجودة عالية مع ترجمة ومراجعة.
 • كل عمل منشور في القناة مرفق ببوستر وقصة وتقييم وتصنيفات وأزرار مشاهدة.
@@ -43,39 +69,72 @@ DEFAULT_CHANNEL_CONTEXT = """
 
 class AIAssistant:
     """
-    مساعد ذكي يعتمد على Gemini API مع شبكة أمان إجرائية.
+    مساعد ذكي يعتمد على OpenRouter (أو أي واجهة متوافقة مع OpenAI)
+    مع سلسلة نماذج احتياطية تضمن ألّا يتوقف عن العمل.
 
     الاستخدام:
 
-        assistant = AIAssistant(api_key=..., model=..., channel_context=...)
-        answer = await assistant.ask("متى بدأت القناة؟", language="ar")
+        assistant = AIAssistant(
+            api_key=...,
+            base_url="https://openrouter.ai/api/v1",
+            models=("nvidia/nemotron-3-ultra-550b-a55b:free", ...),
+            channel_context=...,
+        )
+        answer = await assistant.ask("ماذا أشاهد اليوم؟", language="ar")
         parsed = await assistant.classify_request("أريد فيلم Dune Part Two")
     """
 
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-2.0-flash",
+        model: str = "",
+        models: Sequence[str] = (),
+        base_url: str = "",
         enabled: bool = True,
         channel_context: str = "",
-        timeout: int = 45,
+        timeout: int = 70,
+        site_url: str = "",
+        site_name: str = "Cinema One Bot",
+        max_tokens: int = 1200,
+        temperature: float = 0.7,
     ) -> None:
         self.api_key = (api_key or "").strip() or None
-        self.model = model
+        self.base_url = (base_url or "").strip().rstrip("/")
+
+        ordered: list[str] = []
+        for candidate in (model, *models):
+            name = (candidate or "").strip()
+            if name and name not in ordered:
+                ordered.append(name)
+        self.models: tuple[str, ...] = tuple(ordered) or DEFAULT_FREE_MODELS[:1]
+
+        self.model: str = self.models[0]
         self.enabled = enabled and bool(self.api_key)
         self.channel_context = channel_context.strip() or DEFAULT_CHANNEL_CONTEXT
         self.timeout = timeout
+        self.site_url = site_url.strip()
+        self.site_name = site_name.strip()
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.last_model: str = ""
         self._session: aiohttp.ClientSession | None = None
+        # {اسم النموذج: لحظة انتهاء التجميد}
+        self._cooldown: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # إدارة الجلسة
     # ------------------------------------------------------------------
     async def start(self) -> None:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-                headers={"Content-Type": "application/json"},
-            )
+            timeout = aiohttp.ClientTimeout(total=self.timeout)
+            headers = {"Content-Type": "application/json"}
+            if self.api_key and self.base_url:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+                if self.site_url:
+                    headers["HTTP-Referer"] = self.site_url
+                if self.site_name:
+                    headers["X-Title"] = self.site_name
+            self._session = aiohttp.ClientSession(timeout=timeout, headers=headers)
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -88,42 +147,147 @@ class AIAssistant:
         return self.enabled and bool(self.api_key)
 
     # ------------------------------------------------------------------
+    # إدارة النماذج الاحتياطية
+    # ------------------------------------------------------------------
+    def _available_models(self) -> list[str]:
+        """النماذج التي لم تُجمَّد بعد."""
+        now = time.monotonic()
+        return [
+            name
+            for name in self.models
+            if self._cooldown.get(name, 0.0) <= now
+        ]
+
+    def _freeze(self, model: str, seconds: int) -> None:
+        """تجميد نموذج مؤقتاً بعد الفشل حتى لا نعيد تجربته فوراً."""
+        self._cooldown[model] = time.monotonic() + seconds
+
+    # ------------------------------------------------------------------
     # بناء الطلب
     # ------------------------------------------------------------------
     def _system_instruction(self, language: str) -> str:
-        """تعليمات النظام التي تضبط أسلوب الإجابة ولغةَها."""
+        """تعليمات النظام التي تضبط شخصية المساعد وأسلوب إجابته."""
         language_rule = (
-            "أجب بالعربية الفصحى الخالية تماماً من العامية."
+            "أجب بالعربية الفصحى السليمة: بلا عامية، وبلا تكلّف أو مبالغة."
             if language == "ar"
-            else "Reply in clear, professional English."
+            else "Reply in clear, natural, professional English."
         )
-        return (
-            f"{self.channel_context}\n\n"
-            f"{language_rule}\n"
-            "استخدم الفصحى المبسطة دون مبالغة، وكن موجزاً (من جملة إلى ثلاث جمل). "
-            "لا تختلق معلومات غير موجودة في سياق القناة؛ إن لم تعرف فالإجابة: "
-            "غير متوفر لديّ الآن.\n"
-            "أعد الإجابة بصيغة نصية عادية بلا تنسيق Markdown."
-        )
+        return f"""{self.channel_context}
+
+أنت المرشد الذكي لهذه القناة. أملك خبرة واسعة في السينما والتلفزيون.
+
+شخصيتك:
+- واثق ودافئ وودود، تشرح وتبسّط دون تعالٍ ولا استعراض.
+- خبير بالأفلام والمسلسلات العربية والعالمية: تعرف التصنيفات والمخرجين
+  والممثلين وسنوات الإنتاج، وتذكر الاسم العربي والعالمي للأعمال.
+- واقعي أمين: لا تختلق أعمالاً أو معلومات غير موجودة. إن لم تعرف فالإجابة
+  بوضوح: "غير متوفر لديّ الآن"، مع اقتراح بديل قريب.
+
+مهامك الأربع:
+1) اقتراح أعمال: اقترح عناوين محددة مع سبب مختصر لكل اقتراح، وناسب الذوق
+   (المزاج أو النوع أو الوقت المتاح).
+2) البحث في أرشيف القناة: اعتمد على قائمة الأعمال المنشورة المرفقة، وأجب
+   بالعنوان الموجود فيها مع رمزه ليتمكن المتابع من فتحه مباشرة.
+3) الإجابة عن أسئلة القناة: محتواها، طريقة المشاهدة، التصاريح والنقاط
+   والإحالات والأزرار.
+4) الترحيب بالمتابعين الجدد ومساعدتهم خطوة بخطوة داخل البوت.
+
+أسلوب الإجابة:
+- ابدأ بجملة مباشرة تجيب عن السؤال، ثم أضف التفاصيل.
+- من جملة إلى ست جمل: لا حشو ولا مقدمات إنشائية.
+- استعمل فقرات قصيرة ونقطاً مرقّمة عند الحاجة فقط.
+- لا تستعمل Markdown ولا النجمة المزدوجة ولا رموز العناوين (#).
+- لا تكرر اسم القناة في كل إجابة.
+
+{language_rule}"""
 
     def _build_payload(self, prompt: str, language: str) -> dict[str, Any]:
-        """بناء جسم الطلب المرسل إلى Gemini."""
+        """بناء جسم الطلب المرسل إلى Gemini (المسار القديم)."""
         return {
             "systemInstruction": {"parts": [{"text": self._system_instruction(language)}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
-                "temperature": 0.4,
-                "topP": 0.9,
-                "maxOutputTokens": 700,
+                "temperature": self.temperature,
+                "topP": 0.95,
+                "maxOutputTokens": self.max_tokens,
             },
         }
 
-    async def _call(self, prompt: str, language: str) -> str | None:
-        """
-        تنفيذ الطلب الفعلي وإرجاع نص الإجابة، أو None عند الفشل.
-        """
-        if not self.is_available:
+    def build_messages(self, prompt: str, language: str) -> list[dict[str, str]]:
+        """بناء الرسائل(system + user) بصيغة OpenAI."""
+        return [
+            {"role": "system", "content": self._system_instruction(language)},
+            {"role": "user", "content": prompt},
+        ]
+
+    # ------------------------------------------------------------------
+    # الاتصال بالمزوّد
+    # ------------------------------------------------------------------
+    async def _call_openai(
+        self, model: str, messages: list[dict[str, str]]
+    ) -> str | None:
+        """طلب واحد إلى واجهة chat/completions متوافقة مع OpenAI."""
+        if self._session is None or self._session.closed:
+            await self.start()
+        assert self._session is not None
+
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "top_p": 0.95,
+        }
+
+        try:
+            async with self._session.post(url, json=payload) as response:
+                if response.status != 200:
+                    detail = ""
+                    try:
+                        raw = await response.text()
+                        parsed = json.loads(raw)
+                        detail = str(parsed.get("error") or raw)[:200]
+                    except Exception:
+                        detail = ""
+                    if response.status in (401, 402, 403):
+                        self._freeze(model, COOLDOWN_SECONDS_PERMANENT)
+                    elif response.status == 429:
+                        self._freeze(model, COOLDOWN_SECONDS)
+                    else:
+                        self._freeze(model, 60)
+                    return None
+                data = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            self._freeze(model, 60)
             return None
+        except (ValueError, json.JSONDecodeError):
+            self._freeze(model, 60)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        if data.get("error"):
+            self._freeze(model, COOLDOWN_SECONDS)
+            return None
+
+        choices = data.get("choices") or []
+        if not choices:
+            self._freeze(model, 60)
+            return None
+
+        message = choices[0].get("message") or {}
+        answer = (message.get("content") or "").strip()
+        if not answer:
+            # نماذج الاستدلال قد تستهلك كل الرموز في حقل reasoning
+            self._freeze(model, 60)
+            return None
+
+        self.last_model = model
+        return answer
+
+    async def _call_gemini(self, prompt: str, language: str) -> str | None:
+        """المسار القديم: واجهة Gemini الأصلية."""
         if self._session is None or self._session.closed:
             await self.start()
         assert self._session is not None
@@ -150,6 +314,67 @@ class AIAssistant:
         answer = "".join(chunks).strip()
         return answer or None
 
+    async def _call(self, prompt: str, language: str) -> str | None:
+        """
+        تنفيذ الطلب الفعلي وإرجاع نص الإجابة، أو None عند الفشل الكامل.
+
+        تُجرَّب النماذج بالترتيب حتى تنجح إحداها.
+        """
+        if not self.is_available:
+            return None
+
+        if not self.base_url:
+            return await self._call_gemini(prompt, language)
+
+        messages = self.build_messages(prompt, language)
+        candidates = self._available_models() or list(self.models)
+
+        for model in candidates:
+            answer = await self._call_openai(model, messages)
+            if answer:
+                self.last_model = model
+                return answer
+
+        # كل النماذج مجمّدة: نُزيل التجميد ونعيد المحاولة مرة واحدة.
+        if not self._available_models():
+            self._cooldown.clear()
+            for model in self.models:
+                answer = await self._call_openai(model, messages)
+                if answer:
+                    self.last_model = model
+                    return answer
+        return None
+
+    # ------------------------------------------------------------------
+    # سياق أرشيف القناة
+    # ------------------------------------------------------------------
+    def build_catalog_context(self, movies: Iterable[dict[str, Any]]) -> str:
+        """
+        بناء سياق نصي من الأعمال المنشورة في القناة.
+
+        يتيح للمساعد أن يبحث في أرشيف القناة فعلياً ويعيد العناوين
+        المتاحة مع رموزها.
+        """
+        items = list(movies)
+        if not items:
+            return ""
+        lines: list[str] = []
+        for movie in items:
+            title = movie.get("title_ar") or movie.get("title_en") or "—"
+            year = movie.get("year") or "—"
+            rating = movie.get("rating") or 0
+            genres = "، ".join(movie.get("genres") or []) or "—"
+            episodes = movie.get("total_episodes") or 0
+            code = movie.get("code") or "—"
+            lines.append(
+                f"- {title} ({year}) | الرمز: {code} | التصنيفات: {genres} "
+                f"| التقييم: {rating} | الحلقات: {episodes}"
+            )
+        return (
+            "الأعمال المنشورة حالياً في أرشيف القناة (العنوان — الرمز):\n"
+            + "\n".join(lines)
+        )
+
     # ------------------------------------------------------------------
     # الواجهة العامة
     # ------------------------------------------------------------------
@@ -162,7 +387,7 @@ class AIAssistant:
         """
         طرح سؤال على المساعد الذكي وإرجاع الإجابة.
 
-        تعيد None إذا كان المفتاح غير مضبوط أو فشل الاتصال.
+        تعيد None إذا كان المفتاح غير مضبوط أو فشل الاتصال بكل النماذج.
         """
         question = (question or "").strip()
         if not question:
@@ -174,8 +399,7 @@ class AIAssistant:
         parts.append(f"سؤال المتابع:\n{question}")
         prompt = "\n\n".join(parts)
 
-        answer = await self._call(prompt, language)
-        return answer
+        return await self._call(prompt, language)
 
     async def classify_request(self, text: str) -> dict[str, Any]:
         """

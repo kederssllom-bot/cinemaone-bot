@@ -48,7 +48,7 @@ from keyboards import (
     styled_button,
     watchlist_keyboard,
 )
-from locales import channel_name, rank_name, rank_next_threshold, tr
+from locales import channel_name, clean_ai_text, rank_name, rank_next_threshold, tr
 from services import (
     build_movie_caption,
     build_short_link,
@@ -459,7 +459,7 @@ async def cb_share(
 ) -> None:
     """مشاركة رابط الإحالة الخاص بالمستخدم لكسب النقاط."""
     user_id = callback.from_user.id
-    username = bot_username or "CimaPlus_TV_Bot"
+    username = bot_username or "CinemaOne1_Bot"
     link = f"https://t.me/{username.lstrip('@')}?start=ref_{user_id}"
     await callback.message.answer(
         text=tr("share_body", lang, points=settings.points_per_referral, link=link),
@@ -1164,7 +1164,7 @@ async def on_ai_question(
         return
 
     await message.answer(
-        text=tr("ai_answer", lang, answer=answer),
+        text=tr("ai_answer", lang, answer=clean_ai_text(answer)),
         parse_mode="HTML",
         reply_markup=home_only_keyboard(lang),
         disable_web_page_preview=True,
@@ -1184,7 +1184,7 @@ async def cb_search_prompt(
     await state.set_state(UserFlow.waiting_search)
     hint = (
         f"{tr('inline_choose', lang)}\n"
-        f"@{bot_username or 'CimaPlus_TV_Bot'}"
+        f"@{bot_username or 'CinemaOne1_Bot'}"
     )
     await callback.message.answer(
         text=hint,
@@ -1294,7 +1294,7 @@ async def cb_pass_link(
     """
     عرض رابط الاختصار الذي يمنح المستخدم تصريح مشاهدة.
     """
-    username = bot_username or "CimaPlus_TV_Bot"
+    username = bot_username or "CinemaOne1_Bot"
     target = f"https://t.me/{username.lstrip('@')}?start=pass"
     link = build_short_link(settings.shortener_base_url, target)
 
@@ -1616,7 +1616,77 @@ async def cmd_ask(
         await message.answer(tr("ai_unavailable", lang))
         return
     await message.answer(
-        text=tr("ai_answer", lang, answer=answer),
+        text=tr("ai_answer", lang, answer=clean_ai_text(answer)),
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+        disable_web_page_preview=True,
+    )
+
+
+# ===========================================================================
+# المحادثة الحرّة مع المساعد الذكي (أي رسالة نصية في الخاص)
+# ===========================================================================
+chat_router = Router(name="ai_chat")
+
+
+@chat_router.message(F.text, F.chat.type == "private", StateFilter(None))
+async def on_free_chat(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    ai: Any,
+) -> None:
+    """
+    ردّ ودود على أي رسالة نصية يرسلها المتابع في الخاص.
+
+    يمرّر الرسالة إلى المساعد الذكي (OpenRouter) مع سياق أرشيف القناة،
+    فيقترح الأعمال المناسبة ويبحث ضمن الأعمال المنشورة فعلياً.
+
+    قواعد важة:
+        * يُدرج هذا الراوتر **بعد** راوتر الأدمن، فلا يبتلع أوامر الإدارة.
+        * يُشترط عدم وجود حالة نشطة (StateFilter(None)) حتى لا يعترض على
+          تدفّقات الإدخال (استقبال الحلقات، البحث، الطلب، المحادثة).
+        * الأوامر (النص الذي يبدأ بـ /) تُتجاهل هنا فهي تُعالج في
+          الراوترات الأخرى.
+    """
+    question = (message.text or "").strip()
+    if not question or question.startswith("/"):
+        return
+
+    if not getattr(ai, "is_available", False):
+        await message.answer(tr("ai_unavailable", lang))
+        return
+
+    try:
+        await message.bot.send_chat_action("typing")
+    except Exception:  # pragma: no cover - غير حرج
+        pass
+
+    # سياق أرشيف القناة: الأعمال المنشورة فعلياً (ليبحث المساعد فيها)
+    context = ""
+    try:
+        movies = await db.list_movies(limit=150, published_only=True)
+        context = ai.build_catalog_context(movies)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر بناء سياق أرشيف القناة للمساعد: %s", exc)
+
+    rules = settings.channel_rules or ""
+    if rules:
+        context = f"{context}\n\n{rules}".strip()
+
+    try:
+        answer = await ai.ask(question, language=lang, context=context)
+    except Exception as exc:  # pragma: no cover - شبكة خارجية
+        logger.warning("فشل استدعاء المساعد الذكي: %s", exc)
+        answer = None
+
+    if not answer:
+        await message.answer(tr("ai_unavailable", lang))
+        return
+
+    await message.answer(
+        text=tr("ai_answer_short", lang, answer=clean_ai_text(answer)),
         parse_mode="HTML",
         reply_markup=home_only_keyboard(lang),
         disable_web_page_preview=True,
