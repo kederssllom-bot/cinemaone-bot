@@ -264,8 +264,30 @@ async def selftest_handler(request: web.Request) -> web.Response:
         except Exception:
             diag = {}
 
+    # فحص اختياري للمساعد الذكي (?ai=1) — يثبت أن إعداد الذكاء
+    # الاصطناعي في الخادم المنشور يعمل فعلاً.
+    ai_report = ""
+    if request.query.get("ai") in ("1", "true", "yes"):
+        ai = request.app.get("ai")
+        if ai is None or not getattr(ai, "is_available", False):
+            ai_report = "المساعد الذكي غير مُهيّأ (AI_API_KEY أو AI_BASE_URL ناقص)"
+        else:
+            try:
+                answer = await ai.ask(
+                    "اقترح مسلسلاً واحداً بجملة واحدة.", language="ar"
+                )
+                ai_report = ((answer or "لم يصل رد")[:280]) + " | النموذج: " + (
+                    getattr(ai, "last_model", "") or "?"
+                )
+            except Exception as exc:  # pragma: no cover - تشخيص فقط
+                ai_report = f"خطأ: {type(exc).__name__}: {exc}"
+
+    payload = {"diagnostics": diag}
+    if ai_report:
+        payload["ai"] = ai_report
+
     return web.Response(
-        text="تم بنجاح | " + json.dumps(diag, ensure_ascii=False),
+        text="تم بنجاح | " + json.dumps(payload, ensure_ascii=False),
         content_type="text/plain",
     )
 
@@ -276,6 +298,7 @@ async def start_web_server(
     db: Database | None = None,
     dp: Dispatcher | None = None,
     bot: Bot | None = None,
+    ai: Any | None = None,
 ) -> web.AppRunner:
     """
     تشغيل خادم الويب المدمج وإرجاع مُشغّله (AppRunner) لإيقافه لاحقاً.
@@ -292,6 +315,7 @@ async def start_web_server(
     app["settings"] = settings
     app["dispatcher"] = dp
     app["bot"] = bot
+    app["ai"] = ai
     app["selftest_key"] = hashlib.sha256(
         str(getattr(settings, "bot_token", "") or "").encode()
     ).hexdigest()[:16]
@@ -405,7 +429,7 @@ async def on_startup(
     if settings.web_enabled:
         try:
             runtime["web_runner"] = await start_web_server(
-                settings, me.username, db, runtime.get("dispatcher"), bot
+                settings, me.username, db, runtime.get("dispatcher"), bot, ai
             )
         except OSError as exc:
             logger.error(
