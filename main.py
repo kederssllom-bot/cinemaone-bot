@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import hmac
+import json
 import os
 import sys
 import time
@@ -29,7 +31,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, Message
+from aiogram.types import BotCommand, Chat, Message, Update, User
 from aiohttp import web
 
 try:
@@ -208,10 +210,71 @@ def _seconds_since(timestamp: str | None) -> int:
     return max(0, int((datetime.now(timezone.utc) - parsed).total_seconds()))
 
 
+async def selftest_handler(request: web.Request) -> web.Response:
+    """
+    فحص ذاتي حيّ: يمرّر رسالة /start عبر الموزّع المنشور فعلياً.
+
+    يثبت أن نسخة الخادم تعمل (الوسيط + الراوتر + المعالج + تيليجرام)،
+    بدل الاكتفاء بأن الخدمة تعمل.
+
+    محمي بمفتاح سرّي (بصمة رمز البوت) حتى لا يستغله أحد في إرسال
+    رسائل غير مرغوبة إلى حساب المالك.
+    """
+    key = request.query.get("k", "")
+    expected = request.app.get("selftest_key") or ""
+    if not expected or not hmac.compare_digest(key, expected):
+        return web.Response(text="غير مصرّح", status=403)
+
+    dp = request.app.get("dispatcher")
+    bot = request.app.get("bot")
+    settings = request.app.get("settings")
+    if dp is None or bot is None or settings is None:
+        return web.Response(text="غير جاهز", status=503)
+
+    admin_id = settings.admin_id
+    now = datetime.now(timezone.utc)
+    message = Message(
+        message_id=int.from_bytes(os.urandom(4), 'big'),
+        date=now,
+        chat=Chat(id=admin_id, type="private"),
+        from_user=User(id=admin_id, is_bot=False, first_name='Selftest'),
+        text="/start",
+    )
+    update = Update(
+        update_id=int.from_bytes(os.urandom(4), 'big'), message=message
+    )
+
+    try:
+        await dp.feed_update(bot, update)
+    except Exception as exc:
+        import traceback
+
+        return web.Response(
+            text=f"خطأ: {type(exc).__name__}: {exc}\n"
+            + traceback.format_exc()[-1500:],
+            status=500,
+        )
+
+    diag: dict[str, str] = {}
+    db = request.app.get("db")
+    if db is not None:
+        try:
+            diag = await db.get_diagnostics()
+        except Exception:
+            diag = {}
+
+    return web.Response(
+        text="تم بنجاح | " + json.dumps(diag, ensure_ascii=False),
+        content_type="text/plain",
+    )
+
+
 async def start_web_server(
     settings: Any,
     bot_username: str,
     db: Database | None = None,
+    dp: Dispatcher | None = None,
+    bot: Bot | None = None,
 ) -> web.AppRunner:
     """
     تشغيل خادم الويب المدمج وإرجاع مُشغّله (AppRunner) لإيقافه لاحقاً.
@@ -225,8 +288,15 @@ async def start_web_server(
     app["aiogram_version"] = getattr(_aiogram, "__version__", "?")
     app["commit"] = os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "local"
     app["port"] = settings.port
+    app["settings"] = settings
+    app["dispatcher"] = dp
+    app["bot"] = bot
+    app["selftest_key"] = hashlib.sha256(
+        str(getattr(settings, "bot_token", "") or "").encode()
+    ).hexdigest()[:16]
     app.router.add_get("/health", health_handler)
     app.router.add_get("/", root_handler)
+    app.router.add_get("/selftest", selftest_handler)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -333,7 +403,9 @@ async def on_startup(
     # --- تشغيل خادم الويب المدمج ---
     if settings.web_enabled:
         try:
-            runtime["web_runner"] = await start_web_server(settings, me.username, db)
+            runtime["web_runner"] = await start_web_server(
+                settings, me.username, db, runtime.get("dispatcher"), bot
+            )
         except OSError as exc:
             logger.error(
                 "تعذّر تشغيل خادم الويب على المنفذ %s: %s "
@@ -457,6 +529,8 @@ def build_dispatcher(
             pass
         return True
 
+    runtime["dispatcher"] = dp
+    runtime["bot"] = bot
     register_lifecycle(dp, bot, db, tmdb, ai, runtime)
     return dp
 
