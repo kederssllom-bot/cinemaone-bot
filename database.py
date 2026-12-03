@@ -10,7 +10,7 @@ database.py — طبقة الوصول إلى البيانات (Data Access Layer
 
 مخطط البيانات باختصار:
 
-    users     : المستخدمون، اللغة، النقاط، VIP، تصريح المشاهدة، الإحالة
+    users     : المستخدمون، اللغة، النقاط، الإحالة، سجل المشاهدة
     movies    : الأعمال (فيلم/مسلسل) وبياناتها من TMDB ومعرّف منشور القناة
     episodes  : الحلقات (file_id + معرّف رسالة قناة الأرشيف + الترقيم)
     ratings   : تقييمات المستخدمين (🔥 / 👍 / 👎)
@@ -185,27 +185,6 @@ CREATE TABLE IF NOT EXISTS requests (
     created_at        TEXT    NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS daily_usage (
-    user_id      INTEGER PRIMARY KEY,
-    used         INTEGER NOT NULL DEFAULT 0,
-    window_start TEXT    NOT NULL,
-    updated_at   TEXT    NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS payment_requests (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id      INTEGER NOT NULL,
-    method       TEXT    NOT NULL,
-    plan         TEXT    NOT NULL,
-    amount       INTEGER NOT NULL DEFAULT 0,
-    currency     TEXT    NOT NULL DEFAULT '',
-    status       TEXT    NOT NULL DEFAULT 'pending',
-    proof        TEXT,
-    payload      TEXT,
-    created_at   TEXT    NOT NULL,
-    updated_at   TEXT    NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS chat_history (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     INTEGER NOT NULL,
@@ -240,8 +219,6 @@ CREATE INDEX IF NOT EXISTS idx_ratings_movie   ON ratings(movie_id);
 CREATE INDEX IF NOT EXISTS idx_reports_status  ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
-CREATE INDEX IF NOT EXISTS idx_payment_status    ON payment_requests(status);
-CREATE INDEX IF NOT EXISTS idx_payment_user      ON payment_requests(user_id);
 CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
 """
 
@@ -419,58 +396,9 @@ class Database:
         row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
         return int(row["points"]) if row else 0
 
-    async def spend_points(self, user_id: int, amount: int) -> bool:
-        """إنقاص النقاط إن كان الرصيد كافياً؛ يعيد True عند النجاح."""
-        row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
-        if not row or int(row["points"]) < amount:
-            return False
-        await self._execute(
-            "UPDATE users SET points = points - ?, updated_at = ? WHERE user_id = ?",
-            (amount, to_iso(utcnow()), user_id),
-        )
-        return True
-
     async def get_points(self, user_id: int) -> int:
         row = await self._fetch_one("SELECT points FROM users WHERE user_id = ?", (user_id,))
         return int(row["points"]) if row else 0
-
-    async def set_watch_pass(self, user_id: int, hours: int) -> datetime:
-        """منح تصريح مشاهدة لمدة محددة وإرجاع تاريخ الانتهاء."""
-        until = hours_from_now(hours)
-        await self._execute(
-            "UPDATE users SET watch_pass_until = ?, updated_at = ? WHERE user_id = ?",
-            (to_iso(until), to_iso(utcnow()), user_id),
-        )
-        return until
-
-    async def get_watch_pass(self, user_id: int) -> datetime | None:
-        """تاريخ انتهاء التصريح، أو None إن لم يكن هناك تصريح سارٍ."""
-        row = await self._fetch_one("SELECT watch_pass_until FROM users WHERE user_id = ?", (user_id,))
-        if not row:
-            return None
-        until = from_iso(row.get("watch_pass_until"))
-        if until and until > utcnow():
-            return until
-        return None
-
-    async def clear_watch_pass(self, user_id: int) -> None:
-        await self._execute(
-            "UPDATE users SET watch_pass_until = NULL, updated_at = ? WHERE user_id = ?",
-            (to_iso(utcnow()), user_id),
-        )
-
-    async def set_link_used(self, user_id: int) -> datetime:
-        """تسجيل وقت فتح رابط الاختصار (يُستخدم لتحديد استحقاق التصريح)."""
-        now = utcnow()
-        await self._execute(
-            "UPDATE users SET link_used_at = ?, updated_at = ? WHERE user_id = ?",
-            (to_iso(now), to_iso(now), user_id),
-        )
-        return now
-
-    async def get_link_used(self, user_id: int) -> datetime | None:
-        row = await self._fetch_one("SELECT link_used_at FROM users WHERE user_id = ?", (user_id,))
-        return from_iso(row.get("link_used_at")) if row else None
 
     async def set_pending_movie_code(self, user_id: int, code: str | None) -> None:
         """
@@ -493,27 +421,6 @@ class Database:
             return None
         value = row.get("pending_movie_code")
         return str(value) if value else None
-
-    async def grant_vip(self, user_id: int, days: int) -> datetime:
-        """منح أو تجديد عضوية VIP وإرجاع تاريخ الانتهاء."""
-        current = await self.get_vip_until(user_id)
-        base = current if (current and current > utcnow()) else utcnow()
-        until = base + timedelta(days=max(1, days))
-        await self._execute(
-            "UPDATE users SET is_vip = 1, vip_until = ?, updated_at = ? WHERE user_id = ?",
-            (to_iso(until), to_iso(utcnow()), user_id),
-        )
-        return until
-
-    async def get_vip_until(self, user_id: int) -> datetime | None:
-        row = await self._fetch_one("SELECT vip_until FROM users WHERE user_id = ?", (user_id,))
-        if not row:
-            return None
-        until = from_iso(row.get("vip_until"))
-        return until if until and until > utcnow() else None
-
-    async def is_vip(self, user_id: int) -> bool:
-        return await self.get_vip_until(user_id) is not None
 
     async def set_referrer(self, user_id: int, referrer_id: int, points: int) -> int:
         """
@@ -1068,19 +975,12 @@ class Database:
         )
 
     async def get_requests(self, limit: int = 20, only_open: bool = True) -> list[dict[str, Any]]:
-        """
-        الطلبات الواردة — طلبات أعضاء VIP تتصدّر القائمة (أولوية الطلب).
-        """
-        query = (
-            "SELECT r.*, "
-            "  CASE WHEN u.is_vip = 1 AND u.vip_until > ? THEN 1 ELSE 0 END AS is_vip "
-            "FROM requests r "
-            "LEFT JOIN users u ON u.user_id = r.user_id"
-        )
-        params: list[Any] = [to_iso(utcnow())]
+        """الطلبات الواردة — الأحدث أولاً."""
+        query = "SELECT r.* FROM requests r"
+        params: list[Any] = []
         if only_open:
             query += " WHERE r.status = 'open'"
-        query += " ORDER BY is_vip DESC, r.id DESC LIMIT ?"
+        query += " ORDER BY r.id DESC LIMIT ?"
         params.append(int(limit))
         return await self._fetch_all(query, params)
 
@@ -1130,159 +1030,6 @@ class Database:
     # ==================================================================
     # نظام الاشتراكات: المشاهدات اليومية وطلبات الدفع
     # ==================================================================
-    async def get_daily_usage(self, user_id: int) -> dict[str, Any] | None:
-        """سجل استهلاك المشاهدات المجانية للمستخدم."""
-        return await self._fetch_one(
-            "SELECT * FROM daily_usage WHERE user_id = ?", (int(user_id),)
-        )
-
-    async def reset_daily_usage(self, user_id: int, window_start: str) -> None:
-        """فتح نافذة مشاهدات جديدة (تجديد تلقائي كل 24 ساعة)."""
-        await self._execute(
-            """
-            INSERT INTO daily_usage (user_id, used, window_start, updated_at)
-            VALUES (?, 0, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE
-               SET used = 0,
-                   window_start = excluded.window_start,
-                   updated_at = excluded.updated_at
-            """,
-            (int(user_id), window_start, to_iso(utcnow())),
-        )
-
-    async def increment_daily_usage(
-        self, user_id: int, limit: int, window_start: str
-    ) -> bool:
-        """
-        استهلاك مشاهدة مجانية واحدة.
-
-        العملية ذرّية: لا تزداد العدّاد إلا إذا كان أقل من الحد المسموح،
-        وإلا لا يتغيّر شيء وتُعاد False. هكذا لا يتجاوز المستخدم الحد
-        اليومي حتى مع عدّة بوتات تعمل على قاعدة البيانات نفسها.
-        """
-        async with self._lock:
-            cursor = await self.conn.execute(
-                """
-                INSERT INTO daily_usage (user_id, used, window_start, updated_at)
-                VALUES (?, 1, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE
-                   SET used = daily_usage.used + 1,
-                       updated_at = excluded.updated_at
-                 WHERE daily_usage.used < ?
-                """,
-                (int(user_id), window_start, to_iso(utcnow()), int(limit)),
-            )
-            await self.conn.commit()
-            return cursor.rowcount > 0
-
-    async def create_payment_request(
-        self,
-        user_id: int,
-        method: str,
-        plan: str,
-        amount: int,
-        currency: str = "",
-        proof: str | None = None,
-        payload: str | None = None,
-    ) -> int:
-        """إنشاء طلب دفع جديد بحالة «بانتظار المراجعة»."""
-        now = to_iso(utcnow())
-        return await self._insert(
-            """
-            INSERT INTO payment_requests
-                (user_id, method, plan, amount, currency, status, proof, payload,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
-            """,
-            (
-                int(user_id), method, plan, int(amount), currency,
-                proof, payload, now, now,
-            ),
-        )
-
-    async def get_payment_request(self, request_id: int) -> dict[str, Any] | None:
-        return await self._fetch_one(
-            "SELECT * FROM payment_requests WHERE id = ?", (int(request_id),)
-        )
-
-    async def get_payment_request_by_payload(self, payload: str) -> dict[str, Any] | None:
-        """البحث عن الطلب عبر حمولة الفاتورة (Telegram Stars)."""
-        if not payload:
-            return None
-        return await self._fetch_one(
-            "SELECT * FROM payment_requests WHERE payload = ? ORDER BY id DESC LIMIT 1",
-            (payload,),
-        )
-
-    async def list_payment_requests(
-        self, status: str | None = "pending", limit: int = 50
-    ) -> list[dict[str, Any]]:
-        """قائمة طلبات الدفع (الأحدث أولاً)."""
-        if status:
-            return await self._fetch_all(
-                "SELECT * FROM payment_requests WHERE status = ? ORDER BY id DESC LIMIT ?",
-                (status, int(limit)),
-            )
-        return await self._fetch_all(
-            "SELECT * FROM payment_requests ORDER BY id DESC LIMIT ?", (int(limit),)
-        )
-
-    async def set_payment_status(
-        self,
-        request_id: int,
-        status: str,
-        *,
-        proof: str | None = None,
-        payload: str | None = None,
-    ) -> None:
-        """تحديث حالة طلب الدفع (مع حفظ الإثبات أو الحمولة عند الحاجة)."""
-        sets = ["status = ?", "updated_at = ?"]
-        params: list[Any] = [status, to_iso(utcnow())]
-        if proof is not None:
-            sets.append("proof = ?")
-            params.append(proof)
-        if payload is not None:
-            sets.append("payload = ?")
-            params.append(payload)
-        params.append(int(request_id))
-        await self._execute(
-            f"UPDATE payment_requests SET {', '.join(sets)} WHERE id = ?",
-            tuple(params),
-        )
-
-    async def set_pending_content(
-        self, user_id: int, movie_id: int | None, episode_id: int | None
-    ) -> None:
-        """
-        حفظ المحتوى المطلوب مؤقتاً في قاعدة البيانات.
-
-        يضمن ذلك تسليم الملف بعد عودة المستخدم من رابط الاختصار
-        حتى لو أُعيد تشغيل البوت أو تغيّر الجهاز بين الطلب والعودة.
-        """
-        await self._execute(
-            """
-            UPDATE users
-               SET pending_movie_id = ?, pending_episode_id = ?, updated_at = ?
-             WHERE user_id = ?
-            """,
-            (movie_id, episode_id, to_iso(utcnow()), int(user_id)),
-        )
-
-    async def get_pending_content(self, user_id: int) -> tuple[int | None, int | None]:
-        """استرجاع آخر محتوى معلّق للمستخدم (فيلم + حلقة)."""
-        row = await self._fetch_one(
-            "SELECT pending_movie_id, pending_episode_id FROM users WHERE user_id = ?",
-            (int(user_id),),
-        )
-        if not row:
-            return None, None
-        movie_id = row.get("pending_movie_id")
-        episode_id = row.get("pending_episode_id")
-        return (
-            int(movie_id) if movie_id else None,
-            int(episode_id) if episode_id else None,
-        )
-
     # ==================================================================
     # سجل محادثة المساعد الذكي
     # ==================================================================
@@ -1414,10 +1161,6 @@ class Database:
     async def get_stats(self) -> dict[str, Any]:
         """حزمة إحصاءات شاملة تُعرض في لوحة الأدمن."""
         users_row = await self._fetch_one("SELECT COUNT(*) AS total FROM users")
-        vips_row = await self._fetch_one(
-            "SELECT COUNT(*) AS total FROM users WHERE is_vip = 1 AND vip_until > ?",
-            (to_iso(utcnow()),),
-        )
         points_row = await self._fetch_one("SELECT COALESCE(SUM(points), 0) AS total FROM users")
         return {
             "users": int(users_row["total"]) if users_row else 0,
@@ -1427,6 +1170,5 @@ class Database:
             "ratings": await self.count_ratings(),
             "requests": await self.count_requests(only_open=False),
             "reports": await self.count_reports(only_open=False),
-            "vips": int(vips_row["total"]) if vips_row else 0,
             "points": int(points_row["total"]) if points_row else 0,
         }

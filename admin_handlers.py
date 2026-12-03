@@ -11,7 +11,7 @@ admin_handlers.py — لوحة إدارة القناة (Admin Panel)
     * النشر في القناة مع ثلاثة أزرار حمراء (سيرفر أساسي + احتياطيان).
     * تحديث المنشور الأصلي تلقائياً عند إضافة حلقة جديدة.
     * صانع المنشورات المخصصة (نص + صورة + أزرار ملوّنة).
-    * تبديل نظام اختصار الروابط، منح VIP، الإحصاءات، النسخ الاحتياطي.
+    * الإحصاءات، النسخ الاحتياطي، وإعدادات الحماية والحذف التلقائي.
 
 الأمان: كل معالج هنا يتحقق من هوية المالك أولاً، وأي مستخدم آخر يُتجاهل
 تماماً دون أي رد.
@@ -53,16 +53,13 @@ from keyboards import (
     admin_requests_keyboard,
     admin_search_results_keyboard,
     admin_force_sub_keyboard,
-    admin_money_keyboard,
-    admin_payments_keyboard,
     admin_settings_keyboard,
     build_keyboard,
     channel_post_keyboard,
     resolve_servers,
     styled_button,
 )
-from locales import channel_name, escape_html, tr
-import premium
+from locales import channel_name, tr
 from middlewares import is_admin, resolve_bot_username
 from services import (
     PROTECTION_SETTING_KEY,
@@ -71,7 +68,6 @@ from services import (
     ensure_archive_reference,
     format_number,
     is_protection_enabled,
-    notify_admin,
 )
 from subscription import (
     get_extra_channels,
@@ -111,19 +107,8 @@ class AdminFlow(StatesGroup):
     waiting_edit_text = State()     # تعديل نص المنشور
     waiting_custom_text = State()   # نص المنشور المخصص
     waiting_custom_buttons = State()  # أزرار المنشور المخصص
-    waiting_vip = State()           # منح عضوية VIP
     waiting_import = State()        # انتظار ملف CSV للاستيراد
     waiting_force_sub = State()     # انتظار قناة اشتراك إجباري
-    waiting_money_views = State()   # عدد المشاهدات المجانية
-    waiting_money_renew = State()   # مدة تجديد المشاهدات
-    waiting_money_weekly = State()  # سعر الباقة الأسبوعية
-    waiting_money_monthly = State() # سعر الباقة الشهرية
-    waiting_money_stars = State()   # أسعار النجوم
-    waiting_money_shamcash = State()  # بيانات شام كاش
-    waiting_money_usdt = State()    # بيانات USDT
-    waiting_money_shortener = State()   # رابط الاختصار
-    waiting_money_shortener_key = State()  # مفتاح API للمختصر
-    waiting_money_price_usd = State()  # سعر الباقة بالدولار
 
 
 # ---------------------------------------------------------------------------
@@ -1382,9 +1367,6 @@ async def cb_admin_requests(
             f"• <b>#{item['id']}</b> — {item.get('text', '')} "
             f"({item.get('category', '')})"
         )
-        # أولوية الطلب: طلبات أعضاء VIP تُعلَّم بوسام واضح
-        if item.get("is_vip"):
-            line += " " + tr("admin_requests_vip_badge", lang)
         return line
 
     items = "\n".join(_request_line(item) for item in requests)
@@ -1516,21 +1498,14 @@ async def cb_admin_settings(
         await callback.answer()
         return
 
-    shortener = await db.get_bool_setting(
-        "shortener_enabled", settings.shortener_enabled_default
-    )
     protection = await is_protection_enabled(db, settings)
 
     lines = "\n".join(
         [
-            tr("admin_settings_line_shortener", lang,
-               state=tr("admin_state_on" if shortener else "admin_state_off", lang)),
             tr("admin_settings_line_reports", lang,
                state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
             tr("admin_settings_line_backup", lang,
                state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
-            tr("admin_settings_line_pass_hours", lang, hours=settings.watch_pass_hours),
-            tr("admin_settings_line_points", lang, points=settings.points_to_unlock),
             tr("admin_protection_state", lang,
                state=tr("admin_state_on" if protection else "admin_state_off", lang)),
         ]
@@ -1538,7 +1513,7 @@ async def cb_admin_settings(
     await callback.message.answer(
         text=tr("admin_settings_title", lang, lines=lines),
         parse_mode="HTML",
-        reply_markup=admin_settings_keyboard(lang, shortener, protection),
+        reply_markup=admin_settings_keyboard(lang, protection),
     )
     await callback.answer()
 
@@ -1565,19 +1540,12 @@ async def cb_admin_toggle_protection(
         bool(getattr(settings, "media_protection_enabled", False)),
     )
 
-    shortener = await db.get_bool_setting(
-        "shortener_enabled", settings.shortener_enabled_default
-    )
     lines = "\n".join(
         [
-            tr("admin_settings_line_shortener", lang,
-               state=tr("admin_state_on" if shortener else "admin_state_off", lang)),
             tr("admin_settings_line_reports", lang,
                state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
             tr("admin_settings_line_backup", lang,
                state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
-            tr("admin_settings_line_pass_hours", lang, hours=settings.watch_pass_hours),
-            tr("admin_settings_line_points", lang, points=settings.points_to_unlock),
             tr("admin_protection_state", lang,
                state=tr("admin_state_on" if new_state else "admin_state_off", lang)),
         ]
@@ -1585,35 +1553,11 @@ async def cb_admin_toggle_protection(
     await callback.message.answer(
         text=tr("admin_settings_title", lang, lines=lines),
         parse_mode="HTML",
-        reply_markup=admin_settings_keyboard(lang, shortener, new_state),
+        reply_markup=admin_settings_keyboard(lang, new_state),
     )
     await callback.answer(
         tr("admin_state_on" if new_state else "admin_state_off", lang)
     )
-
-
-@router.callback_query(F.data == "adm:tgl_shortener")
-async def cb_admin_toggle_shortener(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """تفعيل/تعطيل نظام اختصار الروابط."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    new_state = await db.toggle_bool_setting(
-        "shortener_enabled", settings.shortener_enabled_default
-    )
-    await callback.message.edit_reply_markup(
-        reply_markup=admin_settings_keyboard(lang, new_state)
-    )
-    await callback.answer(
-        tr("admin_state_on" if new_state else "admin_state_off", lang)
-    )
-
 
 
 # ===========================================================================
@@ -1799,91 +1743,6 @@ async def on_admin_force_sub_input(
     )
 
 # ===========================================================================
-# 8) منح عضوية VIP
-# ===========================================================================
-@router.callback_query(F.data == "adm:vip")
-async def cb_admin_vip(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """طلب بيانات منح VIP."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    await state.set_state(AdminFlow.waiting_vip)
-    await callback.message.answer(
-        text=tr("admin_vip_prompt", lang),
-        parse_mode="HTML",
-        reply_markup=build_keyboard(
-            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
-        ),
-    )
-    await callback.answer()
-
-
-@router.message(AdminFlow.waiting_vip)
-async def on_admin_vip(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """منح عضوية VIP للمستخدم المحدد."""
-    if not is_admin(message, settings):
-        return
-
-    parts = (message.text or "").split()
-    if not parts:
-        return
-
-    try:
-        target_id = int(parts[0])
-    except ValueError:
-        await message.answer(tr("admin_vip_user_not_found", lang))
-        return
-
-    days = 30
-    if len(parts) > 1:
-        try:
-            days = max(1, int(parts[1]))
-        except ValueError:
-            days = 30
-
-    target = await db.get_user(target_id)
-    if target is None:
-        await message.answer(
-            text=tr("admin_vip_user_not_found", lang),
-            reply_markup=admin_menu_keyboard(lang),
-        )
-        return
-
-    until = await db.grant_vip(target_id, days)
-    await state.clear()
-
-    await message.answer(
-        text=tr("admin_vip_done", lang, user_id=target_id,
-                date=until.strftime("%Y-%m-%d %H:%M")),
-        parse_mode="HTML",
-        reply_markup=admin_menu_keyboard(lang),
-    )
-
-    await notify_admin(
-        bot=message.bot,
-        settings=settings,
-        text=tr(
-            "vip_status_active",
-            lang,
-            date=until.strftime("%Y-%m-%d %H:%M"),
-        ),
-    )
-
-
-# ===========================================================================
 # 9) النسخة الاحتياطية الفورية
 # ===========================================================================
 @router.callback_query(F.data == "adm:backup")
@@ -1933,767 +1792,3 @@ async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
     except Exception as exc:  # pragma: no cover - نظام الملفات / الشبكة
         logger.error("فشل إنشاء النسخة الاحتياطية: %s", exc)
         return False
-
-# ===========================================================================
-# 8) الاشتراكات والربح: الإعدادات وطلبات الدفع
-# ===========================================================================
-async def show_money_panel(
-    bot: Any,
-    chat_id: int,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """عرض لوحة إعدادات الاشتراكات والربح."""
-    system_on = await premium.is_enabled(db, settings)
-    views = await premium.free_views_limit(db, settings)
-    renew = await premium.quota_window_hours(db, settings)
-    prices = await premium.get_prices(db, settings)
-    stars = await premium.get_stars_prices(db, settings)
-    methods = await premium.get_payment_methods(db, settings)
-    shortener = await premium.get_shortener_config(db, settings)
-
-    on = tr("admin_state_on", lang)
-    off = tr("admin_state_off", lang)
-
-    shamcash_state = off
-    if methods["shamcash"]["enabled"] and methods["shamcash"]["account"]:
-        shamcash_state = f"{on} — {escape_html(methods['shamcash']['account'])}"
-
-    usdt_state = off
-    if methods["usdt"]["enabled"] and methods["usdt"]["address"]:
-        usdt_state = f"{on} — {escape_html(methods['usdt']['address'])}"
-
-    shortener_state = off
-    if shortener["enabled"] and shortener["base_url"]:
-        shortener_state = f"{on} — {escape_html(shortener['base_url'])}"
-
-    lines = [
-        tr("admin_money_line_system", lang, state=on if system_on else off),
-        tr("admin_money_line_views", lang, value=views),
-        tr("admin_money_line_renew", lang, value=renew),
-        tr(
-            "admin_money_line_weekly",
-            lang,
-            value=tr('premium_price_usd', lang, amount=prices['weekly']['usd']),
-        ),
-        tr(
-            "admin_money_line_monthly",
-            lang,
-            value=tr('premium_price_usd', lang, amount=prices['monthly']['usd']),
-        ),
-        tr(
-            "admin_money_line_stars",
-            lang,
-            weekly=stars["weekly"],
-            monthly=stars["monthly"],
-        ),
-        tr("admin_money_line_shamcash", lang, state=shamcash_state),
-        tr("admin_money_line_usdt", lang, state=usdt_state),
-        tr("admin_money_line_shortener", lang, state=shortener_state),
-    ]
-
-    await bot.send_message(
-        chat_id=chat_id,
-        text=tr("admin_money_title", lang, lines="\n".join(lines)),
-        parse_mode="HTML",
-        reply_markup=admin_money_keyboard(lang, system_on),
-    )
-
-
-@router.callback_query(F.data == "adm:money")
-async def cb_admin_money(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """فتح لوحة الاشتراكات والربح."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    await show_money_panel(
-        bot=callback.bot,
-        chat_id=callback.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "adm:money_tgl_system")
-async def cb_admin_money_tgl_system(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """تفعيل/تعطيل نظام المشاهدات المجانية وعضوية VIP."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    new_state = await db.toggle_bool_setting(
-        premium.SETTING_PREMIUM_ENABLED,
-        bool(getattr(settings, "premium_enabled", True)),
-    )
-    await show_money_panel(
-        bot=callback.bot,
-        chat_id=callback.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-    await callback.answer(
-        tr("admin_state_on" if new_state else "admin_state_off", lang)
-    )
-
-
-@router.callback_query(F.data.startswith("adm:money_tgl:"))
-async def cb_admin_money_toggle_method(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """تفعيل/تعطيل طريقة دفع أو رابط الاختصار."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    method = (callback.data or "").split(":")[-1]
-    targets = {
-        "stars": (
-            premium.SETTING_STARS_ENABLED,
-            bool(getattr(settings, "stars_enabled", True)),
-        ),
-        "shamcash": (
-            premium.SETTING_SHAMCASH_ENABLED,
-            bool(getattr(settings, "shamcash_enabled", False)),
-        ),
-        "usdt": (
-            premium.SETTING_USDT_ENABLED,
-            bool(getattr(settings, "usdt_enabled", False)),
-        ),
-        "shortener": (
-            premium.SETTING_SHORTENER_ENABLED,
-            bool(getattr(settings, "shortener_enabled_default", False)),
-        ),
-    }
-    target = targets.get(method)
-    if target is None:
-        await callback.answer()
-        return
-
-    new_state = await db.toggle_bool_setting(target[0], target[1])
-    await show_money_panel(
-        bot=callback.bot,
-        chat_id=callback.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-    await callback.answer(
-        tr("admin_state_on" if new_state else "admin_state_off", lang)
-    )
-
-
-@router.callback_query(F.data.startswith("adm:money_set:"))
-async def cb_admin_money_set(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """طلب قيمة جديدة لإحدى إعدادات الاشتراكات والربح."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    field = (callback.data or "").split(":")[-1]
-    prompts: dict[str, tuple[Any, str]] = {
-        "views": (
-            AdminFlow.waiting_money_views,
-            tr("admin_money_prompt_int", lang, hint="5"),
-        ),
-        "renew": (
-            AdminFlow.waiting_money_renew,
-            tr("admin_money_prompt_int", lang, hint="24"),
-        ),
-        "weekly_usd": (
-            AdminFlow.waiting_money_price_usd,
-            tr("admin_money_prompt_usd", lang),
-        ),
-        "monthly_usd": (
-            AdminFlow.waiting_money_price_usd,
-            tr("admin_money_prompt_usd", lang),
-        ),
-        "stars": (
-            AdminFlow.waiting_money_stars,
-            tr("admin_money_prompt_stars", lang),
-        ),
-        "shamcash": (
-            AdminFlow.waiting_money_shamcash,
-            tr("admin_money_prompt_shamcash", lang),
-        ),
-        "usdt": (
-            AdminFlow.waiting_money_usdt,
-            tr("admin_money_prompt_usdt", lang),
-        ),
-        "shortener": (
-            AdminFlow.waiting_money_shortener,
-            tr("admin_money_prompt_text", lang),
-        ),
-        "shortener_key": (
-            AdminFlow.waiting_money_shortener_key,
-            tr("admin_money_prompt_text", lang),
-        ),
-    }
-
-    target = prompts.get(field)
-    if target is None:
-        await callback.answer()
-        return
-
-    await state.set_state(target[0])
-    await state.update_data(
-        usd_plan=(
-            premium.PLAN_WEEKLY
-            if field == "weekly_usd"
-            else premium.PLAN_MONTHLY
-        )
-    )
-    await callback.message.answer(
-        text=target[1],
-        parse_mode="HTML",
-        reply_markup=build_keyboard(
-            [[styled_button(tr("btn_cancel", lang), callback_data="adm:money")]]
-        ),
-    )
-    await callback.answer()
-
-
-async def _save_money_value(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-    key: str,
-    value: str,
-    field_label: str,
-) -> None:
-    """حفظ قيمة إعداد وإعادة عرض اللوحة."""
-    await db.set_setting(key, value)
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=field_label),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_views)
-async def on_admin_money_views(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """تحديد عدد المشاهدات المجانية اليومية."""
-    if not is_admin(message, settings):
-        return
-    raw = (message.text or "").strip()
-    try:
-        value = max(0, int(raw))
-    except ValueError:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-    await _save_money_value(
-        message, db, settings, lang, state,
-        premium.SETTING_FREE_VIEWS, str(value),
-        tr("admin_btn_set_views", lang),
-    )
-
-
-@router.message(AdminFlow.waiting_money_renew)
-async def on_admin_money_renew(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """تحديد مدة تجديد المشاهدات المجانية (بالساعات)."""
-    if not is_admin(message, settings):
-        return
-    raw = (message.text or "").strip()
-    try:
-        value = max(1, int(raw))
-    except ValueError:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-    await _save_money_value(
-        message, db, settings, lang, state,
-        premium.SETTING_QUOTA_HOURS, str(value),
-        tr("admin_btn_set_renew", lang),
-    )
-
-
-async def _save_price_pair(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-    old_key: str,
-    new_key: str,
-    field_label: str,
-) -> None:
-    """حفظ سعر باقة (الليرة القديمة والجديدة)."""
-    raw = (message.text or "").strip().replace("،", ",")
-    parts = [part.strip() for part in raw.split(",")]
-    if len(parts) < 2:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-    try:
-        old_value = max(0, int(parts[0]))
-        new_value = max(0, int(parts[1]))
-    except ValueError:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    await db.set_setting(old_key, str(old_value))
-    await db.set_setting(new_key, str(new_value))
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=field_label),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_weekly)
-async def on_admin_money_weekly(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """تحديد سعر الباقة الأسبوعية."""
-    if not is_admin(message, settings):
-        return
-    await _save_price_pair(
-        message, db, settings, lang, state,
-        premium.SETTING_PRICE_WEEKLY_OLD, premium.SETTING_PRICE_WEEKLY_NEW,
-        tr("admin_btn_set_weekly", lang),
-    )
-
-
-@router.message(AdminFlow.waiting_money_monthly)
-async def on_admin_money_monthly(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """تحديد سعر الباقة الشهرية."""
-    if not is_admin(message, settings):
-        return
-    await _save_price_pair(
-        message, db, settings, lang, state,
-        premium.SETTING_PRICE_MONTHLY_OLD, premium.SETTING_PRICE_MONTHLY_NEW,
-        tr("admin_btn_set_monthly", lang),
-    )
-
-
-@router.message(AdminFlow.waiting_money_stars)
-async def on_admin_money_stars(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """تحديد سعرَي النجوم (أسبوعي، شهري)."""
-    if not is_admin(message, settings):
-        return
-    raw = (message.text or "").strip().replace("،", ",")
-    parts = [part.strip() for part in raw.split(",")]
-    if len(parts) < 2:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-    try:
-        weekly = max(1, int(parts[0]))
-        monthly = max(1, int(parts[1]))
-    except ValueError:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    await db.set_setting(premium.SETTING_STARS_WEEKLY, str(weekly))
-    await db.set_setting(premium.SETTING_STARS_MONTHLY, str(monthly))
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=tr("admin_btn_set_stars", lang)),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_shamcash)
-async def on_admin_money_shamcash(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """حفظ بيانات التحويل عبر شام كاش."""
-    if not is_admin(message, settings):
-        return
-    raw = (message.text or "").strip()
-    parts = [part.strip() for part in raw.split(",")]
-    account = parts[0] if parts else ""
-    holder = parts[1] if len(parts) > 1 else ""
-    note = parts[2] if len(parts) > 2 else ""
-
-    if not account:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    await db.set_setting(premium.SETTING_SHAMCASH_ACCOUNT, account)
-    await db.set_setting(premium.SETTING_SHAMCASH_HOLDER, holder)
-    await db.set_setting(premium.SETTING_SHAMCASH_NOTE, note)
-    await db.set_setting(premium.SETTING_SHAMCASH_ENABLED, "1")
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=tr("admin_btn_set_shamcash", lang)),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_usdt)
-async def on_admin_money_usdt(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """حفظ بيانات التحويل عبر USDT."""
-    if not is_admin(message, settings):
-        return
-    raw = (message.text or "").strip()
-    parts = [part.strip() for part in raw.split(",")]
-    address = parts[0] if parts else ""
-    network = parts[1] if len(parts) > 1 else ""
-
-    if not address:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    await db.set_setting(premium.SETTING_USDT_ADDRESS, address)
-    await db.set_setting(premium.SETTING_USDT_NETWORK, network)
-    await db.set_setting(premium.SETTING_USDT_ENABLED, "1")
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=tr("admin_btn_set_usdt", lang)),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_shortener)
-async def on_admin_money_shortener(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """حفظ رابط الاختصار المربح."""
-    if not is_admin(message, settings):
-        return
-    url = (message.text or "").strip()
-    if not url:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    await db.set_setting(premium.SETTING_SHORTENER_URL, url)
-    await db.set_setting(premium.SETTING_SHORTENER_ENABLED, "1")
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=tr("admin_btn_set_shortener", lang)),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.message(AdminFlow.waiting_money_shortener_key)
-async def on_admin_money_shortener_key(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """حفظ مفتاح API لخدمة اختصار الروابط."""
-    if not is_admin(message, settings):
-        return
-    key = (message.text or "").strip()
-    await db.set_setting(premium.SETTING_SHORTENER_API_KEY, key)
-    await state.clear()
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=tr("admin_btn_set_shortener_key", lang)),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )
-
-
-@router.callback_query(F.data == "adm:payments")
-async def cb_admin_payments(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """عرض طلبات الدفع بانتظار المراجعة."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    requests = await db.list_payment_requests(premium.PAYMENT_PENDING, limit=20)
-    if not requests:
-        await callback.message.answer(
-            text=tr("admin_payments_empty", lang),
-            parse_mode="HTML",
-            reply_markup=admin_menu_keyboard(lang),
-        )
-        await callback.answer()
-        return
-
-    labels = {
-        premium.METHOD_STARS: tr("premium_method_stars", lang),
-        premium.METHOD_SHAMCASH: tr("premium_method_shamcash", lang),
-        premium.METHOD_USDT: tr("premium_method_usdt", lang),
-    }
-    lines = [
-        tr(
-            "admin_payment_line",
-            lang,
-            id=item["id"],
-            user=item["user_id"],
-            method=labels.get(item["method"], item["method"]),
-            amount=item["amount"],
-        )
-        for item in requests
-    ]
-
-    await callback.message.answer(
-        text=tr("admin_payments_title", lang, lines="\n".join(lines)),
-        parse_mode="HTML",
-        reply_markup=admin_payments_keyboard(requests, lang),
-    )
-    await callback.answer()
-
-
-async def _user_language(db: Database, user_id: int, fallback: str) -> str:
-    """لغة المستخدم لرسائل الإشعار."""
-    record = await db.get_user(user_id)
-    if record and record.get("language"):
-        return str(record["language"])
-    return fallback
-
-
-@router.callback_query(F.data.startswith("adm:pay_ok:"))
-async def cb_admin_payment_ok(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """قبول طلب الدفع وتفعيل عضوية VIP تلقائياً."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    try:
-        request_id = int((callback.data or "").split(":")[-1])
-    except ValueError:
-        await callback.answer()
-        return
-
-    request = await db.get_payment_request(request_id)
-    if request is None:
-        await callback.answer(tr("admin_money_invalid", lang), show_alert=True)
-        return
-
-    approved, reason = await premium.approve_payment_request(db, request_id)
-    if not approved:
-        await callback.answer(tr("admin_money_invalid", lang), show_alert=True)
-        return
-
-    user_id = int(request["user_id"])
-    until = await db.get_vip_until(user_id)
-    user_lang = await _user_language(db, user_id, lang)
-    date_text = until.strftime("%Y-%m-%d %H:%M") if until else "-"
-
-    try:
-        await callback.bot.send_message(
-            chat_id=user_id,
-            text=tr("premium_approved", user_lang, date=date_text),
-            parse_mode="HTML",
-        )
-    except TelegramAPIError as exc:
-        logger.warning("تعذّر إشعار المستخدم %s بقبول الدفع: %s", user_id, exc)
-
-    await callback.message.answer(
-        text=tr("admin_payment_approved", lang, id=request_id, user=user_id),
-        parse_mode="HTML",
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("adm:pay_no:"))
-async def cb_admin_payment_no(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-) -> None:
-    """رفض طلب الدفع."""
-    if not is_admin(callback, settings):
-        await callback.answer()
-        return
-
-    try:
-        request_id = int((callback.data or "").split(":")[-1])
-    except ValueError:
-        await callback.answer()
-        return
-
-    request = await db.get_payment_request(request_id)
-    if request is None:
-        await callback.answer(tr("admin_money_invalid", lang), show_alert=True)
-        return
-
-    await premium.reject_payment_request(db, request_id)
-
-    user_id = int(request["user_id"])
-    user_lang = await _user_language(db, user_id, lang)
-    try:
-        await callback.bot.send_message(
-            chat_id=user_id,
-            text=tr("premium_rejected", user_lang),
-            parse_mode="HTML",
-        )
-    except TelegramAPIError as exc:
-        logger.warning("تعذّر إشعار المستخدم %s برفض الدفع: %s", user_id, exc)
-
-    await callback.message.answer(
-        text=tr("admin_payment_rejected", lang, id=request_id),
-        parse_mode="HTML",
-    )
-    await callback.answer()
-
-
-@router.message(AdminFlow.waiting_money_price_usd)
-async def on_admin_money_price_usd(
-    message: Message,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """حفظ سعر الباقة بالدولار (رقم واحد)."""
-    if not is_admin(message, settings):
-        return
-
-    raw = (message.text or "").strip().replace("$", "")
-    try:
-        value = float(raw)
-    except ValueError:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-    if value <= 0:
-        await message.answer(tr("admin_money_invalid", lang))
-        return
-
-    if value.is_integer():
-        value = int(value)
-
-    data = await state.get_data()
-    plan = str(data.get("usd_plan") or premium.PLAN_WEEKLY)
-    key = (
-        premium.SETTING_PRICE_WEEKLY_USD
-        if plan == premium.PLAN_WEEKLY
-        else premium.SETTING_PRICE_MONTHLY_USD
-    )
-    await db.set_setting(key, str(value))
-    await state.clear()
-
-    label = (
-        tr("admin_btn_set_price_weekly_usd", lang)
-        if plan == premium.PLAN_WEEKLY
-        else tr("admin_btn_set_price_monthly_usd", lang)
-    )
-    await message.answer(
-        text=tr("admin_money_saved", lang, field=label),
-        parse_mode="HTML",
-    )
-    await show_money_panel(
-        bot=message.bot,
-        chat_id=message.from_user.id,
-        db=db,
-        settings=settings,
-        lang=lang,
-    )

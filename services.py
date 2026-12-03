@@ -19,7 +19,6 @@ import asyncio
 import logging
 import re
 from typing import Any, Sequence
-from urllib.parse import quote
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -809,26 +808,6 @@ async def notify_admin(
 # -------------------------------------------------------------------
 # رابط الاختصار
 # -------------------------------------------------------------------
-def build_short_link(base_url: str, target: str) -> str:
-    """
-    بناء رابط الاختصار الذي يفتحه المستخدم مقابل تصريح مشاهدة.
-
-    يدعم ثلاثة صيغ لعنوان الخدمة:
-        * قالب فيه {target}       : https://short.io/{target}
-        * رابط فيه ?               : https://short.io/?url={target}
-        * رابط بسيط                : https://short.io (يُضاف ?url=)
-    """
-    base = (base_url or "").strip()
-    if not base:
-        return ""
-    encoded = quote(target, safe="")
-    if "{target}" in base:
-        return base.replace("{target}", encoded)
-    if "?" in base:
-        return f"{base}&url={encoded}"
-    return f"{base}?url={encoded}"
-
-
 async def send_backup_file(bot: Bot, settings: Settings, file_path: str, caption: str) -> bool:
     """إرسال ملف نسخة احتياطية إلى حساب الأدمن."""
     try:

@@ -129,33 +129,8 @@ class Settings:
     force_subscribe_enabled: bool = True
     force_subscribe_channels: tuple[str, ...] = field(default_factory=tuple)
 
-    # --- نظام التصاريح والنقاط ---
-    watch_pass_hours: int = 24
+    # --- الإحالات (نقاط ترفيهية) ---
     points_per_referral: int = 10
-    points_to_unlock: int = 20
-    shortener_enabled_default: bool = False
-    shortener_base_url: str = ""
-
-    # --- نظام الاشتراكات والربح (Freemium + VIP) ---
-    premium_enabled: bool = True
-    free_daily_views: int = 5           # مشاهدات مجانية يومياً
-    free_quota_hours: int = 24           # مدة تجديد المشاهدات المجانية
-    vip_price_weekly_old: int = 10000    # ليرة سورية قديمة
-    vip_price_weekly_new: int = 100      # ليرة سورية جديدة
-    vip_price_monthly_old: int = 30000
-    vip_price_monthly_new: int = 300
-    vip_price_weekly_usd: int = 1
-    vip_price_monthly_usd: int = 3
-    stars_enabled: bool = True
-    stars_price_weekly: int = 100
-    stars_price_monthly: int = 300
-    shamcash_enabled: bool = False
-    shamcash_account: str = ""
-    shamcash_holder: str = ""
-    shamcash_note: str = ""
-    usdt_enabled: bool = False
-    usdt_address: str = ""
-    usdt_network: str = ""
 
     # --- النسخ الاحتياطي ---
     backup_interval_hours: int = 24
@@ -270,30 +245,7 @@ def load_settings() -> Settings:
         delete_warning_enabled=_get_bool("DELETE_WARNING_ENABLED", True),
         force_subscribe_enabled=_get_bool("FORCE_SUBSCRIBE_ENABLED", True),
         force_subscribe_channels=_get_list("FORCE_SUBSCRIBE_CHANNELS"),
-        watch_pass_hours=_get_int("WATCH_PASS_HOURS", 24),
         points_per_referral=_get_int("POINTS_PER_REFERRAL", 10),
-        points_to_unlock=_get_int("POINTS_TO_UNLOCK", 20),
-        shortener_enabled_default=_get_bool("SHORTENER_ENABLED", False),
-        shortener_base_url=_get("SHORTENER_BASE_URL"),
-        premium_enabled=_get_bool("PREMIUM_ENABLED", True),
-        free_daily_views=_get_int("FREE_DAILY_VIEWS", 5),
-        free_quota_hours=_get_int("FREE_QUOTA_HOURS", 24),
-        vip_price_weekly_old=_get_int("VIP_PRICE_WEEKLY_OLD", 10000),
-        vip_price_weekly_new=_get_int("VIP_PRICE_WEEKLY_NEW", 100),
-        vip_price_monthly_old=_get_int("VIP_PRICE_MONTHLY_OLD", 30000),
-        vip_price_monthly_new=_get_int("VIP_PRICE_MONTHLY_NEW", 300),
-        vip_price_weekly_usd=_get_int("VIP_PRICE_WEEKLY_USD", 1),
-        vip_price_monthly_usd=_get_int("VIP_PRICE_MONTHLY_USD", 3),
-        stars_enabled=_get_bool("STARS_ENABLED", True),
-        stars_price_weekly=_get_int("STARS_PRICE_WEEKLY", 100),
-        stars_price_monthly=_get_int("STARS_PRICE_MONTHLY", 300),
-        shamcash_enabled=_get_bool("SHAMCASH_ENABLED", False),
-        shamcash_account=_get("SHAMCASH_ACCOUNT"),
-        shamcash_holder=_get("SHAMCASH_HOLDER"),
-        shamcash_note=_get("SHAMCASH_NOTE"),
-        usdt_enabled=_get_bool("USDT_ENABLED", False),
-        usdt_address=_get("USDT_ADDRESS"),
-        usdt_network=_get("USDT_NETWORK"),
         backup_interval_hours=_get_int("BACKUP_INTERVAL_HOURS", 24),
         backup_enabled=_get_bool("BACKUP_ENABLED", True),
         database_path=Path(_get("DATABASE_PATH", str(DEFAULT_DATABASE_PATH))),

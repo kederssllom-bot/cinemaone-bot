@@ -403,39 +403,6 @@ def watchlist_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKey
 # ---------------------------------------------------------------------------
 # نظام التصاريح والنقاط
 # ---------------------------------------------------------------------------
-def pass_keyboard(
-    lang: str,
-    points_needed: int,
-    has_link: bool,
-) -> InlineKeyboardMarkup:
-    """
-    لوحة اختيار طريقة الحصول على تصريح المشاهدة:
-    رابط الاختصار (بلا مقابل) أو نقاط المستخدم.
-    """
-    rows: list[list[InlineKeyboardButton]] = []
-    if has_link:
-        rows.append(
-            [
-                styled_button(
-                    tr("pass_option_link", lang),
-                    callback_data="pass:link",
-                    style=STYLE_SUCCESS,
-                )
-            ]
-        )
-    rows.append(
-        [
-            styled_button(
-                tr("pass_option_points", lang, points=points_needed),
-                callback_data="pass:points",
-                style=STYLE_DANGER,
-            )
-        ]
-    )
-    rows.append([styled_button(tr("btn_cancel", lang), callback_data="menu:home")])
-    return build_keyboard(rows)
-
-
 # ==========================================================================
 # لوحة الأدمن
 # ==========================================================================
@@ -465,15 +432,7 @@ def admin_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                 styled_button(tr("admin_btn_settings", lang), callback_data="adm:settings", style=STYLE_PRIMARY),
             ],
             [
-                styled_button(tr("admin_btn_vip", lang), callback_data="adm:vip", style=STYLE_DANGER),
                 styled_button(tr("admin_btn_backup", lang), callback_data="adm:backup", style=STYLE_SUCCESS),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_money", lang),
-                    callback_data="adm:money",
-                    style=STYLE_SUCCESS,
-                ),
             ],
         ]
     )
@@ -659,20 +618,11 @@ def admin_custom_buttons_keyboard(
 
 def admin_settings_keyboard(
     lang: str,
-    shortener_on: bool,
     protection_on: bool = False,
 ) -> InlineKeyboardMarkup:
     """أزرار إعدادات النظام."""
     return build_keyboard(
         [
-            [
-                styled_button(
-                    tr("admin_btn_shortener", lang, state=tr(
-                        "admin_state_on" if shortener_on else "admin_state_off", lang)),
-                    callback_data="adm:tgl_shortener",
-                    style=STYLE_DANGER if shortener_on else STYLE_SUCCESS,
-                )
-            ],
             [
                 styled_button(
                     tr("admin_btn_force_sub", lang),
@@ -797,254 +747,15 @@ def admin_episodes_staging_keyboard(count: int, lang: str) -> InlineKeyboardMark
     )
 
 
-# ==========================================================================
-# نظام الاشتراكات والربح — أزرار المستخدم
-# ==========================================================================
-def premium_plans_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """أزرار اختيار باقة VIP (أسبوعية / شهرية)."""
-    return build_keyboard(
-        [
-            [
-                styled_button(
-                    tr("premium_plan_weekly", lang, days=7),
-                    callback_data="vip:plan:weekly",
-                    style=STYLE_PRIMARY,
-                )
-            ],
-            [
-                styled_button(
-                    tr("premium_plan_monthly", lang, days=30),
-                    callback_data="vip:plan:monthly",
-                    style=STYLE_SUCCESS,
-                )
-            ],
-            [
-                styled_button(tr("btn_cancel", lang), callback_data="menu:home"),
-            ],
-        ]
-    )
-
-
-def premium_methods_keyboard(
-    lang: str,
-    methods: Sequence[str],
-    plan: str,
-) -> InlineKeyboardMarkup:
-    """
-    أزرار اختيار طريقة الدفع.
-
-    methods: قائمة معرّفات الطرق المتاحة فعلياً (starp / shamcash / usdt).
-    """
-    labels = {
-        "stars": ("premium_method_stars", STYLE_PRIMARY),
-        "shamcash": ("premium_method_shamcash", STYLE_SUCCESS),
-        "usdt": ("premium_method_usdt", STYLE_SUCCESS),
-    }
+def profile_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """أزرار بطاقة الحساب."""
     rows: list[list[InlineKeyboardButton]] = []
-    for method in methods:
-        label_key, style = labels.get(method, ("premium_method_stars", STYLE_PRIMARY))
-        rows.append(
-            [
-                styled_button(
-                    tr(label_key, lang),
-                    callback_data=f"vip:pay:{plan}:{method}",
-                    style=style,
-                )
-            ]
-        )
-    rows.append([styled_button(tr("btn_cancel", lang), callback_data="vip:plans")])
-    return build_keyboard(rows)
-
-
-def premium_exhausted_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """
-    أزرار خيارات نفاد المشاهدات اليومية.
-
-    ثلاثة مخارج: شراء VIP، استبدال النقاط، أو دعوة الأصدقاء.
-    """
-    return build_keyboard(
-        [
-            [
-                styled_button(
-                    tr("btn_buy_vip", lang),
-                    callback_data="vip:plans",
-                    style=STYLE_DANGER,
-                )
-            ],
-            [
-                styled_button(
-                    tr("btn_use_points", lang),
-                    callback_data="pass:points",
-                    style=STYLE_SUCCESS,
-                )
-            ],
-            [
-                styled_button(
-                    tr("btn_invite_friends", lang),
-                    callback_data="vip:invite",
-                    style=STYLE_PRIMARY,
-                )
-            ],
-            [
-                styled_button(tr("btn_cancel", lang), callback_data="menu:home"),
-            ],
-        ]
-    )
-
-
-def profile_keyboard(lang: str, is_vip: bool) -> InlineKeyboardMarkup:
-    """أزرار بطاقة الحساب — مع زر العضوية عند عدم وجودها."""
-    rows: list[list[InlineKeyboardButton]] = []
-    if not is_vip:
-        rows.append(
-            [
-                styled_button(
-                    tr("btn_buy_vip", lang),
-                    callback_data="vip:plans",
-                    style=STYLE_DANGER,
-                )
-            ]
-        )
     rows.append(
         [styled_button(tr("btn_home", lang), callback_data="menu:home", style=STYLE_PRIMARY)]
     )
     return build_keyboard(rows)
 
 
-# ==========================================================================
-# نظام الاشتراكات والربح — أزرار الأدمن
-# ==========================================================================
-def admin_money_keyboard(lang: str, system_on: bool) -> InlineKeyboardMarkup:
-    """لوحة إعدادات الاشتراكات والربح."""
-    return build_keyboard(
-        [
-            [
-                styled_button(
-                    tr("admin_btn_tgl_system", lang, state=tr(
-                        "admin_state_on" if system_on else "admin_state_off", lang)),
-                    callback_data="adm:money_tgl_system",
-                    style=STYLE_SUCCESS if system_on else STYLE_DANGER,
-                )
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_views", lang),
-                    callback_data="adm:money_set:views",
-                    style=STYLE_PRIMARY,
-                ),
-                styled_button(
-                    tr("admin_btn_set_renew", lang),
-                    callback_data="adm:money_set:renew",
-                    style=STYLE_PRIMARY,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_price_weekly_usd", lang),
-                    callback_data="adm:money_set:weekly_usd",
-                    style=STYLE_SUCCESS,
-                ),
-                styled_button(
-                    tr("admin_btn_set_price_monthly_usd", lang),
-                    callback_data="adm:money_set:monthly_usd",
-                    style=STYLE_SUCCESS,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_stars", lang),
-                    callback_data="adm:money_set:stars",
-                    style=STYLE_PRIMARY,
-                ),
-                styled_button(
-                    tr("admin_btn_tgl_stars", lang),
-                    callback_data="adm:money_tgl:stars",
-                    style=STYLE_DANGER,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_shamcash", lang),
-                    callback_data="adm:money_set:shamcash",
-                    style=STYLE_SUCCESS,
-                ),
-                styled_button(
-                    tr("admin_btn_tgl_shamcash", lang),
-                    callback_data="adm:money_tgl:shamcash",
-                    style=STYLE_DANGER,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_usdt", lang),
-                    callback_data="adm:money_set:usdt",
-                    style=STYLE_SUCCESS,
-                ),
-                styled_button(
-                    tr("admin_btn_tgl_usdt", lang),
-                    callback_data="adm:money_tgl:usdt",
-                    style=STYLE_DANGER,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_shortener", lang),
-                    callback_data="adm:money_set:shortener",
-                    style=STYLE_PRIMARY,
-                ),
-                styled_button(
-                    tr("admin_btn_tgl_shortener", lang),
-                    callback_data="adm:money_tgl:shortener",
-                    style=STYLE_DANGER,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_set_shortener_key", lang),
-                    callback_data="adm:money_set:shortener_key",
-                    style=STYLE_PRIMARY,
-                ),
-            ],
-            [
-                styled_button(
-                    tr("admin_btn_payments", lang),
-                    callback_data="adm:payments",
-                    style=STYLE_DANGER,
-                ),
-            ],
-            [
-                styled_button(tr("btn_back", lang), callback_data="adm:menu"),
-            ],
-        ]
-    )
-def admin_payments_keyboard(
-    requests: Sequence[dict[str, Any]],
-    lang: str,
-) -> InlineKeyboardMarkup:
-    """أزرار مراجعة طلبات الدفع (قبول / رفض)."""
-    rows: list[list[InlineKeyboardButton]] = []
-    for item in requests:
-        rows.append(
-            [
-                styled_button(
-                    tr("admin_payment_approve", lang),
-                    callback_data=f"adm:pay_ok:{item['id']}",
-                    style=STYLE_SUCCESS,
-                ),
-                styled_button(
-                    tr("admin_payment_reject", lang),
-                    callback_data=f"adm:pay_no:{item['id']}",
-                    style=STYLE_DANGER,
-                ),
-            ]
-        )
-    rows.append([styled_button(tr("btn_back", lang), callback_data="adm:money")])
-    return build_keyboard(rows)
-
-
-# ---------------------------------------------------------------------------
-# الكيبورد السفلي الدائم (ReplyKeyboard)
-# ---------------------------------------------------------------------------
 def main_menu_reply_keyboard(lang: str) -> ReplyKeyboardMarkup:
     """
     الكيبورد السفلي الدائم الذي يحمل أزرار القائمة الرئيسية.
@@ -1058,11 +769,11 @@ def main_menu_reply_keyboard(lang: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [btn("catalog"), btn("series")],
-            [btn("random"), btn("continue")],
-            [btn("search"), btn("vip")],
-            [btn("my_list"), btn("request")],
-            [btn("invite"), btn("profile")],
-            [btn("home"), btn("help"), btn("lang")],
+            [btn("search"), btn("random")],
+            [btn("continue"), btn("my_list")],
+            [btn("request"), btn("invite")],
+            [btn("profile"), btn("home")],
+            [btn("help"), btn("lang")],
         ],
         resize_keyboard=True,
         input_field_placeholder=tr("reply_placeholder", lang),

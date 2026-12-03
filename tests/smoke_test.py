@@ -54,7 +54,7 @@ import user_handlers
 from config import settings
 from database import Database
 from locales import TEXT, channel_name, clean_ai_text, tr
-from services import build_channel_caption, build_movie_caption, build_short_link
+from services import build_channel_caption, build_movie_caption
 
 PASSED: list[str] = []
 FAILED: list[str] = []
@@ -298,7 +298,7 @@ async def test_locales() -> None:
 
     # التبديل الآمن للنصوص التي تحمل معاملات
     check(
-        "7" in tr("not_enough_points", "ar", balance=5, needed=7),
+        "7" in tr("share_body", "ar", points=7, link="https://t.me/Bot"),
         "استبدال المعاملات يعمل",
     )
     check(tr("unknown_key_xyz", "ar") == "unknown_key_xyz", "المفتاح المجهول يعيد اسمه")
@@ -313,9 +313,6 @@ async def test_database(db: Database) -> None:
     check(await db.get_language(1) == "en", "حفظ اللغة")
     await db.add_points(1, 15)
     check(await db.get_points(1) == 15, "إضافة النقاط")
-    check(await db.spend_points(1, 10) is True, "خصم النقاط")
-    check(await db.get_points(1) == 5, "رصيد النقاط بعد الخصم")
-    check(await db.spend_points(1, 100) is False, "منع الخصم عند نقص الرصيد")
 
     movie_id = await db.create_movie(
         code="TESTCODE",
@@ -370,20 +367,10 @@ async def test_database(db: Database) -> None:
     await db.add_request(1, "عمل جديد", "فيلم")
     check(await db.count_requests() == 1, "تسجيل الطلب")
 
-    await db.set_setting("shortener_enabled", "1")
-    check(await db.get_bool_setting("shortener_enabled") is True, "حفظ إعداد منطقي")
-    await db.toggle_bool_setting("shortener_enabled")
-    check(await db.get_bool_setting("shortener_enabled") is False, "تبديل الإعداد المنطقي")
-
-    granted = await db.set_watch_pass(1, 24)
-    from datetime import datetime, timezone
-
-    check(granted > datetime.now(timezone.utc), "منح تصريح المشاهدة")
-    check(await db.get_watch_pass(1) is not None, "التحقق من سريان التصريح")
-
-    vip_until = await db.grant_vip(1, 30)
-    check(await db.is_vip(1) is True, "منح عضوية VIP")
-    check(vip_until is not None, "تاريخ انتهاء VIP")
+    await db.set_setting("protection_enabled", "1")
+    check(await db.get_bool_setting("protection_enabled") is True, "حفظ إعداد منطقي")
+    await db.toggle_bool_setting("protection_enabled")
+    check(await db.get_bool_setting("protection_enabled") is False, "تبديل الإعداد المنطقي")
 
     stats = await db.get_stats()
     check(stats["users"] >= 1 and stats["movies"] == 1, "حزمة الإحصاءات")
@@ -452,10 +439,11 @@ async def test_services() -> None:
         "overview": "قصة العمل.",
     }
     caption = build_movie_caption(movie, "ar", views=1234, episodes_count=12)
-    check("صراع العروش" in caption, "العنوان العربي في البطاقة")
+    check("Game of Thrones" in caption, "العنوان الإنجليزي هو العنوان الرئيسي في البطاقة")
+    check("قصة العمل." in caption, "بقاء القصة العربية في البطاقة")
     check("1,234" in caption, "عداد المشاهدات بصيغة منسّقة")
     check("12" in caption, "عدد الحلقات في البطاقة")
-    check(build_movie_caption(movie, "en", views=1).startswith("🎬"), "البطاقة بالإنجليزية")
+    check(build_movie_caption(movie, "en", views=1).startswith("📺"), "البطاقة بالإنجليزية")
 
     # قالب منشور القناة
     post = build_channel_caption(
@@ -464,9 +452,9 @@ async def test_services() -> None:
         views=1234,
         episodes_count=12,
     )
-    check(post.startswith("📺 مسلسل : صراع العروش (2011)"), "سطر العنوان في المنشور")
+    check(post.startswith("📺 مسلسل : Game of Thrones (2011)"), "سطر العنوان في المنشور")
     check("⭐ التقييم : 8.4 / 10" in post, "سطر التقييم")
-    check("🎭 التصنيف : #صراع_العروش" in post, "وسوم التصنيف")
+    check("🎭 التصنيف : #Game_of_Thrones" in post, "وسوم التصنيف")
     check("📅 سنة الإنتاج : 2011" in post, "سطر سنة الإنتاج")
     check("📚 عدد المواسم : 8" in post, "سطر عدد المواسم")
     check("🎞️ عدد الحلقات : 12" in post, "سطر عدد الحلقات")
@@ -474,10 +462,6 @@ async def test_services() -> None:
     check("⚙️ روابط التحميل والمشاهدة 👇" in post, "تذييل روابط المشاهدة")
     check("<blockquote>قصة العمل.</blockquote>" in post, "القصة العربية في اقتباس")
     check("<blockquote>English story.</blockquote>" in post, "القصة الإنجليزية في اقتباس")
-
-    link = build_short_link("https://short.example/{target}", "https://t.me/Bot?start=pass")
-    check("https%3A%2F%2Ft.me%2FBot" in link, "رابط الاختصار مع ترميز الهدف")
-    check(build_short_link("", "x") == "", "التعامل مع رابط فارغ")
 
 
 async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
@@ -509,10 +493,12 @@ async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
         message, state=state, db=db, settings=settings, lang="en",
         is_new=False, bot_username="CinemaOne1_Bot",
     )
-    check(any(p.get("caption") for p in bot.photos), "بطاقة العمل أُرسلت مع البوستر")
+    check(
+        bool(bot.photos) or bool(bot.documents) or bool(bot.copies),
+        "فتح رمز العمل يسلّم الملف أو البطاقة مباشرة",
+    )
 
-    # بوابة التصريح
-    await db.set_setting("shortener_enabled", "1")
+    # تسليم الحلقة مباشرةً (كل الأعمال مجانية ومفتوحة للجميع)
     movie = await db.get_movie_by_code("TESTCODE")
     episodes = await db.get_episodes(movie["id"])
     episode_id = episodes[0]["id"]
@@ -522,23 +508,6 @@ async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     await user_handlers.cb_play_episode(
         callback, db=db, settings=settings, lang="en", state=state
     )
-    gate_texts = [
-        str(e.get("text") or e.get("caption") or "")
-        for e in bot.edits[-3:]
-    ]
-    check(
-        any("watch pass" in t.lower() or "تصريح" in t for t in gate_texts),
-        "عرض بوابة تصريح المشاهدة",
-    )
-
-    # السداد بالنقاط
-    await db.add_points(555, 100)
-    callback = FakeCallbackQuery("pass:points", FakeMessage(chat_id=555))
-    callback.bot = bot
-    await user_handlers.cb_pass_points(
-        callback, db=db, settings=settings, lang="en", state=state
-    )
-    check(await db.get_watch_pass(555) is not None, "منح التصريح بعد السداد بالنقاط")
     check(len(bot.copies) >= 1, "نسخ الحلقة من قناة الأرشيف")
     check(
         bot.copies and bot.copies[-1]["from_chat_id"] == -1002,
@@ -546,11 +515,11 @@ async def test_user_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     )
     check(
         any(
-            "60" in str(m.get("text") or "")
-            or "copyright" in str(m.get("text") or "").lower()
+            "التحويل" in str(m.get("text") or "")
+            or "forwarding" in str(m.get("text") or "").lower()
             for m in bot.messages[-6:]
         ),
-        "رسالة تحذير الحذف بالعربية/الإنجليزية",
+        "ملاحظة السماح بالتحويل بالعربية/الإنجليزية",
     )
 
     # التقييم
@@ -767,15 +736,15 @@ async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     await admin_handlers.cb_admin_stats(callback, db=db, settings=settings, lang="ar")
     check(True, "عرض الإحصاءات")
 
-    shortener_before = await db.get_bool_setting("shortener_enabled")
-    callback = FakeCallbackQuery("adm:tgl_shortener", FakeMessage(chat_id=111, user_id=111), user_id=111)
+    protection_before = await admin_handlers.is_protection_enabled(db, settings)
+    callback = FakeCallbackQuery("adm:tgl_protection", FakeMessage(chat_id=111, user_id=111), user_id=111)
     callback.bot = bot
-    await admin_handlers.cb_admin_toggle_shortener(
+    await admin_handlers.cb_admin_toggle_protection(
         callback, db=db, settings=settings, lang="ar"
     )
     check(
-        await db.get_bool_setting("shortener_enabled") is not shortener_before,
-        "تبديل نظام اختصار الروابط",
+        await admin_handlers.is_protection_enabled(db, settings) is not protection_before,
+        "تبديل الحماية والحذف التلقائي",
     )
 
 
@@ -992,10 +961,19 @@ class FakeAI:
         )
 
     async def ask(
-        self, question: str, language: str = "ar", context: str | None = None
+        self,
+        question: str,
+        language: str = "ar",
+        context: str | None = None,
+        history: Any = None,
     ) -> str | None:
         self.calls.append(
-            {"question": question, "language": language, "context": context}
+            {
+                "question": question,
+                "language": language,
+                "context": context,
+                "history": list(history or []),
+            }
         )
         return self.answer_text
 
@@ -1022,7 +1000,7 @@ async def test_ai_and_branding(db: Database) -> None:
     check("🎁 انضممت بدعوة من صديق!" in ref, "بداية رسالة الإحالة الجديدة")
     check("تم منح صديقك 10 نقاط" in ref, "ذكر مكافأة المدعي في رسالة الإحالة")
     check("ادعُ أصدقاءك" in ref, "إرشاد المدعو إلى قسم الدعوة")
-    check("تصريح مشاهدة مجاني" in ref, "ذكر التصريح المجاني في رسالة الإحالة")
+    check("النقاط" in ref, "ذكر النقاط في رسالة الإحالة")
 
     # --- سلسلة النماذج الاحتياطية ---
     ai = AIAssistant(
@@ -1365,6 +1343,7 @@ async def test_force_subscribe(db: Database) -> None:
         db=db,
         settings=settings,
         lang="ar",
+        state=make_state(user_id=555, chat_id=555),
     )
     texts7 = [m.get("text") or "" for m in bot7.messages] + [
         m.get("text") or "" for m in bot7.edits
@@ -1384,6 +1363,7 @@ async def test_force_subscribe(db: Database) -> None:
         db=db,
         settings=settings,
         lang="ar",
+        state=make_state(user_id=555, chat_id=555),
     )
     texts8 = [m.get("text") or "" for m in bot8.messages] + [
         m.get("text") or "" for m in bot8.edits
