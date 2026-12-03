@@ -40,6 +40,8 @@ from aiogram.types import (
     Message,
 )
 
+from archive_parser import parse_media_name
+from archive_watcher import lookup_tmdb_media
 from bulk_import import import_rows, parse_csv
 from database import Database
 from keyboards import (
@@ -2006,6 +2008,112 @@ async def cb_admin_archive_drafts(
         reply_markup=admin_archive_drafts_keyboard(drafts, lang),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm:adr:rescan")
+async def cb_admin_archive_draft_rescan(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    tmdb: Any,
+) -> None:
+    """
+    إعادة فحص المسودات التي لم يجد لها المحلل نتيجة سابقاً.
+
+    يُعاد تحليل أسماء ملفات هذه المسودات بالمحلل الجديد (تنظيف أسماء
+    المواقع ورموز الجودة وإزالة التكرار) ثم تُجرى مطابقة TMDB من جديد
+    — دون الحاجة لإعادة توجيه الملفات إلى القناة من جديد.
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    drafts = await db.list_archive_drafts(status="pending", limit=100)
+    unmatched = [
+        draft for draft in drafts if not (draft.get("tmdb_id") or 0)
+    ]
+    if not unmatched:
+        await callback.answer(
+            tr("admin_archive_rescan_none", lang), show_alert=True
+        )
+        return
+
+    await callback.answer(
+        tr("admin_archive_rescan_started", lang), show_alert=True
+    )
+
+    matched = 0
+    for draft in unmatched:
+        draft_id = int(draft["id"])
+        parsed = parse_media_name(draft.get("file_name"))
+        details = (
+            await lookup_tmdb_media(tmdb, parsed) if parsed.title else None
+        )
+        details = details or {}
+        tmdb_id = int(details.get("tmdb_id") or 0)
+
+        if tmdb_id:
+            # تفادي التكرار: نفس العمل في مسودة أخرى أو منشور بالقناة
+            other = await db.find_archive_draft_by_tmdb_id(tmdb_id)
+            if other is not None and int(other.get("id") or 0) != draft_id:
+                continue
+            if await db.published_movie_by_tmdb_id(tmdb_id) is not None:
+                continue
+
+        fields: dict[str, Any] = {}
+        if parsed.title:
+            fields["title"] = parsed.title
+            fields["quality"] = parsed.quality or draft.get("quality")
+            if parsed.year is not None:
+                fields["year"] = parsed.year
+            if parsed.season is not None:
+                fields["season"] = parsed.season
+            if parsed.episode is not None:
+                fields["episode"] = parsed.episode
+
+        if tmdb_id:
+            fields.update(
+                {
+                    "media_type": str(details.get("media_type") or "movie"),
+                    "title": str(
+                        details.get("title")
+                        or details.get("original_title")
+                        or parsed.title
+                        or draft.get("title")
+                        or ""
+                    ),
+                    "title_ar": details.get("title_ar"),
+                    "year": details.get("year") or parsed.year,
+                    "overview": str(details.get("overview") or ""),
+                    "overview_en": str(details.get("overview_en") or ""),
+                    "poster_path": details.get("poster_path"),
+                    "backdrop_path": details.get("backdrop_path"),
+                    "rating": float(details.get("rating") or 0),
+                    "genres": list(details.get("genres") or []),
+                    "runtime": details.get("runtime"),
+                    "total_seasons": int(details.get("total_seasons") or 0),
+                    "total_episodes": int(details.get("total_episodes") or 0),
+                    "tmdb_id": tmdb_id,
+                }
+            )
+            matched += 1
+
+        if fields:
+            await db.update_archive_draft(draft_id, **fields)
+
+    await callback.message.answer(
+        text=tr(
+            "admin_archive_rescan_done",
+            lang,
+            matched=matched,
+            total=len(unmatched),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_archive_drafts_keyboard(
+            await db.list_archive_drafts(status="pending", limit=50), lang
+        ),
+    )
 
 
 @router.callback_query(F.data.startswith("adm:adr:view:"))

@@ -474,10 +474,22 @@ def admin_archive_drafts_keyboard(
     """
     قائمة المسودات الجاهزة من قناة الأرشيف.
 
-    في أعلى القائمة زر «🚀 نشر الكل تلقائياً»، وتحته زر لكل مسودة
-    «👁️ معاينة ونشر» يحمل اسم العمل وسنته.
+    في أعلى القائمة زر «🔄 إعادة فحص المسودات غير المطابقة» ثم زر
+    «🚀 نشر الكل تلقائياً»، وتحتهما زر لكل مسودة «👁️ معاينة ونشر»
+    يحمل اسم العمل وسنته.
     """
     rows: list[list[InlineKeyboardButton]] = []
+
+    # إعادة فحص المسودات التي لم يجد لها المحلل نتيجة (أعلى القائمة)
+    rows.append(
+        [
+            styled_button(
+                tr("admin_archive_rescan", lang),
+                callback_data="adm:adr:rescan",
+                style=STYLE_PRIMARY,
+            )
+        ]
+    )
 
     if drafts:
         rows.append(

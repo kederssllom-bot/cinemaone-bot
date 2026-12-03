@@ -804,6 +804,28 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "🚀 نشر الكل تلقائياً",
         "en": "🚀 Publish all automatically",
     },
+    "admin_archive_rescan": {
+        "ar": "🔄 إعادة فحص المسودات غير المطابقة",
+        "en": "🔄 Rescan unmatched drafts",
+    },
+    "admin_archive_rescan_none": {
+        "ar": "✅ لا توجد مسودات غير مطابقة لإعادة فحصها.",
+        "en": "✅ There are no unmatched drafts to rescan.",
+    },
+    "admin_archive_rescan_started": {
+        "ar": "🔄 جارٍ إعادة فحص المسودات غير المطابقة…",
+        "en": "🔄 Rescanning unmatched drafts…",
+    },
+    "admin_archive_rescan_done": {
+        "ar": (
+            "🔄 <b>إعادة فحص المسودات</b>\n"
+            "تمت مطابقة {matched} من {total} مسودة غير مطابقة."
+        ),
+        "en": (
+            "🔄 <b>Drafts rescan</b>\n"
+            "Matched {matched} out of {total} unmatched drafts."
+        ),
+    },
     "admin_archive_publish_all_yes": {
         "ar": "✅ نعم، انشر الكل",
         "en": "✅ Yes, publish all",

@@ -16,6 +16,7 @@ archive_watcher.py — المراقبة التلقائية لقناة الأرش
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from aiogram import Router
@@ -103,7 +104,7 @@ async def on_archive_channel_post(
             )
             return
 
-    details = await _lookup_tmdb(tmdb, parsed)
+    details = await lookup_tmdb_media(tmdb, parsed)
 
     # منع التكرار (2): نفس عمل TMDB مُفهرس مسبقاً أو منشور في القناة
     tmdb_id = (details or {}).get("tmdb_id")
@@ -159,33 +160,83 @@ async def on_archive_channel_post(
     await _notify_admin(message.bot, settings, db, draft_id)
 
 
-async def _lookup_tmdb(tmdb: Any, parsed: ParsedName) -> dict[str, Any] | None:
+# الحد الأدنى لعدد حروف الاستعلام الاحتياطي (حتى لا تُطابَق نتائج عشوائية)
+MIN_FALLBACK_QUERY_LEN = 4
+
+
+def search_queries(parsed: ParsedName) -> list[str]:
+    """
+    ترتيب استعلامات البحث عن العمل في TMDB (الأدق أولاً).
+
+    1) الاسم الكامل مع السنة.
+    2) الاسم الكامل بدون السنة (سنة خاطئة أو عمل غير مفهرس بالسنة).
+    3) الاسم بعد إسقاط أول كلمة ثم أول كلمتين — فقد يبقى اسم موقع في
+       بداية الاسم (مثل «Cima4u Movie Title») فيُبحث ببقية الكلمات.
+    """
+    queries: list[str] = []
+
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", (value or "")).strip()
+        if value and value not in queries:
+            queries.append(value)
+
+    title = (parsed.title or "").strip()
+    if not title:
+        return queries
+
+    add(parsed.searchable)
+    if parsed.year:
+        add(title)
+
+    words = title.split()
+    for drop in (1, 2):
+        if len(words) <= drop:
+            break
+        candidate = " ".join(words[drop:])
+        if len(candidate) < MIN_FALLBACK_QUERY_LEN:
+            continue
+        add(candidate)
+        if parsed.year:
+            add(f"{candidate} ({parsed.year})")
+
+    return queries
+
+
+async def _tmdb_search(
+    tmdb: Any,
+    query: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """بحث آمن في TMDB (لا يرمي استثناءات إلى الخارج)."""
+    try:
+        results = await tmdb.search(query, limit=limit)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل البحث في TMDB أثناء فهرسة الأرشيف: %s", exc)
+        return []
+    return list(results or [])
+
+
+async def lookup_tmdb_media(
+    tmdb: Any,
+    parsed: ParsedName,
+) -> dict[str, Any] | None:
     """
     البحث عن العمل في TMDB وجلب تفاصيله الكاملة.
 
-    تُعتمد أول نتيجة (وهي مرتّبة بالشهرة) ثم تُجلب تفاصيلها بالإنجليزية.
+    تُجرَّب استعلامات البحث بالترتيب (الاسم الكامل ← بدون السنة ←
+    بالكلمات الأخيرة من الاسم) حتى يُطابَق الفيلم تلقائياً حتى لو بقي
+    اسم موقع في بداية الاسم. تُعتمد أول نتيجة (مرتّبة بالشهرة) ثم
+    تُجلب تفاصيلها بالإنجليزية.
     """
-    if tmdb is None:
+    if tmdb is None or not parsed.title:
         return None
 
-    try:
-        results = await tmdb.search(parsed.searchable, limit=5)
-    except Exception as exc:  # pragma: no cover - خدمة خارجية
-        logger.error("فشل البحث في TMDB أثناء فهرسة الأرشيف: %s", exc)
-        return None
-
-    if not results and parsed.year:
-        # البحث بالسنة لم يُرجع نتيجة (سنة خاطئة أو عمل غير مفهرس بالسنة)
-        # ← إعادة البحث بالاسم وحده بدون السنة قبل اعتبار المسودة غير مطابقة.
-        try:
-            results = await tmdb.search(parsed.title, limit=5)
-        except Exception as exc:  # pragma: no cover - خدمة خارجية
-            logger.error("فشل البحث في TMDB بدون السنة أثناء فهرسة الأرشيف: %s", exc)
-            results = []
+    results: list[dict[str, Any]] = []
+    for query in search_queries(parsed):
+        results = await _tmdb_search(tmdb, query)
         if results:
-            logger.info(
-                "تم مطابقة «%s» بالبحث بالاسم بدون السنة", parsed.title
-            )
+            logger.info("تمت مطابقة «%s» بالبحث عن: %s", parsed.title, query)
+            break
 
     if not results:
         logger.info("لا توجد نتيجة في TMDB لـ: %s", parsed.searchable)

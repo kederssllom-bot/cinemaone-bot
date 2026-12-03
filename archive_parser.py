@@ -147,6 +147,8 @@ JUNK_WORDS: tuple[str, ...] = (
     # الجودة
     "2160p", "1440p", "1080p", "1080i", "720p", "576p", "480p", "360p", "240p",
     "4k", "8k", "uhd", "fhd", "hd", "hdr", "hdr10", "dolbyvision",
+    # رموز جودة إضافية شائعة في أسماء ملفات المواقع العربية
+    "hdts", "hdtc", "ts", "tc", "cam", "dvdscr",
     # المصدر
     "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "remux", "webrip",
     "web-dl", "webdl", "web", "hdtv", "dvdrip", "dvd", "dvd5", "dvd9",
@@ -162,7 +164,7 @@ JUNK_WORDS: tuple[str, ...] = (
     "internal", "limited", "complete", "torrent", "yify", "rarbg",
     "retail", "unrated", "imax", "extended", "remastered",
     # لغات الترجمة الشائعة في أسماء الملفات
-    "arabic", "ara", "dub", "sub", "tam", "hindi",
+    "arabic", "ara", "dub", "sub", "tam", "hindi", "translated",
 )
 
 # وسوم اللغة التي تُحذف من داخل الأقواس فقط
@@ -175,6 +177,32 @@ LANG_TAG_RE = re.compile(
 JUNK_RE = re.compile(
     r"(?i)(?<![a-z0-9])(?:" + "|".join(re.escape(word) for word in JUNK_WORDS) + r")(?![a-z0-9])"
 )
+
+# ---------------------------------------------------------------------------
+# أسماء مواقع الأفلام العربية وامتداداتها
+# ---------------------------------------------------------------------------
+# هذه الكلمات تُحذف من أي موضع في الاسم (بما في ذلك أوله) دون أن
+# يُقطع الاسم عندها — بخلاف رموز الجودة التي يُقطع الاسم عند أول ظهور.
+SITE_WORDS: tuple[str, ...] = (
+    # مواقع
+    "egybest", "arabseed", "tuktukcinema", "cimaclub", "mycima", "wecima",
+    "faselhd", "akwam", "akoam", "shahid4u", "cima4u", "movizland",
+    "topcinema", "cimanow",
+    # امتدادات المواقع
+    "net", "com", "org", "video", "movie", "film",
+)
+
+# نمط مطابقة أسماء المواقع وامتداداتها (غير حساس لحالة الأحرف).
+# صيغة الجمع مسموحة أيضاً (Movies / Videos / Films).
+SITE_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(word) for word in SITE_WORDS)
+    + r")(?:s)?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+# أي حرف أو رقم (للتأكد من وجود اسم قبل قطع رموز الجودة)
+WORD_CHAR_RE = re.compile(r"[0-9A-Za-z\u0600-\u06FF]")
 
 # أنماط الصوت (5.1 / 7.1) — تُحذف كوحدات كاملة
 AUDIO_CHANNEL_RE = re.compile(r"(?i)(?<![a-z0-9])[257]\.[01](?![0-9])")
@@ -332,6 +360,37 @@ def _clean_title(text: str) -> str:
     return EDGE_JUNK_RE.sub("", cleaned).strip()
 
 
+def _dedupe_repeated_title(text: str) -> str:
+    """
+    إزالة تكرار الاسم داخل النص (مثل «Extraction 1 Extraction» ← «Extraction»).
+
+    يُبحث عن كلمة أو مجموعة كلمات مكرّرة يفصل بينها رقم (أو تكون ملاصقة)،
+    ثم يُحتفظ بالتكرار الأول وتُحذف الفاصل والتكرار الثاني.
+    """
+    words = text.split()
+    if len(words) < 2:
+        return text
+
+    for size in range(min(4, len(words) // 2), 0, -1):
+        for start in range(len(words) - size * 2 + 1):
+            block = words[start : start + size]
+            rest = words[start + size :]
+            for offset in range(len(rest) - size + 1):
+                if rest[offset : offset + size] != block:
+                    continue
+                gap = rest[:offset]
+                if gap:
+                    # الفاصل يجب أن يكون رقماً (مثل «Extraction 1 Extraction»)
+                    if not all(word.isdigit() for word in gap):
+                        continue
+                elif len(words) != size * 2:
+                    # تكرار ملاصق: يُقبل فقط إذا كان النص كله تكراراً
+                    continue
+                return " ".join(words[: start + size] + rest[offset + size :])
+
+    return text
+
+
 # ---------------------------------------------------------------------------
 # تنظيف الكابشن
 # ---------------------------------------------------------------------------
@@ -387,6 +446,8 @@ def _title_from_line(line: str) -> str:
     """
     text = _strip_identifiers(line)
     text = _remove_emoji(text)
+    # أسماء المواقع تُحذف قبل القطع حتى لا يكون هو الاسم المستخرج
+    text = SITE_RE.sub(" ", text)
 
     cut = _first_cut_index(text)
     head = text[:cut].strip() if cut is not None else text.strip()
@@ -425,16 +486,20 @@ def _build_parsed(text: str, quality: str) -> ParsedName:
     # 4) تفكيك الأقواس
     text = _unwrap_brackets(text)
 
-    # 5) القطع عند أول رمز جودة/مصدر (يتخلص من اسم مجموعة الإصدار)
+    # 5) حذف أسماء المواقع وامتداداتها (لا تقطع الاسم عندها)
+    text = SITE_RE.sub(" ", text)
+
+    # 6) القطع عند أول رمز جودة/مصدر (يتخلص من اسم مجموعة الإصدار)
+    #    — لا يُقطع إن لم يسبق الرمزَ اسمٌ فعلي، وإلا ضاع اسم العمل
     junk_match = JUNK_RE.search(text)
-    if junk_match:
+    if junk_match is not None and WORD_CHAR_RE.search(text[: junk_match.start()]):
         text = text[: junk_match.start()]
 
-    # 6) حذف ما تبقّى من الرموز
+    # 7) حذف ما تبقّى من الرموز
     text = JUNK_RE.sub(" ", text)
 
-    # 7) تنظيف الاسم
-    title = _clean_title(text)
+    # 8) تنظيف الاسم وإزالة تكراره (مثل «Extraction 1 Extraction»)
+    title = _dedupe_repeated_title(_clean_title(text))
     if not title:
         return ParsedName(
             year=year, quality=quality, season=season, episode=episode
