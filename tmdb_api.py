@@ -3,20 +3,27 @@ tmdb_api.py — طبقة التكامل مع قاعدة بيانات TMDB (Exter
 =========================================================================
 مسؤوليات الوحدة:
 
-    * البحث الذكي بالاسم العربي أو الإنجليزي.
+    * البحث الذكي بالاسم العربي أو الإنجليزي، مع تنظيف تلقائي للمُدخل من
+      الأقواس والسنوات (مثال: "Interstellar (2014)" ← الاسم "Interstellar"
+      والسنة 2014).
     * البحث برقم TMDB أو معرّف IMDb (tt0111161) أو رابط IMDb كامل.
-    * إرجاع أقرب النتائج مرتّبة ليختار الأدمن النتيجة الصحيحة.
+    * إرجاع أقرب النتائج مرتّبة تنازلياً حسب الشهرة (popularity) ليختار
+      الأدمن العمل الشهير أول نتيجة دائماً.
     * جلب التفاصيل الكاملة: البوستر، القصة بالعربية، التقييم، التصنيفات،
       عدد المواسم والحلقات، المدة، وصور الخلفية.
 
-لا تحتفظ هذه الوحدة بحالة تيليجرام؛ تُعيد قاموسات بايثون عادية فقط.
+قاعدة اللغة المعتمدة (مهمّة):
+    * الاسم الإنجليزي (title للفيلم / name للمسلسل) والبوستر يُؤخذان دائماً
+      من الاستجابة الإنجليزية (en-US) — فيظهر "Interstellar" بدل "بين النجوم"
+      ويظهر البوستر الرسمي بالاسم الإنجليزي.
+    * القصة (overview) والتصنيفات (genres) تُؤخذ من الاستجابة العربية (ar-SA).
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Iterable
+from typing import Any
 
 import aiohttp
 
@@ -27,6 +34,45 @@ IMDB_ID_RE = re.compile(r"(tt\d{6,9})", re.IGNORECASE)
 IMDB_URL_RE = re.compile(r"imdb\.com/title/(tt\d{6,9})", re.IGNORECASE)
 TMDB_ID_RE = re.compile(r"^[0-9]{1,9}$")
 TMDB_URL_RE = re.compile(r"themoviedb\.org/(movie|tv)/([0-9]+)", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# أنماط تنظيف نص البحث
+# ---------------------------------------------------------------------------
+# سنة الإنتاج داخل النص: 1900–2099 (لا تُلتقط أرقام أطول)
+YEAR_RE = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+# أقواس مغلقة تحوي أي محتوى: (2014) أو [2014] أو {2014}
+BRACKETS_RE = re.compile(r"[\(\[\{][^\(\)\[\]\{\}]*[\)\]\}]")
+# أقواس مفردة
+SINGLE_BRACKETS_RE = re.compile(r"[\(\)\[\]\{\}]")
+# دقّة الصورة — تُحذف من اسم العمل (Interstellar 1080p ← Interstellar)
+QUALITY_RE = re.compile(
+    r"(?i)(?<!\w)(?:2160p|1080p|720p|480p|360p|uhd|fhd|hq|4k|2k|hd)(?!\w)"
+)
+# محارف زائدة تُزال من طرف الاسم المُنظَّف
+EDGE_JUNK_RE = re.compile(r"^[\s\-–—:;,.|/]+|[\s\-–—:;,.|/]+$")
+
+# ---------------------------------------------------------------------------
+# اللغات
+# ---------------------------------------------------------------------------
+EN_LANGUAGE = "en-US"   # الاسم الرسمي + البوستر
+AR_LANGUAGE = "ar-SA"   # القصة + التصنيفات
+
+LANGUAGE_ALIASES: dict[str, str] = {
+    "ar": AR_LANGUAGE,
+    "ar-sa": AR_LANGUAGE,
+    "ar_sa": AR_LANGUAGE,
+    "en": EN_LANGUAGE,
+    "en-us": EN_LANGUAGE,
+    "en_us": EN_LANGUAGE,
+}
+
+
+def resolve_language(value: str | None, default: str) -> str:
+    """توحيد رمز اللغة: "ar" ← "ar-SA"، و"en" ← "en-US"."""
+    text = (value or "").strip()
+    if not text:
+        return default
+    return LANGUAGE_ALIASES.get(text.lower(), text)
 
 
 class TMDBError(Exception):
@@ -39,9 +85,9 @@ class TMDBClient:
 
     الاستخدام:
 
-        client = TMDBClient(api_key="xxx", language="ar")
-        results = await client.search("الجزيرة")
-        details = await client.get_details("tv", 1234)
+        client = TMDBClient(api_key="xxx", language="ar", fallback_language="en")
+        results = await client.search("Interstellar (2014)")
+        details = await client.get_details("movie", 157336)
     """
 
     BASE_URL = "https://api.themoviedb.org/3"
@@ -49,14 +95,19 @@ class TMDBClient:
     def __init__(
         self,
         api_key: str,
-        language: str = "ar",
-        fallback_language: str = "en",
+        language: str = AR_LANGUAGE,
+        fallback_language: str = EN_LANGUAGE,
         image_base: str = "https://image.tmdb.org/t/p",
         timeout: int = 20,
     ) -> None:
         self.api_key = api_key
-        self.language = language
-        self.fallback_language = fallback_language
+        # اللغة العربية: القصة والتصنيفات
+        self.ar_language = resolve_language(language, AR_LANGUAGE)
+        # اللغة الإنجليزية: الاسم الرسمي والبوستر
+        self.en_language = resolve_language(fallback_language, EN_LANGUAGE)
+        # أسماء قديمة kept للتوافق مع الكود السابق
+        self.language = self.ar_language
+        self.fallback_language = self.en_language
         self.image_base = image_base.rstrip("/")
         self.timeout = timeout
         self._session: aiohttp.ClientSession | None = None
@@ -113,6 +164,34 @@ class TMDBClient:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return None
 
+    async def _request_en(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        images: bool = False,
+    ) -> dict[str, Any] | list[Any] | None:
+        """
+        طلب بالإنجليزية (en-US).
+
+        عند images=True يُمرَّر include_image_language="en,null" فتُختار
+        البوستر بالاسم الإنجليزي (أو الأصلي إن لم يوجد بوستر إنجليزي).
+        """
+        query: dict[str, Any] = dict(params or {})
+        query["language"] = self.en_language
+        if images:
+            query["include_image_language"] = "en,null"
+        return await self._request(path, query)
+
+    async def _request_ar(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | list[Any] | None:
+        """طلب بالعربية (ar-SA) — مصدر القصة والتصنيفات."""
+        query: dict[str, Any] = dict(params or {})
+        query["language"] = self.ar_language
+        return await self._request(path, query)
+
     # ------------------------------------------------------------------
     # أدوات مساعدة
     # ------------------------------------------------------------------
@@ -142,6 +221,53 @@ class TMDBClient:
 
         return {"kind": "text", "value": text}
 
+    @staticmethod
+    def clean_query(raw: str) -> tuple[str, int | None]:
+        """
+        تنظيف نص البحث من الأقواس والسنوات تلقائياً.
+
+        أمثلة:
+            "Interstellar (2014)"     ← ("Interstellar", 2014)
+            "Interstellar 2014"       ← ("Interstellar", 2014)
+            "Interstellar (2014) 1080p" ← ("Interstellar", 2014)
+            "2001: A Space Odyssey"   ← ("2001: A Space Odyssey", None)
+
+        تعيد (الاسم المُنظَّف، السنة أو None).
+        """
+        text = (raw or "").strip()
+        if not text:
+            return "", None
+
+        # رقم مجرّد = معرّف TMDB وليس سنة
+        if text.isdigit():
+            return text, None
+
+        year: int | None = None
+        year_span: tuple[int, int] | None = None
+        for match in YEAR_RE.finditer(text):
+            before = text[match.start() - 1] if match.start() > 0 else ""
+            after = text[match.end()] if match.end() < len(text) else ""
+            # "2001: A Space Odyssey" — الرقم جزء من الاسم وليس سنة
+            if before.isalnum() or after.isalnum() or after == ":":
+                continue
+            year = int(match.group(1))
+            year_span = match.span()
+            break
+
+        if year_span:
+            text = text[: year_span[0]] + " " + text[year_span[1] :]
+
+        # حذف الأقواس ومحتوياتها ثم الدقّة
+        text = BRACKETS_RE.sub(" ", text)
+        text = SINGLE_BRACKETS_RE.sub(" ", text)
+        text = QUALITY_RE.sub(" ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        text = EDGE_JUNK_RE.sub("", text).strip()
+
+        if not text:
+            return "", None
+        return text, year
+
     def poster_url(self, path: str | None, size: str = "w500") -> str | None:
         """رابط بوستر عالي الجودة."""
         if not path:
@@ -155,11 +281,11 @@ class TMDBClient:
         return f"{self.image_base}/{size}{path}"
 
     async def _genres_map(self, media_type: str) -> dict[int, str]:
-        """خريطة معرّف التصنيف -> اسم التصنيف (مع تخزين مؤقت)."""
+        """خريطة معرّف التصنيف -> اسم التصنيف بالعربية (مع تخزين مؤقت)."""
         cached = self._genre_cache.get(media_type)
         if cached:
             return cached
-        data = await self._request(f"/genre/{media_type}/list", {"language": self.fallback_language})
+        data = await self._request(f"/genre/{media_type}/list", {"language": self.ar_language})
         mapping: dict[int, str] = {}
         if isinstance(data, dict):
             for item in data.get("genres", []):
@@ -184,21 +310,39 @@ class TMDBClient:
         data: dict[str, Any],
         media_type: str,
         genres: dict[int, str] | None = None,
+        arabic: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """توحيد شكل بيانات العمل بغض النظر عن نوعه (فيلم/مسلسل)."""
-        title = data.get("title") or data.get("name") or data.get("original_title") or ""
+        """
+        توحيد شكل بيانات العمل بغض النظر عن نوعه (فيلم/مسلسل).
+
+        data   — الاستجابة الإنجليزية (en-US): مصدر الاسم والبوستر.
+        arabic — الاستجابة العربية (ar-SA): مصدر القصة والتصنيفات.
+        """
+        # الاسم الإنجليزي دائماً: title للفيلم وname للمسلسل
+        title = (
+            data.get("title")
+            or data.get("name")
+            or data.get("original_title")
+            or data.get("original_name")
+            or ""
+        )
         original = data.get("original_title") or data.get("original_name") or ""
         genres_map = genres or {}
+
+        title_ar = ""
+        overview = ""
         genre_names: list[str] = []
-        for genre in data.get("genres", []) or []:
-            if isinstance(genre, dict):
-                name = genre.get("name")
-                if name:
-                    genre_names.append(name)
-            elif isinstance(genre, int):
-                name = genres_map.get(genre)
-                if name:
-                    genre_names.append(name)
+
+        if arabic:
+            title_ar = arabic.get("title") or arabic.get("name") or ""
+            overview = arabic.get("overview") or ""
+            genre_names = self._genre_names(arabic.get("genres"), genres_map)
+
+        if not overview:
+            overview = data.get("overview") or ""
+
+        if not genre_names:
+            genre_names = self._genre_names(data.get("genres"), genres_map)
 
         runtime = data.get("runtime")
         if runtime is None:
@@ -208,11 +352,14 @@ class TMDBClient:
         return {
             "media_type": media_type,
             "tmdb_id": int(data.get("id") or 0),
-            "title": title,
+            "title": title,                                  # الاسم الإنجليزي
+            "title_en": title,
+            "title_ar": title_ar or original or title,
             "original_title": original,
             "year": self._extract_year(data),
-            "overview": data.get("overview") or "",
-            "poster_path": data.get("poster_path"),
+            "overview": overview,                            # القصة بالعربية
+            "overview_en": data.get("overview") or "",
+            "poster_path": data.get("poster_path"),          # البوستر الإنجليزي
             "backdrop_path": data.get("backdrop_path"),
             "rating": round(float(data.get("vote_average") or 0), 2),
             "vote_count": int(data.get("vote_count") or 0),
@@ -224,72 +371,189 @@ class TMDBClient:
             "popularity": float(data.get("popularity") or 0),
         }
 
+    @staticmethod
+    def _genre_names(
+        raw_genres: Any,
+        genres_map: dict[int, str],
+    ) -> list[str]:
+        """أسماء التصنيفات من استجابة TMDB (مصفوفة كائنات أو معرّفات)."""
+        names: list[str] = []
+        for genre in raw_genres or []:
+            if isinstance(genre, dict):
+                name = genre.get("name")
+                if name:
+                    names.append(name)
+            elif isinstance(genre, int):
+                name = genres_map.get(genre)
+                if name:
+                    names.append(name)
+        return names
+
     # ------------------------------------------------------------------
     # البحث
     # ------------------------------------------------------------------
+    async def _search_multi(
+        self,
+        title: str,
+        language: str,
+        year: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """طلب بحث موحّد في TMDB وإرجاع عناصر الأفلام والمسلسلات فقط."""
+        params: dict[str, Any] = {
+            "query": title,
+            "language": language,
+            "include_adult": "false",
+            "page": 1,
+        }
+        if year:
+            params["year"] = year
+
+        data = await self._request("/search/multi", params)
+        if not isinstance(data, dict):
+            return []
+        return [
+            item
+            for item in data.get("results", []) or []
+            if isinstance(item, dict) and item.get("media_type") in ("movie", "tv")
+        ]
+
     async def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         """
         البحث النصي في الأفلام والمسلسلات معاً.
 
-        تُرجع قائمة لا تتجاوز حدّ limit عنصراً، وكل عنصر بالشكل:
-        {"media_type", "tmdb_id", "title", "year", "rating", "poster_path",
-         "overview", "genres", ...}
+        * يُنظَّف النص أولاً (تُحذف الأقواس والسنوات وتُستخرج السنة).
+        * البحث الأساسي بالإنجليزية (en-US) → الاسم والبوستر إنجليزيان.
+        * القصة والتصنيفات تُؤخذ من الاستجابة العربية (ar-SA).
+        * الترتيب تنازلي حسب الشهرة (popularity) → العمل الشهير أولاً.
 
-        ملاحظة: البحث ينفَّذ بلغتين (العربية ثم الإنجليزية) وتُدمج النتائج
-        لأن بعض الأعمال لا تملك ترجمة عربية في TMDB.
+        تُرجع قائمة لا تتجاوز حدّ limit عنصراً، وكل عنصر بالشكل:
+        {"media_type", "tmdb_id", "title", "title_en", "year", "rating",
+         "poster_path", "overview", "genres", "popularity", ...}
         """
-        if not query.strip():
+        title, year = self.clean_query(query)
+        if not title:
             return []
 
-        collected: dict[tuple[str, int], dict[str, Any]] = {}
+        # 1) البحث الإنجليزي — مصدر الاسم والبوستر
+        english_items = await self._search_multi(title, self.en_language, year)
+        if not english_items and year:
+            # السنة المُدخلة قد لا تطابق تاريخ TMDB ← إعادة البحث بدونها
+            english_items = await self._search_multi(title, self.en_language, None)
+        if not english_items:
+            # المُدخل بالعربية ← بحث احتياطي ثم جلب التفاصيل بالإنجليزية
+            return await self._search_arabic_fallback(title, year, limit)
 
-        for language in (self.language, self.fallback_language):
-            data = await self._request(
-                "/search/multi",
-                {"query": query, "language": language, "include_adult": "false"},
+        # 2) القصة والتصنيفات بالعربية
+        arabic_items = await self._search_multi(title, self.ar_language, year)
+        if not arabic_items and year:
+            arabic_items = await self._search_multi(title, self.ar_language, None)
+        arabic_map: dict[tuple[str, int], dict[str, Any]] = {}
+        for item in arabic_items:
+            key = (str(item.get("media_type")), int(item.get("id") or 0))
+            arabic_map[key] = item
+
+        results: list[dict[str, Any]] = []
+        for item in english_items:
+            media_type = str(item.get("media_type"))
+            key = (media_type, int(item.get("id") or 0))
+            genres = await self._genres_map(media_type)
+            results.append(
+                self._normalize(item, media_type, genres, arabic_map.get(key))
             )
-            if not isinstance(data, dict):
-                continue
-            for item in data.get("results", []):
-                media_type = item.get("media_type")
-                if media_type not in ("movie", "tv"):
-                    continue
-                key = (media_type, int(item.get("id") or 0))
-                if key in collected:
-                    continue
-                genres = await self._genres_map(media_type)
-                collected[key] = self._normalize(item, media_type, genres)
-            if len(collected) >= limit:
-                break
 
-        results = list(collected.values())
+        return self._sort_by_popularity(results, year)[:limit]
 
-        # ترتيب: التطابق في الاسم أولاً، ثم الأحدث، ثم الأعلى تقييماً.
-        query_norm = query.strip().lower()
+    async def _search_arabic_fallback(
+        self,
+        title: str,
+        year: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """
+        بحث احتياطي بالعربية عندما لا يعيد البحث الإنجليزي أي نتيجة.
 
-        def sort_key(item: dict[str, Any]) -> tuple[int, float, float]:
-            title = (item.get("title") or "").lower()
-            original = (item.get("original_title") or "").lower()
-            exact = 0 if (query_norm and (query_norm in title or query_norm in original)) else 1
-            year = float(item.get("year") or 0)
-            return (exact, -year, -float(item.get("rating") or 0))
+        النتائج تُحوَّل إلى تفاصيل إنجليزية (اسم + بوستر) حتى لا يظهر
+        للمستخدم اسم مترجم، وتُرتَّب حسب الشهرة.
+        """
+        items = await self._search_multi(title, self.ar_language, year)
+        if not items and year:
+            items = await self._search_multi(title, self.ar_language, None)
+        if not items:
+            return []
 
-        results.sort(key=sort_key)
-        return results[:limit]
+        items.sort(key=lambda item: -float(item.get("popularity") or 0))
+        chosen = items[: max(limit, 3)]
+
+        details = await asyncio.gather(
+            *(
+                self.get_details(str(item.get("media_type")), int(item.get("id") or 0))
+                for item in chosen
+            ),
+            return_exceptions=True,
+        )
+
+        results = [
+            detail
+            for detail in details
+            if isinstance(detail, dict) and detail
+        ]
+        return self._sort_by_popularity(results, year)[:limit]
+
+    @staticmethod
+    def _sort_by_popularity(
+        results: list[dict[str, Any]],
+        year: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        ترتيب النتائج تنازلياً حسب الشهرة (popularity).
+
+        عند وجود سنة مستخرجة من المُدخل تُقدَّم النتيجة المطابقة لتلك
+        السنة أولاً (ثم الشهرة داخل كل مجموعة).
+        """
+
+        def sort_key(item: dict[str, Any]) -> tuple[int, float]:
+            if year:
+                match = 0 if item.get("year") == year else 1
+            else:
+                match = 0
+            return match, -float(item.get("popularity") or 0)
+
+        return sorted(results, key=sort_key)
 
     async def find_by_imdb(self, imdb_id: str) -> list[dict[str, Any]]:
-        """البحث بمعرّف IMDb وإرجاع كل النتائج المطابقة."""
-        data = await self._request(
+        """البحث بمعرّف IMDb وإرجاع كل النتائج المطابقة (أسماء إنجليزية)."""
+        english = await self._request_en(
             f"/find/{imdb_id}",
-            {"external_source": "imdb_id", "language": self.language},
+            {"external_source": "imdb_id"},
         )
+        if not isinstance(english, dict):
+            return []
+
+        arabic = await self._request_ar(
+            f"/find/{imdb_id}",
+            {"external_source": "imdb_id"},
+        )
+
         results: list[dict[str, Any]] = []
-        if not isinstance(data, dict):
-            return results
         for media_type in ("movie", "tv"):
             genres = await self._genres_map(media_type)
-            for item in data.get(f"{media_type}_results", []) or []:
-                results.append(self._normalize(item, media_type, genres))
+            arabic_items: dict[int, dict[str, Any]] = {}
+            if isinstance(arabic, dict):
+                for item in arabic.get(f"{media_type}_results", []) or []:
+                    if isinstance(item, dict):
+                        arabic_items[int(item.get("id") or 0)] = item
+
+            for item in english.get(f"{media_type}_results", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                results.append(
+                    self._normalize(
+                        item,
+                        media_type,
+                        genres,
+                        arabic_items.get(int(item.get("id") or 0)),
+                    )
+                )
         return results
 
     async def get_by_tmdb_id(
@@ -301,13 +565,25 @@ class TMDBClient:
         """
         candidates = [media_type] if media_type else ["movie", "tv"]
         for candidate in candidates:
-            data = await self._request(
+            english = await self._request_en(
                 f"/{candidate}/{tmdb_id}",
-                {"language": self.language, "append_to_response": "external_ids"},
+                {"append_to_response": "external_ids"},
+                images=True,
             )
-            if isinstance(data, dict) and data.get("id"):
-                genres = await self._genres_map(candidate)
-                return self._normalize(data, candidate, genres)
+            if not isinstance(english, dict) or not english.get("id"):
+                continue
+
+            arabic = await self._request_ar(
+                f"/{candidate}/{tmdb_id}",
+                {"append_to_response": "external_ids"},
+            )
+            genres = await self._genres_map(candidate)
+            return self._normalize(
+                english,
+                candidate,
+                genres,
+                arabic if isinstance(arabic, dict) else None,
+            )
         return None
 
     # ------------------------------------------------------------------
@@ -317,40 +593,37 @@ class TMDBClient:
         """
         جلب التفاصيل الكاملة للعمل.
 
-        تُجرى طلبان: الأول باللغة المفضّلة (العربية) للحصول على القصة العربية،
-        والثاني بالإنجليزية للحصول على الاسم الإنجليزي، وتُدمج النتيجتان.
+        تُجرى طلبان:
+            1) بالإنجليزية (en-US) → الاسم الإنجليزي والبوستر الرسمي.
+            2) بالعربية (ar-SA)    → القصة والتصنيفات بالعربية.
+        وتُدمج النتيجتان في قاموس واحد.
         """
-        primary = await self._request(
+        english = await self._request_en(
             f"/{media_type}/{tmdb_id}",
-            {"language": self.language, "append_to_response": "external_ids"},
+            {"append_to_response": "external_ids"},
+            images=True,
         )
-        if not isinstance(primary, dict) or not primary.get("id"):
-            primary = await self._request(
+        if not isinstance(english, dict) or not english.get("id"):
+            # إعادة محاولة بدون تصفية الصور (قد يكون الفلتر هو سبب الرفض)
+            english = await self._request_en(
                 f"/{media_type}/{tmdb_id}",
-                {"language": self.fallback_language, "append_to_response": "external_ids"},
+                {"append_to_response": "external_ids"},
             )
-        if not isinstance(primary, dict) or not primary.get("id"):
+        if not isinstance(english, dict) or not english.get("id"):
             return None
 
-        secondary = await self._request(
+        arabic = await self._request_ar(
             f"/{media_type}/{tmdb_id}",
-            {"language": self.fallback_language},
+            {"append_to_response": "external_ids"},
         )
 
         genres = await self._genres_map(media_type)
-        normalized = self._normalize(primary, media_type, genres)
-
-        if isinstance(secondary, dict) and secondary.get("id"):
-            english_title = secondary.get("title") or secondary.get("name") or ""
-            normalized["title_en"] = english_title
-            normalized["overview_en"] = secondary.get("overview") or ""
-            if not normalized.get("overview"):
-                normalized["overview"] = secondary.get("overview") or ""
-
-        if not normalized.get("title_en"):
-            normalized["title_en"] = normalized.get("original_title") or ""
-
-        return normalized
+        return self._normalize(
+            english,
+            media_type,
+            genres,
+            arabic if isinstance(arabic, dict) else None,
+        )
 
     # ------------------------------------------------------------------
     # تشغيل متعدد

@@ -525,8 +525,14 @@ async def cb_admin_pick(
         details = chosen
 
     code = await generate_code(db)
-    title_ar = details.get("title") or details.get("original_title") or "—"
-    title_en = details.get("title_en") or details.get("original_title") or title_ar
+    # الاسم الإنجليزي هو المعتمد دائماً: details["title"] يأتي من استجابة en-US
+    title_en = (
+        details.get("title_en")
+        or details.get("title")
+        or details.get("original_title")
+        or "—"
+    )
+    title_ar = details.get("title_ar") or details.get("original_title") or title_en
 
     movie_id = await db.create_movie(
         code=code,
@@ -557,7 +563,7 @@ async def cb_admin_pick(
     text = tr(
         "admin_movie_details",
         lang,
-        title=title_ar,
+        title=title_en,
         year=details.get("year") or "—",
         type=kind,
         rating=details.get("rating") or 0,
@@ -704,7 +710,7 @@ async def cmd_codes(
     lines = []
     for movie in movies:
         count = await db.count_episodes(movie["id"])
-        title = movie.get("title_ar") or movie.get("title_en") or "—"
+        title = movie.get("title_en") or movie.get("title_ar") or "—"
         lines.append(f"• <code>{movie['code']}</code> — {title} ({count} حلقة)")
 
     await message.answer(
@@ -965,7 +971,7 @@ async def finish_staging(
     await message.answer(
         text=tr("admin_new_episode_notice", lang,
                 count=await db.count_episodes(movie_id),
-                title=movie.get("title_ar")),
+                title=movie.get("title_en") or movie.get("title_ar")),
         parse_mode="HTML",
     )
 

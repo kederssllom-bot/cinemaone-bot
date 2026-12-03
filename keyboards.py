@@ -366,7 +366,7 @@ def catalog_keyboard(
     """صفحة تصفح الأعمال مع أزرار الصفحة التالية/السابقة."""
     buttons = [
         styled_button(
-            f"🎬 {(movie.get('title_ar') or movie.get('title_en') or '')}"
+            f"🎬 {(movie.get('title_en') or movie.get('title_ar') or '')}"
             f" ({movie.get('year') or '—'})",
             callback_data=f"mv:{movie['id']}",
             style=STYLE_PRIMARY,
@@ -389,7 +389,7 @@ def watchlist_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKey
     """أزرار قائمة المستخدم."""
     buttons = [
         styled_button(
-            f"🔖 {(movie.get('title_ar') or movie.get('title_en') or '')}",
+            f"🔖 {(movie.get('title_en') or movie.get('title_ar') or '')}",
             callback_data=f"mv:{movie['id']}",
             style=STYLE_SUCCESS,
         )
@@ -565,7 +565,7 @@ def admin_movies_picker_keyboard(movies: Sequence[dict[str, Any]], lang: str) ->
     """اختيار عمل منشور لإضافة حلقات إليه."""
     buttons = [
         styled_button(
-            f"🎬 {(movie.get('title_ar') or movie.get('title_en') or '')}"
+            f"🎬 {(movie.get('title_en') or movie.get('title_ar') or '')}"
             f" ({movie.get('year') or '—'})",
             callback_data=f"adm:selmovie:{movie['id']}",
             style=STYLE_PRIMARY,

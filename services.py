@@ -57,11 +57,11 @@ def primary_title(movie: dict[str, Any]) -> str:
     """
     العنوان الرئيسي للعمل — الاسم الإنجليزي/الأصلي (اللاتيني).
 
-    يُفضَّل الاسم الأصلي اللاتيني (en-US / original_title) على الترجمة
-    العربية في البحث ومنشور القناة، مع بقاء القصة بالعربية والإنجليزية
-    والتصنيفات كما هي.
+    الاسم المعتمد في كل مكان هو الاسم الإنجليزي (title_en / title القادم من
+    استجابة en-US في TMDB)، ولا يُلجأ للترجمة العربية إلا عند غيابه، مع
+    بقاء القصة بالعربية والإنجليزية والتصنيفات كما هي.
     """
-    for key in ("title_en", "title_ar"):
+    for key in ("title_en", "title", "title_ar", "original_title"):
         value = str(movie.get(key) or "").strip()
         if value:
             return value
