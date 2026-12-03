@@ -18,10 +18,16 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Sequence
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
-from locales import tr
+from locales import reply_text, tr
+from services import primary_title
 
 # ---------------------------------------------------------------------------
 # مُساعد الأزرار الملوّنة
@@ -651,7 +657,11 @@ def admin_custom_buttons_keyboard(
     return build_keyboard(rows)
 
 
-def admin_settings_keyboard(lang: str, shortener_on: bool) -> InlineKeyboardMarkup:
+def admin_settings_keyboard(
+    lang: str,
+    shortener_on: bool,
+    protection_on: bool = False,
+) -> InlineKeyboardMarkup:
     """أزرار إعدادات النظام."""
     return build_keyboard(
         [
@@ -671,12 +681,18 @@ def admin_settings_keyboard(lang: str, shortener_on: bool) -> InlineKeyboardMark
                 )
             ],
             [
+                styled_button(
+                    tr("admin_btn_tgl_protection", lang, state=tr(
+                        "admin_state_on" if protection_on else "admin_state_off", lang)),
+                    callback_data="adm:tgl_protection",
+                    style=STYLE_DANGER if protection_on else STYLE_SUCCESS,
+                )
+            ],
+            [
                 styled_button(tr("btn_back", lang), callback_data="adm:menu"),
             ],
         ]
     )
-
-
 def admin_force_sub_keyboard(
     lang: str,
     extra_channels: Sequence[str],
@@ -924,13 +940,13 @@ def admin_money_keyboard(lang: str, system_on: bool) -> InlineKeyboardMarkup:
             ],
             [
                 styled_button(
-                    tr("admin_btn_set_weekly", lang),
-                    callback_data="adm:money_set:weekly",
+                    tr("admin_btn_set_price_weekly_usd", lang),
+                    callback_data="adm:money_set:weekly_usd",
                     style=STYLE_SUCCESS,
                 ),
                 styled_button(
-                    tr("admin_btn_set_monthly", lang),
-                    callback_data="adm:money_set:monthly",
+                    tr("admin_btn_set_price_monthly_usd", lang),
+                    callback_data="adm:money_set:monthly_usd",
                     style=STYLE_SUCCESS,
                 ),
             ],
@@ -1001,7 +1017,6 @@ def admin_money_keyboard(lang: str, system_on: bool) -> InlineKeyboardMarkup:
             ],
         ]
     )
-
 def admin_payments_keyboard(
     requests: Sequence[dict[str, Any]],
     lang: str,
@@ -1024,6 +1039,60 @@ def admin_payments_keyboard(
             ]
         )
     rows.append([styled_button(tr("btn_back", lang), callback_data="adm:money")])
+    return build_keyboard(rows)
+
+
+# ---------------------------------------------------------------------------
+# الكيبورد السفلي الدائم (ReplyKeyboard)
+# ---------------------------------------------------------------------------
+def main_menu_reply_keyboard(lang: str) -> ReplyKeyboardMarkup:
+    """
+    الكيبورد السفلي الدائم الذي يحمل أزرار القائمة الرئيسية.
+
+    يبقى ظاهراً أسفل الشاشة في كل الأوقات (لا يصعد مع الرسائل)،
+    فيكون في متناول يد المستخدم دائماً.
+    """
+    def btn(action: str) -> KeyboardButton:
+        return KeyboardButton(text=reply_text(action, lang))
+
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [btn("catalog"), btn("series")],
+            [btn("random"), btn("continue")],
+            [btn("search"), btn("vip")],
+            [btn("my_list"), btn("request")],
+            [btn("invite"), btn("profile")],
+            [btn("home"), btn("help"), btn("lang")],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder=tr("reply_placeholder", lang),
+    )
+
+
+def ai_suggestions_keyboard(
+    movies: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    أزرار الأعمال التي اقترحها المساعد الذكي.
+
+    كل زر يفتح بطاقة العمل داخل البوت (وفيها أزرار المشاهدة الثلاثة).
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    for movie in list(movies)[:6]:
+        title = primary_title(movie)
+        year = movie.get("year") or "—"
+        rows.append(
+            [
+                styled_button(
+                    f"🎬 {title} ({year})",
+                    callback_data=f"mv:{movie['id']}",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+    if rows:
+        rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
     return build_keyboard(rows)
 
 

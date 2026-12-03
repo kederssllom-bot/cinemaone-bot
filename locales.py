@@ -33,6 +33,51 @@ CHANNEL_NAME_AR: str = "سينما ون | أفلام ومسلسلات 🎬"
 CHANNEL_NAME_EN: str = "Cinema One | Films & Series 🎬"
 
 # ---------------------------------------------------------------------------
+# أزرار الكيبورد السفلي الدائم (ReplyKeyboard)
+# ---------------------------------------------------------------------------
+# كل زر: الإجراء -> (النص بالعربية، النص بالإنجليزية)
+REPLY_BUTTONS: dict[str, tuple[str, str]] = {
+    "catalog": ("🎬 تصفح الأفلام", "🎬 Browse movies"),
+    "series": ("📺 المسلسلات", "📺 TV series"),
+    "search": ("🔍 البحث", "🔍 Search"),
+    "vip": ("💎 باقات VIP", "💎 VIP plans"),
+    "invite": ("👥 ادعُ أصدقاءك", "👥 Invite friends"),
+    "profile": ("👤 حسابي", "👤 My account"),
+    "home": ("🏠 الرئيسية", "🏠 Home"),
+    "help": ("❓ المساعدة", "❓ Help"),
+    "lang": ("🌐 اللغة", "🌐 Language"),
+}
+
+
+def reply_text(action: str, lang: str = DEFAULT_LANGUAGE) -> str:
+    """نص زر الكيبورد السفلي بحسب الإجراء واللغة."""
+    entry = REPLY_BUTTONS.get(action)
+    if not entry:
+        return ""
+    return entry[0] if normalize_language(lang) == "ar" else entry[1]
+
+def reply_action(text: str, lang: str | None = None) -> str:
+    """
+    الإجراء المقابل لنص زر الكيبورد السفلي (ونص فارغ إن لم يكن زراً).
+
+    عند عدم تحديد اللغة يُقبل أي نص مطابق لأي لغة.
+    """
+    value = (text or "").strip()
+    if not value:
+        return ""
+    code = normalize_language(lang) if lang else None
+    for action, pair in REPLY_BUTTONS.items():
+        if code == "ar" and value == pair[0]:
+            return action
+        if code == "en" and value == pair[1]:
+            return action
+        if code is None and value in pair:
+            return action
+    return ""
+
+
+
+# ---------------------------------------------------------------------------
 # قاموس النصوص
 # ---------------------------------------------------------------------------
 # كل مفتاح يمتلك قاموساً يحتوي على النص العربي والنص الإنجليزي.
@@ -1200,6 +1245,63 @@ TEXT: dict[str, dict[str, str]] = {
     "error_media_only": {
         "ar": "📎 يُرجى إرسال الفيديو أو ملف الوسائط.",
         "en": "📎 Please send a video or a media file.",
+    },
+    # ----------------------------------------------------------------------
+    # الحماية والحذف التلقائي
+    # ----------------------------------------------------------------------
+    "media_forward_note": {
+        "ar": (
+            "📌 ملاحظة: التحويل مسموح حالياً؛ قم بتحويل الفيلم أو الحلقة إلى "
+            "رسائلك المحفوظة (Saved Messages) أو أي محادثة أخرى للاحتفاظ بها "
+            "ومشاهدتها متى شئت 🎬"
+        ),
+        "en": (
+            "📌 Note: forwarding is currently allowed — forward the movie or "
+            "episode to your Saved Messages or any other chat to keep it and "
+            "watch it whenever you like 🎬"
+        ),
+    },
+    "admin_btn_tgl_protection": {
+        "ar": "🔒 الحماية والحذف التلقائي (تشغيل/إيقاف)",
+        "en": "🔒 Protection & auto-delete (on/off)",
+    },
+    "admin_protection_state": {
+        "ar": "🔒 الحماية والحذف التلقائي: {state}",
+        "en": "🔒 Protection & auto-delete: {state}",
+    },
+    "reply_placeholder": {
+        "ar": "اكتب رسالتك أو اختر من الأزرار…",
+        "en": "Type a message or pick a button…",
+    },
+    "premium_price_usd": {
+        "ar": "💵 \u0024{amount}",
+        "en": "💵 \u0024{amount}",
+    },
+    "admin_btn_set_price_weekly_usd": {
+        "ar": "💵 سعر الباقة الأسبوعي بالدولار",
+        "en": "💵 Weekly price (USD)",
+    },
+    "admin_btn_set_price_monthly_usd": {
+        "ar": "💵 سعر الباقة الشهري بالدولار",
+        "en": "💵 Monthly price (USD)",
+    },
+    "admin_btn_set_price_usd": {
+        "ar": "💵 سعر الباقة بالدولار",
+        "en": "💵 Plan price in USD",
+    },
+    "admin_money_prompt_usd": {
+        "ar": (
+            "أرسل السعر بالدولار كرقم واحد "
+            "(مثال: <code>1</code> للأسبوعي أو <code>3</code> للشهري)."
+        ),
+        "en": (
+            "Send the price in USD as a single number "
+            "(e.g. <code>1</code> for the weekly plan or <code>3</code> for monthly)."
+        ),
+    },
+    "ai_suggest_header": {
+        "ar": "🎬 <b>أعمال مقترحة من أرشيف القناة</b>",
+        "en": "🎬 <b>Suggested titles from the channel archive</b>",
     },
     "error_banned": {
         "ar": "🚫 تم تقييد حسابك. يرجى التواصل مع الإدارة.",

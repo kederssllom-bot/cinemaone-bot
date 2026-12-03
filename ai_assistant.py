@@ -41,8 +41,10 @@ GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{mode
 # الترتيب مهم: الأقوى والأكثر استقراراً أولاً.
 # (تم التحقق عملياً من عمل هذه النماذج على واجهة chat/completions)
 DEFAULT_FREE_MODELS: tuple[str, ...] = (
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemini-2.0-flash-exp:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "google/gemma-4-26b-a4b-it:free",
     "baidu/ernie-5.5-flash-preview:free",
     "nvidia/nemotron-3.5-lightning:free",
@@ -106,7 +108,7 @@ class AIAssistant:
             name = (candidate or "").strip()
             if name and name not in ordered:
                 ordered.append(name)
-        self.models: tuple[str, ...] = tuple(ordered) or DEFAULT_FREE_MODELS[:1]
+        self.models: tuple[str, ...] = tuple(ordered) or DEFAULT_FREE_MODELS
 
         self.model: str = self.models[0]
         self.enabled = enabled and bool(self.api_key)
@@ -166,11 +168,41 @@ class AIAssistant:
     # بناء الطلب
     # ------------------------------------------------------------------
     def _system_instruction(self, language: str) -> str:
-        """تعليمات النظام التي تضبط شخصية المساعد وأسلوب إجابته."""
+        """
+        تعليمات النظام التي تضبط شخصية المساعد وأسلوب إجابته.
+
+        تُذكِّره بأن أرشيف القناة هو مصدر الحقيقة، وأن عليه اقتراح
+        أعمال حقيقية مع رموزها، وأن يحافظ على أسلوب سينمائي ودود.
+        """
         language_rule = (
             "أجب بالعربية الفصحى السليمة: بلا عامية، وبلا تكلّف أو مبالغة."
             if language == "ar"
             else "Reply in clear, natural, professional English."
+        )
+        archive_rule = (
+            "قاعدة الأرشيف (مهمّة جداً):\n"
+            "- قائمة الأعمال المرفقة هي مصدر الحقيقة الوحيد. لا تختلق عملاً "
+            "غير موجود فيها إلا إذا طلب المستخدم ذلك صراحةً، وعندها اذكر "
+            "بأن العمل غير متوفر حالياً واذكر أقرب البدائل من القائمة.\n"
+            "- عند اقتراح أي عمل اكتب اسمه الأصلي اللاتيني كما هو في "
+            "القائمة، واذكر بين قوسين رمزه (الحروف والأرقام) ليتمكن "
+            "المتابع من فتحه بضغطة واحدة.\n"
+            "- إن سأل المستخدم عن فيلم بعينه، ابحث عنه في القائمة أولاً "
+            "وقل بوضوح إن كان متوفراً في القناة أم لا."
+            if language == "ar"
+            else "Archive rule (very important):\n"
+            "- The attached list is the only source of truth. Never invent a "
+            "title that is not in it; if the user asks for something else, say "
+            "it is not available now and offer the closest titles from the list.\n"
+            "- Always write the original Latin title and mention its code in "
+            "brackets so the follower can open it in one tap."
+        )
+        context_rule = (
+            "استعن بسجل الحوار السابق المرفق لفهم المتابعة (مثل: «وأي "
+            "عمل آخر؟») تجيب عنها في سياقها الطبيعي."
+            if language == "ar"
+            else "Use the attached conversation history to answer follow-ups "
+            "naturally."
         )
         return f"""{self.channel_context}
 
@@ -178,18 +210,21 @@ class AIAssistant:
 
 شخصيتك:
 - واثق ودافئ وودود، تشرح وتبسّط دون تعالٍ ولا استعراض.
-- خبير بالأفلام والمسلسلات العربية والعالمية: تعرف التصنيفات والمخرجين
-  والممثلين وسنوات الإنتاج، وتذكر الاسم العربي والعالمي للأعمال.
-- واقعي أمين: لا تختلق أعمالاً أو معلومات غير موجودة. إن لم تعرف فالإجابة
-  بوضوح: "غير متوفر لديّ الآن"، مع اقتراح بديل قريب.
+- ناقد سينمائي محترف: تذكر المخرج والممثلين وسنة الإنتاج والنوع.
+- واقعي أمين: لا تختلق أعمالاً أو معلومات غير موجودة.
+- عربي فصيح واضح، وروح سينمائية دافئة في الأسلوب.
+
+{archive_rule}
+
+{context_rule}
 
 مهامك الأربع:
-1) اقتراح أعمال: اقترح عناوين محددة مع سبب مختصر لكل اقتراح، وناسب الذوق
-   (المزاج أو النوع أو الوقت المتاح).
-2) البحث في أرشيف القناة: اعتمد على قائمة الأعمال المنشورة المرفقة، وأجب
-   بالعنوان الموجود فيها مع رمزه ليتمكن المتابع من فتحه مباشرة.
+1) اقتراح أعمال: اقترح عناوين محددة من الأرشيف مع سبب مختصر لكل
+   اقتراح، وناسب الذوق (المزاج أو النوع أو الوقت المتاح).
+2) البحث في أرشيف القناة: اعتمد على قائمة الأعمال المنشورة المرفقة،
+   وأجب بالعنوان الموجود فيها مع رمزه ليتمكن المتابع من فتحه مباشرة.
 3) الإجابة عن أسئلة القناة: محتواها، طريقة المشاهدة، التصاريح والنقاط
-   والإحالات والأزرار.
+   والإحالات وباقات VIP.
 4) الترحيب بالمتابعين الجدد ومساعدتهم خطوة بخطوة داخل البوت.
 
 أسلوب الإجابة:
@@ -200,6 +235,7 @@ class AIAssistant:
 - لا تكرر اسم القناة في كل إجابة.
 
 {language_rule}"""
+
 
     def _build_payload(self, prompt: str, language: str) -> dict[str, Any]:
         """بناء جسم الطلب المرسل إلى Gemini (المسار القديم)."""
@@ -213,12 +249,27 @@ class AIAssistant:
             },
         }
 
-    def build_messages(self, prompt: str, language: str) -> list[dict[str, str]]:
-        """بناء الرسائل(system + user) بصيغة OpenAI."""
-        return [
+    def build_messages(
+        self,
+        prompt: str,
+        language: str,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> list[dict[str, str]]:
+        """
+        بناء الرسائل (system + سجل الحوار + user) بصيغة OpenAI.
+
+        يسمح سجل الحوار بأن يفهم المساعد سياق الكلام المتواصل.
+        """
+        messages: list[dict[str, str]] = [
             {"role": "system", "content": self._system_instruction(language)},
-            {"role": "user", "content": prompt},
         ]
+        for item in list(history or [])[-6:]:
+            role = str(item.get("role") or "").strip().lower()
+            content = str(item.get("content") or "").strip()
+            if role in {"user", "assistant"} and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": prompt})
+        return messages
 
     # ------------------------------------------------------------------
     # الاتصال بالمزوّد
@@ -314,7 +365,12 @@ class AIAssistant:
         answer = "".join(chunks).strip()
         return answer or None
 
-    async def _call(self, prompt: str, language: str) -> str | None:
+    async def _call(
+        self,
+        prompt: str,
+        language: str,
+        history: Sequence[dict[str, str]] | None = None,
+    ) -> str | None:
         """
         تنفيذ الطلب الفعلي وإرجاع نص الإجابة، أو None عند الفشل الكامل.
 
@@ -326,7 +382,7 @@ class AIAssistant:
         if not self.base_url:
             return await self._call_gemini(prompt, language)
 
-        messages = self.build_messages(prompt, language)
+        messages = self.build_messages(prompt, language, history)
         candidates = self._available_models() or list(self.models)
 
         for model in candidates:
@@ -353,25 +409,34 @@ class AIAssistant:
         بناء سياق نصي من الأعمال المنشورة في القناة.
 
         يتيح للمساعد أن يبحث في أرشيف القناة فعلياً ويعيد العناوين
-        المتاحة مع رموزها.
+        المتاحة مع رموزها (تُستخدم لاحقاً لفتح بطاقة العمل مباشرةً).
         """
         items = list(movies)
         if not items:
             return ""
         lines: list[str] = []
         for movie in items:
-            title = movie.get("title_ar") or movie.get("title_en") or "—"
+            title = (
+                movie.get("title_en")
+                or movie.get("title_ar")
+                or movie.get("title")
+                or "—"
+            )
+            title_ar = movie.get("title_ar") or ""
             year = movie.get("year") or "—"
             rating = movie.get("rating") or 0
             genres = "، ".join(movie.get("genres") or []) or "—"
             episodes = movie.get("total_episodes") or 0
             code = movie.get("code") or "—"
+            kind = "مسلسل" if movie.get("media_type") == "tv" else "فيلم"
+            suffix = f" (العنوان العربي: {title_ar})" if title_ar and title_ar != title else ""
             lines.append(
-                f"- {title} ({year}) | الرمز: {code} | التصنيفات: {genres} "
-                f"| التقييم: {rating} | الحلقات: {episodes}"
+                f"- {title}{suffix} ({year}) | النوع: {kind} | الرمز: {code} "
+                f"| التصنيفات: {genres} | التقييم: {rating} | الحلقات: {episodes}"
             )
         return (
-            "الأعمال المنشورة حالياً في أرشيف القناة (العنوان — الرمز):\n"
+            "الأعمال المنشورة حالياً في أرشيف القناة "
+            "(العنوان الأصلي — الرمز — التصنيفات — التقييم):\n"
             + "\n".join(lines)
         )
 
@@ -383,11 +448,13 @@ class AIAssistant:
         question: str,
         language: str = "ar",
         context: str | None = None,
+        history: Sequence[dict[str, str]] | None = None,
     ) -> str | None:
         """
         طرح سؤال على المساعد الذكي وإرجاع الإجابة.
 
         تعيد None إذا كان المفتاح غير مضبوط أو فشل الاتصال بكل النماذج.
+        history = آخر رسائل المحادثة (حتى 6) ليفهم سياق الحوار.
         """
         question = (question or "").strip()
         if not question:
@@ -399,7 +466,7 @@ class AIAssistant:
         parts.append(f"سؤال المتابع:\n{question}")
         prompt = "\n\n".join(parts)
 
-        return await self._call(prompt, language)
+        return await self._call(prompt, language, history=history)
 
     async def classify_request(self, text: str) -> dict[str, Any]:
         """
@@ -470,3 +537,38 @@ class AIAssistant:
             + "\n\nاكتب وصفاً عاماً مختصراً (جملة واحدة) عن طبيعة هذه الأعمال."
         )
         return await self._call(prompt, language)
+
+
+def match_catalog_titles(
+    answer: str,
+    movies: Iterable[dict[str, Any]],
+    *,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """
+    استخراج الأعمال التي ذكرها المساعد الذكي في إجابته.
+
+    تُقارَن العناوين (الأصلية والعربية) مع نص الإجابة، فتُعاد الأعمال
+    المطابقة ليُبنى لها أزرار مشاهدة حقيقية داخل البوت.
+    """
+    text = (answer or "").lower()
+    if not text:
+        return []
+
+    matched: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    for movie in list(movies):
+        movie_id = int(movie.get("id") or 0)
+        if not movie_id or movie_id in seen:
+            continue
+        for key in ("title_en", "title_ar"):
+            value = str(movie.get(key) or "").strip()
+            if len(value) < 3:
+                continue
+            if value.lower() in text:
+                matched.append(movie)
+                seen.add(movie_id)
+                break
+
+    return matched[:limit]

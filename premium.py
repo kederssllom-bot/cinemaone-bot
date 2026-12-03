@@ -36,6 +36,8 @@ SETTING_PRICE_WEEKLY_OLD = "vip_price_weekly_old"
 SETTING_PRICE_WEEKLY_NEW = "vip_price_weekly_new"
 SETTING_PRICE_MONTHLY_OLD = "vip_price_monthly_old"
 SETTING_PRICE_MONTHLY_NEW = "vip_price_monthly_new"
+SETTING_PRICE_WEEKLY_USD = "vip_price_weekly_usd"
+SETTING_PRICE_MONTHLY_USD = "vip_price_monthly_usd"
 
 SETTING_STARS_ENABLED = "stars_enabled"
 SETTING_STARS_WEEKLY = "stars_price_weekly"
@@ -310,12 +312,22 @@ async def get_prices(db: Database, settings: Any) -> dict[str, dict[str, int]]:
         db, SETTING_PRICE_MONTHLY_NEW,
         int(getattr(settings, "vip_price_monthly_new", 300)),
     )
+    weekly_usd = await _setting_int(
+        db, SETTING_PRICE_WEEKLY_USD,
+        int(getattr(settings, "vip_price_weekly_usd", 1)),
+    )
+    monthly_usd = await _setting_int(
+        db, SETTING_PRICE_MONTHLY_USD,
+        int(getattr(settings, "vip_price_monthly_usd", 3)),
+    )
     return {
         PLAN_WEEKLY: {
             "old": weekly_old, "new": weekly_new, "days": PLAN_DAYS[PLAN_WEEKLY],
+            "usd": weekly_usd,
         },
         PLAN_MONTHLY: {
             "old": monthly_old, "new": monthly_new, "days": PLAN_DAYS[PLAN_MONTHLY],
+            "usd": monthly_usd,
         },
     }
 

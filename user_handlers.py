@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from aiogram import F, Router
+from aiogram import BaseFilter, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -41,7 +41,9 @@ from keyboards import (
     home_only_keyboard,
     language_inline_keyboard,
     language_keyboard,
+    ai_suggestions_keyboard,
     main_menu_keyboard,
+    main_menu_reply_keyboard,
     movie_keyboard,
     pass_keyboard,
     admin_payments_keyboard,
@@ -55,7 +57,15 @@ from keyboards import (
     styled_button,
     watchlist_keyboard,
 )
-from locales import channel_name, clean_ai_text, rank_name, rank_next_threshold, tr
+from locales import (
+    channel_name,
+    clean_ai_text,
+    rank_name,
+    rank_next_threshold,
+    reply_action,
+    tr,
+)
+from ai_assistant import match_catalog_titles
 import premium
 from services import (
     build_file_caption,
@@ -66,6 +76,7 @@ from services import (
     format_number,
     notify_admin,
     pick_best_episode,
+    primary_title,
     send_movie_card,
 )
 from subscription import (
@@ -130,7 +141,7 @@ async def show_main_menu(
     user_id: int | None = None,
 ) -> Message:
     """إرسال القائمة الرئيسية (مع ترحيب اختياري)."""
-    keyboard = main_menu_keyboard(lang)
+    keyboard = main_menu_reply_keyboard(lang)
     if welcome:
         text = (
             f"{tr('welcome_title', lang, channel=channel_name(lang))}\n\n"
@@ -333,6 +344,266 @@ async def show_pass_gate(
             reply_markup=keyboard,
         )
     await callback.answer()
+
+
+# ===========================================================================
+# المساعد الذكي بسياق كامل (أرشيف القناة + سجل الحوار)
+# ===========================================================================
+async def ask_assistant(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    ai: Any,
+    lang: str,
+    user_id: int,
+    question: str,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """
+    سؤال المساعد الذكي مع سياق ذكي كامل.
+
+    يجمع:
+        * بحثاً مباشراً في أرشيف القناة عن تطابقات اسم العمل.
+        * قائمة الأعمال المنشورة كاملة (ليقترح منها أعمالاً حقيقية).
+        * آخر 6 رسائل من محادثة المستخدم (لفهم الحوار المتواصل).
+
+    تُعيد (الإجابة أو None، قائمة الأعمال المطابقة لعرض أزرارها).
+    """
+    catalog: list[dict[str, Any]] = []
+    direct: list[dict[str, Any]] = []
+    try:
+        catalog = await db.list_movies(limit=200, published_only=True)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر جلب أرشيف القناة للمساعد: %s", exc)
+    try:
+        direct = await db.search_movies(question, limit=8)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر البحث في أرشيف القناة: %s", exc)
+
+    parts: list[str] = []
+    if direct:
+        parts.append(
+            "نتائج بحث مباشرة في أرشيف القناة:\n"
+            + ai.build_catalog_context(direct)
+        )
+    parts.append(ai.build_catalog_context(catalog))
+    rules = settings.channel_rules or ""
+    if rules:
+        parts.append(rules)
+    context = "\n\n".join(part for part in parts if part)
+
+    history: list[dict[str, Any]] = []
+    try:
+        history = await db.get_chat_history(user_id, limit=6)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر جلب سجل المحادثة: %s", exc)
+
+    try:
+        answer = await ai.ask(
+            question, language=lang, context=context, history=history
+        )
+    except Exception as exc:  # pragma: no cover - شبكة خارجية
+        logger.warning("فشل استدعاء المساعد الذكي: %s", exc)
+        answer = None
+
+    if not answer:
+        return None, []
+
+    matched = match_catalog_titles(answer, catalog)
+    known = {int(movie.get("id") or 0) for movie in matched}
+    for movie in direct:
+        movie_id = int(movie.get("id") or 0)
+        if movie_id and movie_id not in known:
+            matched.append(movie)
+            known.add(movie_id)
+
+    try:
+        await db.add_chat_message(user_id, "user", question)
+        await db.add_chat_message(user_id, "assistant", answer[:1500])
+        await db.trim_chat_history(user_id, keep=30)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر حفظ سجل المحادثة: %s", exc)
+
+    return answer, matched
+
+
+async def send_ai_answer(
+    message: Message,
+    db: Database,
+    settings: Any,
+    ai: Any,
+    lang: str,
+    question: str,
+    *,
+    short: bool = False,
+) -> None:
+    """طلب إجابة من المساعد وعرضها مع أزرار الأعمال المقترحة."""
+    user_id = message.from_user.id
+    answer, matched = await ask_assistant(
+        bot=message.bot,
+        db=db,
+        settings=settings,
+        ai=ai,
+        lang=lang,
+        user_id=user_id,
+        question=question,
+    )
+
+    if not answer:
+        await message.answer(tr("ai_unavailable", lang))
+        return
+
+    key = "ai_answer_short" if short else "ai_answer"
+    await message.answer(
+        text=tr(key, lang, answer=clean_ai_text(answer)),
+        parse_mode="HTML",
+        reply_markup=home_only_keyboard(lang),
+        disable_web_page_preview=True,
+    )
+
+    if matched:
+        await message.answer(
+            text=tr("ai_suggest_header", lang),
+            parse_mode="HTML",
+            reply_markup=ai_suggestions_keyboard(matched, lang),
+        )
+
+
+# ===========================================================================
+# 1) أوامر البداية واختيار اللغة
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# أزرار الكيبورد السفلي الدائم
+# ---------------------------------------------------------------------------
+class ReplyButtonFilter(BaseFilter):
+    """
+    فلتر يلتقط نصوص أزرار الكيبورد السفلي فقط.
+
+    وجود فلتر مخصّص (بدل التقاط كل النصوص) يمنع ابتلاع المحادثة الحرّة
+    مع المساعد الذكي.
+    """
+
+    async def __call__(self, message: Message, *args: Any, **kwargs: Any) -> bool:
+        return bool(reply_action(message.text or ""))
+
+
+class _ReplyCallback:
+    """
+    محاكاة ضغط زر (CallbackQuery) لاستدعاء معالجات الأزرار المضمّنة.
+
+    تتيح إعادة استخدام منطق الأزرار (تصفح، بحث، طلب...) مع أزرار
+    الكيبورد السفلي دون تكرار الشيفرة.
+    """
+
+    def __init__(self, message: Message) -> None:
+        self.message = message
+        self.from_user = message.from_user
+        self.bot = message.bot
+        self.data = ""
+
+    async def answer(self, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+
+async def show_series_catalog(
+    bot: Any,
+    chat_id: int,
+    db: Database,
+    lang: str,
+) -> None:
+    """عرض المسلسلات المنشورة فقط."""
+    movies = await db.list_movies(
+        limit=CATALOG_PAGE_SIZE, offset=0, media_type="tv"
+    )
+    if not movies:
+        await bot.send_message(
+            text=tr("no_movies_in_catalog", lang),
+            reply_markup=home_only_keyboard(lang),
+        )
+        return
+
+    total = await db.count_movies(published_only=True, media_type="tv")
+    total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
+
+    await bot.send_message(
+        text=tr("catalog_header", lang, count=total),
+        parse_mode="HTML",
+        reply_markup=catalog_keyboard(movies, 0, total_pages, lang),
+    )
+
+
+@router.message(ReplyButtonFilter())
+async def on_reply_button(
+    message: Message,
+    state: FSMContext,
+    db: Database,
+    settings: Any,
+    lang: str,
+    bot_username: str | None,
+) -> None:
+    """تنفيذ أزرار الكيبورد السفلي الدائم."""
+    action = reply_action(message.text or "", lang)
+    if not action:
+        return
+
+    fake = _ReplyCallback(message)
+
+    if action == "catalog":
+        await cb_catalog(fake, db=db, lang=lang)
+    elif action == "series":
+        await show_series_catalog(
+            bot=message.bot, chat_id=message.from_user.id, db=db, lang=lang
+        )
+    elif action == "random":
+        await cb_random(fake, db=db, lang=lang)
+    elif action == "continue":
+        await cb_continue(fake, db=db, lang=lang)
+    elif action == "search":
+        await cb_search_prompt(
+            fake, db=db, settings=settings, lang=lang,
+            state=state, bot_username=bot_username,
+        )
+    elif action == "vip":
+        await show_vip_plans(
+            bot=message.bot,
+            chat_id=message.from_user.id,
+            db=db,
+            settings=settings,
+            lang=lang,
+        )
+    elif action == "my_list":
+        await cb_watchlist(fake, db=db, lang=lang)
+    elif action == "request":
+        await cb_request_prompt(
+            fake, db=db, settings=settings, lang=lang, state=state
+        )
+    elif action == "invite":
+        await cb_share(
+            fake, db=db, settings=settings, lang=lang,
+            bot_username=bot_username,
+        )
+    elif action == "profile":
+        await cb_profile(fake, db=db, settings=settings, lang=lang)
+    elif action == "home":
+        await show_main_menu(
+            bot=message.bot, chat_id=message.from_user.id, lang=lang
+        )
+    elif action == "help":
+        await message.answer(
+            text=tr("help_body", lang),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    elif action == "lang":
+        await message.answer(
+            text=tr("choose_language_title", lang),
+            reply_markup=language_inline_keyboard(),
+        )
+
+
+# ===========================================================================
+# 1) أوامر البداية واختيار اللغة
+# ===========================================================================
 
 
 # ===========================================================================
@@ -735,7 +1006,7 @@ async def cb_random(callback: CallbackQuery, db: Database, lang: str) -> None:
         return
 
     await db.register_view(callback.from_user.id, movie["id"], None)
-    title = movie.get("title_ar") or movie.get("title_en")
+    title = primary_title(movie)
     year = movie.get("year") or "—"
     rating = movie.get("rating") or 0
     overview = movie.get("overview") or tr("movie_no_overview", lang)
@@ -824,7 +1095,7 @@ async def cb_continue(callback: CallbackQuery, db: Database, lang: str) -> None:
     text = tr(
         "continue_body",
         lang,
-        title=movie.get("title_ar") or movie.get("title_en"),
+        title=primary_title(movie),
         episode=f"{season}.{episode_number}",
     )
     await callback.message.answer(
@@ -1343,7 +1614,7 @@ async def cb_watchlist_toggle(callback: CallbackQuery, db: Database, lang: str) 
         return
 
     added = await db.toggle_watchlist(callback.from_user.id, movie_id)
-    title = movie.get("title_ar") or movie.get("title_en") or ""
+    title = primary_title(movie)
     key = "list_added" if added else "list_removed"
     await callback.answer(tr(key, lang, title=title), show_alert=False)
 
@@ -1539,24 +1810,16 @@ async def on_ai_question(
 
     await message.answer(tr("ai_thinking", lang))
 
-    context = settings.channel_rules or ""
-    try:
-        answer = await ai.ask(question, language=lang, context=context)
-    except Exception as exc:  # pragma: no cover - شبكة خارجية
-        logger.warning("فشل استدعاء المساعد الذكي: %s", exc)
-        answer = None
+    await send_ai_answer(
+        message,
+        db=db,
+        settings=settings,
+        ai=ai,
+        lang=lang,
+        question=question,
+    )
 
     await state.clear()
-    if not answer:
-        await message.answer(tr("ai_unavailable", lang))
-        return
-
-    await message.answer(
-        text=tr("ai_answer", lang, answer=clean_ai_text(answer)),
-        parse_mode="HTML",
-        reply_markup=home_only_keyboard(lang),
-        disable_web_page_preview=True,
-    )
 
 
 @router.callback_query(F.data == "menu:search")
@@ -1605,7 +1868,7 @@ async def on_search_text(
 
     buttons = [
         styled_button(
-            f"🎬 {movie.get('title_ar') or movie.get('title_en')} "
+            f"🎬 {primary_title(movie)} "
             f"({movie.get('year') or '—'})",
             callback_data=f"mv:{movie['id']}",
             style="primary",
@@ -1984,7 +2247,7 @@ async def show_vip_plans(
         info = prices[plan]
         lines.append(
             f"• <b>{tr(key, lang, days=info['days'])}</b> — "
-            f"{tr('premium_price_line', lang, old=info['old'], new=info['new'])}"
+            f"{tr('premium_price_usd', lang, amount=info['usd'])}"
         )
 
     await bot.send_message(
@@ -2110,12 +2373,7 @@ async def cb_vip_plan(
                 amount=methods_cfg[method].get(plan, 0),
             )
         else:
-            detail = tr(
-                "premium_price_line",
-                lang,
-                old=info["old"],
-                new=info["new"],
-            )
+            detail = tr('premium_price_usd', lang, amount=info['usd'])
         lines.append(f"• {tr(labels[method], lang)} — {detail}")
 
     await callback.message.answer(
@@ -2193,9 +2451,7 @@ async def cb_vip_pay(
         return
 
     # ---------------- شام كاش / USDT (إثبات يدوي) ----------------
-    amount_text = tr(
-        "premium_price_line", lang, old=info["old"], new=info["new"]
-    )
+    amount_text = tr('premium_price_usd', lang, amount=info['usd'])
 
     if method == premium.METHOD_SHAMCASH:
         if not cfg.get("account"):
@@ -2225,7 +2481,7 @@ async def cb_vip_pay(
     await state.update_data(
         payment_method=method,
         payment_plan=plan,
-        payment_amount=info["old"],
+        payment_amount=info["usd"],
     )
 
     await callback.message.answer(
@@ -2279,16 +2535,54 @@ async def on_payment_proof(
         premium.METHOD_USDT: tr("premium_method_usdt", lang),
     }.get(method, method)
 
-    await notify_admin(
-        bot=message.bot,
-        settings=settings,
-        text=(
-            f"💳 <b>طلب دفع جديد</b>\n"
-            f"{tr('admin_payment_line', lang, id=request_id, user=user_id, method=method_label, amount=amount)}\n\n"
-            f"{tr('premium_proof_prompt', lang)}"
-        ),
-        reply_markup=admin_payments_keyboard([{"id": request_id}], lang),
+    # --- إرسال صورة الإيصال الفعلية إلى الأدمن مع أزرار القبول والرفض ---
+    plan_label = tr(
+        "premium_plan_weekly"
+        if plan == premium.PLAN_WEEKLY
+        else "premium_plan_monthly",
+        lang,
+        days=premium.plan_days(plan),
     )
+    caption = (
+        f"💳 <b>طلب دفع جديد</b>\n"
+        f"{tr('admin_payment_line', lang, id=request_id, user=user_id, method=method_label, amount=amount)}\n"
+        f"👤 {getattr(message.from_user, 'full_name', None) or '—'} — "
+        f"@{getattr(message.from_user, 'username', None) or user_id}\n"
+        f"🧾 {plan_label} — {method_label}"
+    )
+    admin_markup = admin_payments_keyboard([{"id": request_id}], lang)
+
+    proof_sent = False
+    try:
+        if message.photo:
+            await message.bot.send_photo(
+                chat_id=settings.admin_id,
+                photo=message.photo[-1].file_id,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=admin_markup,
+            )
+            proof_sent = True
+        elif message.document:
+            await message.bot.send_document(
+                chat_id=settings.admin_id,
+                document=message.document.file_id,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=admin_markup,
+            )
+            proof_sent = True
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر إرسال صورة الإيصال للأدمن: %s", exc)
+
+    if not proof_sent:
+        # بديل نصي إن تعذّر إرسال الصورة
+        await notify_admin(
+            bot=message.bot,
+            settings=settings,
+            text=f"{caption}\n\n{tr('premium_proof_prompt', lang)}",
+            reply_markup=admin_markup,
+        )
 
     await message.answer(
         text=(
@@ -2384,7 +2678,7 @@ async def inline_search(
 
     articles: list[InlineQueryResultArticle] = []
     for movie in results:
-        title = movie.get("title_ar") or movie.get("title_en") or "—"
+        title = primary_title(movie) or "—"
         year = movie.get("year") or "—"
         kind = tr(
             "inline_result_series" if movie.get("media_type") == "tv" else "inline_result_movie",
@@ -2568,33 +2862,14 @@ async def on_free_chat(
     except Exception:  # pragma: no cover - غير حرج
         pass
 
-    # سياق أرشيف القناة: الأعمال المنشورة فعلياً (ليبحث المساعد فيها)
-    context = ""
-    try:
-        movies = await db.list_movies(limit=150, published_only=True)
-        context = ai.build_catalog_context(movies)
-    except Exception as exc:  # pragma: no cover - قاعدة البيانات
-        logger.warning("تعذّر بناء سياق أرشيف القناة للمساعد: %s", exc)
-
-    rules = settings.channel_rules or ""
-    if rules:
-        context = f"{context}\n\n{rules}".strip()
-
-    try:
-        answer = await ai.ask(question, language=lang, context=context)
-    except Exception as exc:  # pragma: no cover - شبكة خارجية
-        logger.warning("فشل استدعاء المساعد الذكي: %s", exc)
-        answer = None
-
-    if not answer:
-        await message.answer(tr("ai_unavailable", lang))
-        return
-
-    await message.answer(
-        text=tr("ai_answer_short", lang, answer=clean_ai_text(answer)),
-        parse_mode="HTML",
-        reply_markup=home_only_keyboard(lang),
-        disable_web_page_preview=True,
+    await send_ai_answer(
+        message,
+        db=db,
+        settings=settings,
+        ai=ai,
+        lang=lang,
+        question=question,
+        short=True,
     )
 
 

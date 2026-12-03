@@ -32,7 +32,7 @@ DEFAULT_LANGUAGE: str = "ar"
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("ar", "en")
 
 # إعدادات الذكاء الاصطناعي الافتراضية (OpenRouter — واجهة متوافقة مع OpenAI)
-DEFAULT_AI_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+DEFAULT_AI_MODEL: str = "google/gemini-2.0-flash-exp:free"
 DEFAULT_AI_BASE_URL: str = "https://openrouter.ai/api/v1"
 
 # ألوان الأزرار المتاحة في Bot API 7.0+ (danger = أحمر، success = أخضر، primary = أزرق)
@@ -121,6 +121,8 @@ class Settings:
 
     # --- الحماية والحذف ---
     media_delete_after: int = 60                  # ثوانٍ لحذف الملف بعد الإرسال
+    # الحماية والحذف التلقائي (معطّل الحالية: تحويل مسموح وبلا حذف تلقائي)
+    media_protection_enabled: bool = False
     delete_warning_enabled: bool = True
 
     # --- الاشتراك الإجباري ---
@@ -142,6 +144,8 @@ class Settings:
     vip_price_weekly_new: int = 100      # ليرة سورية جديدة
     vip_price_monthly_old: int = 30000
     vip_price_monthly_new: int = 300
+    vip_price_weekly_usd: int = 1
+    vip_price_monthly_usd: int = 3
     stars_enabled: bool = True
     stars_price_weekly: int = 100
     stars_price_monthly: int = 300
@@ -262,6 +266,7 @@ def load_settings() -> Settings:
         ai_site_name=_get("AI_SITE_NAME", "Cinema One Bot"),
         ai_enabled=_get_bool("AI_ENABLED", True),
         media_delete_after=_get_int("MEDIA_DELETE_AFTER", 60),
+        media_protection_enabled=_get_bool("PROTECTION_ENABLED", False),
         delete_warning_enabled=_get_bool("DELETE_WARNING_ENABLED", True),
         force_subscribe_enabled=_get_bool("FORCE_SUBSCRIBE_ENABLED", True),
         force_subscribe_channels=_get_list("FORCE_SUBSCRIBE_CHANNELS"),
@@ -277,6 +282,8 @@ def load_settings() -> Settings:
         vip_price_weekly_new=_get_int("VIP_PRICE_WEEKLY_NEW", 100),
         vip_price_monthly_old=_get_int("VIP_PRICE_MONTHLY_OLD", 30000),
         vip_price_monthly_new=_get_int("VIP_PRICE_MONTHLY_NEW", 300),
+        vip_price_weekly_usd=_get_int("VIP_PRICE_WEEKLY_USD", 1),
+        vip_price_monthly_usd=_get_int("VIP_PRICE_MONTHLY_USD", 3),
         stars_enabled=_get_bool("STARS_ENABLED", True),
         stars_price_weekly=_get_int("STARS_PRICE_WEEKLY", 100),
         stars_price_monthly=_get_int("STARS_PRICE_MONTHLY", 300),

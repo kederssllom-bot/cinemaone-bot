@@ -206,6 +206,14 @@ CREATE TABLE IF NOT EXISTS payment_requests (
     updated_at   TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chat_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    role        TEXT    NOT NULL,
+    content     TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key               TEXT PRIMARY KEY,
     value             TEXT
@@ -234,6 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
 CREATE INDEX IF NOT EXISTS idx_payment_status    ON payment_requests(status);
 CREATE INDEX IF NOT EXISTS idx_payment_user      ON payment_requests(user_id);
+CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
 """
 
 
@@ -642,11 +651,23 @@ class Database:
         limit: int = 50,
         offset: int = 0,
         published_only: bool = True,
+        media_type: str | None = None,
     ) -> list[dict[str, Any]]:
+        """
+        قائمة الأعمال المنشورة.
+
+        media_type يتيح تصفية النتائج (movie / tv).
+        """
         query = "SELECT * FROM movies"
         params: list[Any] = []
+        conditions: list[str] = []
         if published_only:
-            query += " WHERE is_published = 1"
+            conditions.append("is_published = 1")
+        if media_type:
+            conditions.append("media_type = ?")
+            params.append(media_type)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([int(limit), int(offset)])
         rows = await self._fetch_all(query, params)
@@ -1263,7 +1284,71 @@ class Database:
         )
 
     # ==================================================================
+    # سجل محادثة المساعد الذكي
+    # ==================================================================
+    async def add_chat_message(
+        self, user_id: int, role: str, content: str
+    ) -> int:
+        """
+        حفظ رسالة في سجل محادثة المساعد الذكي.
+
+        يُحفظ السجل في قاعدة البيانات المشتركة، فيفهم المساعد الحوار
+        المتواصل حتى بين البوتات الثلاثة وبعد إعادة التشغيل.
+        """
+        return await self._insert(
+            """
+            INSERT INTO chat_history (user_id, role, content, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (int(user_id), role, str(content), to_iso(utcnow())),
+        )
+
+    async def get_chat_history(
+        self, user_id: int, limit: int = 6
+    ) -> list[dict[str, Any]]:
+        """
+        آخر رسائل المحادثة للمستخدم (الأقدم أولاً).
+
+        الافتراضي آخر 6 رسائل، وهي الكمية التي تُمرَّر إلى المساعد
+        ليفهم سياق الحوار.
+        """
+        rows = await self._fetch_all(
+            """
+            SELECT role, content FROM chat_history
+             WHERE user_id = ?
+             ORDER BY id DESC
+             LIMIT ?
+            """,
+            (int(user_id), int(limit)),
+        )
+        rows.reverse()
+        return rows
+
+    async def trim_chat_history(self, user_id: int, keep: int = 30) -> None:
+        """الإبقاء على آخر (keep) رسالة فقط لكل مستخدم."""
+        await self._execute(
+            """
+            DELETE FROM chat_history
+             WHERE user_id = ?
+               AND id NOT IN (
+                   SELECT id FROM chat_history
+                    WHERE user_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+               )
+            """,
+            (int(user_id), int(user_id), int(keep)),
+        )
+
+    async def clear_chat_history(self, user_id: int) -> None:
+        """مسح سجل محادثة مستخدم معيّن."""
+        await self._execute(
+            "DELETE FROM chat_history WHERE user_id = ?", (int(user_id),)
+        )
+
+    # ==================================================================
     # نبض البوتات (للتشخيص)
+    # ==================================================================
     # ==================================================================
     async def upsert_heartbeat(
         self,

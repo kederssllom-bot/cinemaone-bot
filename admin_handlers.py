@@ -65,10 +65,12 @@ from locales import channel_name, escape_html, tr
 import premium
 from middlewares import is_admin, resolve_bot_username
 from services import (
+    PROTECTION_SETTING_KEY,
     build_channel_caption,
     count_available_seasons,
     ensure_archive_reference,
     format_number,
+    is_protection_enabled,
     notify_admin,
 )
 from subscription import (
@@ -121,6 +123,7 @@ class AdminFlow(StatesGroup):
     waiting_money_usdt = State()    # بيانات USDT
     waiting_money_shortener = State()   # رابط الاختصار
     waiting_money_shortener_key = State()  # مفتاح API للمختصر
+    waiting_money_price_usd = State()  # سعر الباقة بالدولار
 
 
 # ---------------------------------------------------------------------------
@@ -1516,6 +1519,8 @@ async def cb_admin_settings(
     shortener = await db.get_bool_setting(
         "shortener_enabled", settings.shortener_enabled_default
     )
+    protection = await is_protection_enabled(db, settings)
+
     lines = "\n".join(
         [
             tr("admin_settings_line_shortener", lang,
@@ -1526,14 +1531,65 @@ async def cb_admin_settings(
                state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
             tr("admin_settings_line_pass_hours", lang, hours=settings.watch_pass_hours),
             tr("admin_settings_line_points", lang, points=settings.points_to_unlock),
+            tr("admin_protection_state", lang,
+               state=tr("admin_state_on" if protection else "admin_state_off", lang)),
         ]
     )
     await callback.message.answer(
         text=tr("admin_settings_title", lang, lines=lines),
         parse_mode="HTML",
-        reply_markup=admin_settings_keyboard(lang, shortener),
+        reply_markup=admin_settings_keyboard(lang, shortener, protection),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm:tgl_protection")
+async def cb_admin_toggle_protection(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    تشغيل/إيقاف «الحماية والحذف التلقائي».
+
+    مفعّل  : منع التحويل (protect_content) + حذف الملف تلقائياً.
+    معطّل  : التحويل مسموح + بلا حذف تلقائي (الوضع الحالي).
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    new_state = await db.toggle_bool_setting(
+        PROTECTION_SETTING_KEY,
+        bool(getattr(settings, "media_protection_enabled", False)),
+    )
+
+    shortener = await db.get_bool_setting(
+        "shortener_enabled", settings.shortener_enabled_default
+    )
+    lines = "\n".join(
+        [
+            tr("admin_settings_line_shortener", lang,
+               state=tr("admin_state_on" if shortener else "admin_state_off", lang)),
+            tr("admin_settings_line_reports", lang,
+               state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
+            tr("admin_settings_line_backup", lang,
+               state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
+            tr("admin_settings_line_pass_hours", lang, hours=settings.watch_pass_hours),
+            tr("admin_settings_line_points", lang, points=settings.points_to_unlock),
+            tr("admin_protection_state", lang,
+               state=tr("admin_state_on" if new_state else "admin_state_off", lang)),
+        ]
+    )
+    await callback.message.answer(
+        text=tr("admin_settings_title", lang, lines=lines),
+        parse_mode="HTML",
+        reply_markup=admin_settings_keyboard(lang, shortener, new_state),
+    )
+    await callback.answer(
+        tr("admin_state_on" if new_state else "admin_state_off", lang)
+    )
 
 
 @router.callback_query(F.data == "adm:tgl_shortener")
@@ -1919,22 +1975,12 @@ async def show_money_panel(
         tr(
             "admin_money_line_weekly",
             lang,
-            value=tr(
-                "premium_price_line",
-                lang,
-                old=prices["weekly"]["old"],
-                new=prices["weekly"]["new"],
-            ),
+            value=tr('premium_price_usd', lang, amount=prices['weekly']['usd']),
         ),
         tr(
             "admin_money_line_monthly",
             lang,
-            value=tr(
-                "premium_price_line",
-                lang,
-                old=prices["monthly"]["old"],
-                new=prices["monthly"]["new"],
-            ),
+            value=tr('premium_price_usd', lang, amount=prices['monthly']['usd']),
         ),
         tr(
             "admin_money_line_stars",
@@ -2077,13 +2123,13 @@ async def cb_admin_money_set(
             AdminFlow.waiting_money_renew,
             tr("admin_money_prompt_int", lang, hint="24"),
         ),
-        "weekly": (
-            AdminFlow.waiting_money_weekly,
-            tr("admin_money_prompt_price", lang),
+        "weekly_usd": (
+            AdminFlow.waiting_money_price_usd,
+            tr("admin_money_prompt_usd", lang),
         ),
-        "monthly": (
-            AdminFlow.waiting_money_monthly,
-            tr("admin_money_prompt_price", lang),
+        "monthly_usd": (
+            AdminFlow.waiting_money_price_usd,
+            tr("admin_money_prompt_usd", lang),
         ),
         "stars": (
             AdminFlow.waiting_money_stars,
@@ -2113,6 +2159,13 @@ async def cb_admin_money_set(
         return
 
     await state.set_state(target[0])
+    await state.update_data(
+        usd_plan=(
+            premium.PLAN_WEEKLY
+            if field == "weekly_usd"
+            else premium.PLAN_MONTHLY
+        )
+    )
     await callback.message.answer(
         text=target[1],
         parse_mode="HTML",
@@ -2592,3 +2645,55 @@ async def cb_admin_payment_no(
     )
     await callback.answer()
 
+
+@router.message(AdminFlow.waiting_money_price_usd)
+async def on_admin_money_price_usd(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """حفظ سعر الباقة بالدولار (رقم واحد)."""
+    if not is_admin(message, settings):
+        return
+
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        await message.answer(tr("admin_money_invalid", lang))
+        return
+    if value <= 0:
+        await message.answer(tr("admin_money_invalid", lang))
+        return
+
+    if value.is_integer():
+        value = int(value)
+
+    data = await state.get_data()
+    plan = str(data.get("usd_plan") or premium.PLAN_WEEKLY)
+    key = (
+        premium.SETTING_PRICE_WEEKLY_USD
+        if plan == premium.PLAN_WEEKLY
+        else premium.SETTING_PRICE_MONTHLY_USD
+    )
+    await db.set_setting(key, str(value))
+    await state.clear()
+
+    label = (
+        tr("admin_btn_set_price_weekly_usd", lang)
+        if plan == premium.PLAN_WEEKLY
+        else tr("admin_btn_set_price_monthly_usd", lang)
+    )
+    await message.answer(
+        text=tr("admin_money_saved", lang, field=label),
+        parse_mode="HTML",
+    )
+    await show_money_panel(
+        bot=message.bot,
+        chat_id=message.from_user.id,
+        db=db,
+        settings=settings,
+        lang=lang,
+    )

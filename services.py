@@ -46,6 +46,47 @@ QUALITY_RANKS: dict[str, int] = {
     "480p": 0, "sd": 0,
 }
 
+
+# ---------------------------------------------------------------------------
+# العنوان الرئيسي للعمل + إعداد الحماية
+# ---------------------------------------------------------------------------
+# مفتاح إعداد «الحماية والحذف التلقائي» في جدول settings
+PROTECTION_SETTING_KEY = "media_protection_enabled"
+
+
+def primary_title(movie: dict[str, Any]) -> str:
+    """
+    العنوان الرئيسي للعمل — الاسم الإنجليزي/الأصلي (اللاتيني).
+
+    يُفضَّل الاسم الأصلي اللاتيني (en-US / original_title) على الترجمة
+    العربية في البحث ومنشور القناة، مع بقاء القصة بالعربية والإنجليزية
+    والتصنيفات كما هي.
+    """
+    for key in ("title_en", "title_ar"):
+        value = str(movie.get(key) or "").strip()
+        if value:
+            return value
+    return "—"
+
+
+async def is_protection_enabled(db: Any | None, settings: Settings) -> bool:
+    """
+    هل «الحماية والحذف التلقائي» مفعّل؟
+
+    معطّل افتراضياً: يُسمح بالتحويل ولا يُحذف الملف تلقائياً.
+    يمكن تفعيله/إيقافه بضغطة زر من لوحة الأدمن (/admin).
+    """
+    default = bool(getattr(settings, "media_protection_enabled", False))
+    if db is None:
+        return default
+    try:
+        return await db.get_bool_setting(PROTECTION_SETTING_KEY, default)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر قراءة إعداد الحماية: %s", exc)
+        return default
+
+
+
 # -------------------------------------------------------------------
 # تنسيقات
 # -------------------------------------------------------------------
@@ -93,7 +134,7 @@ def build_genre_tags(movie: dict[str, Any]) -> list[str]:
     مثال: #Dune • #Action • #Adventure
     """
     tags: list[str] = []
-    title_tag = build_hashtag(movie.get("title_ar") or movie.get("title_en") or "")
+    title_tag = build_hashtag(primary_title(movie))
     if title_tag:
         tags.append(title_tag)
     for genre in list(movie.get("genres") or [])[:2]:
@@ -146,7 +187,7 @@ def build_movie_caption(
         * الأفلام: لا تُذكر فيها الحلقات ولا المواسم إطلاقاً.
         * المسلسلات: تُذكر فيها أعداد المواسم والحلقات فقط.
     """
-    title = movie.get("title_ar") or movie.get("title_en") or "—"
+    title = primary_title(movie)
     year = movie.get("year") or "—"
     is_series = movie.get("media_type") == "tv"
     rating = float(movie.get("rating") or 0)
@@ -226,7 +267,7 @@ def build_channel_caption(
     المسلسلات تأخذ العنوان «📺 مسلسل :» وتحلّ محل «مدة العرض» سطرَي
     «عدد المواسم» و«عدد الحلقات».
     """
-    title = movie.get("title_ar") or movie.get("title_en") or "—"
+    title = primary_title(movie)
     year = movie.get("year") or "—"
     is_series = movie.get("media_type") == "tv"
     rating = float(movie.get("rating") or 0)
@@ -356,6 +397,7 @@ async def _try_copy(
     from_chat_id: int,
     message_id: int,
     caption: str | None,
+    protect_content: bool = False,
 ) -> int | None:
     """
     محاولة نسخ رسالة واحدة من قناة الأرشيف إلى المستخدم.
@@ -369,7 +411,7 @@ async def _try_copy(
             message_id=int(message_id),
             caption=caption,
             parse_mode="HTML",
-            protect_content=True,
+            protect_content=protect_content,
         )
         return int(copied.message_id)
     except TelegramAPIError as exc:
@@ -386,6 +428,7 @@ async def copy_from_archive(
     episode: dict[str, Any],
     user_id: int,
     caption: str | None = None,
+    protect_content: bool = False,
 ) -> int | None:
     """
     تسليم الملف إلى المستخدم عبر نسخه من قناة الأرشيف (copy_message).
@@ -415,14 +458,18 @@ async def copy_from_archive(
             candidates.append(pair)
 
     for chat_id, message_id in candidates:
-        sent = await _try_copy(bot, user_id, chat_id, message_id, caption)
+        sent = await _try_copy(
+            bot, user_id, chat_id, message_id, caption, protect_content
+        )
         if sent is not None:
             return sent
 
     # لا مرجع صالح: يُبحث عن الرسالة داخل قناة الأرشيف
     located = await find_archive_message(bot, settings, episode)
     if located is not None:
-        return await _try_copy(bot, user_id, located[0], located[1], caption)
+        return await _try_copy(
+            bot, user_id, located[0], located[1], caption, protect_content
+        )
 
     return None
 
@@ -438,7 +485,7 @@ async def deliver_episode(
     db: Any | None = None,
 ) -> bool | None:
     """
-    إرسال حلقة إلى المستخدم مع التحذير والحذف التلقائي.
+    إرسال حلقة إلى المستخدم.
 
     تسلسل العمل:
         0. **حارس الاشتراك الإجباري**: لا يُسلَّم أي ملف قبل أن يؤكد
@@ -447,8 +494,10 @@ async def deliver_episode(
         1. نسخ الرسالة من قناة الأرشيف (copy_message) — وهذا ما يجعل
            الملف متاحاً للبوتات الاحتياطية كلها.
         2. إن تعذّر النسخ، يُرسل file_id مباشرةً (يعمل للبوت الناشر فقط).
-        3. إرسال رسالة تحذير فصحى تذكر مهلة الحذف.
-        4. جدولة حذف الملف والتحذير معاً عبر asyncio.create_task.
+        3. حسب إعداد «الحماية والحذف التلقائي»:
+           * **مفعّل**: protect_content=True + تنبيه الحذف + حذف بعد المهلة.
+           * **معطّل** (الوضع الحالي): protect_content=False + ملاحظة
+             «التحويل مسموح حالياً» بلا حذف تلقائي.
 
     تعيد True عند النجاح، False عند الفشل، وNone عند الحجب بسبب
     عدم الاشتراك (وفي هذه الحالة أُرسلت رسالة الطلب مسبقاً).
@@ -466,6 +515,8 @@ async def deliver_episode(
             )
             return None
 
+    protection = await is_protection_enabled(db, settings)
+
     # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
     sent_id: int | None = await copy_from_archive(
         bot=bot,
@@ -473,11 +524,12 @@ async def deliver_episode(
         episode=episode,
         user_id=user_id,
         caption=caption,
+        protect_content=protection,
     )
 
     if sent_id is None:
         # ملاذ أخير فقط: file_id صالح للبوت الذي رفع الملف (الناشر غالباً).
-        # البوتات الاحتياطية لا تصلح له — ولهذاcopy_message هو المسار الأساسي.
+        # البوتات الاحتياطية لا تصلح له — ولهذا copy_message هو المسار الأساسي.
         file_id = episode.get("file_id")
         if not file_id:
             logger.error(
@@ -491,7 +543,7 @@ async def deliver_episode(
                 document=file_id,
                 caption=caption,
                 parse_mode="HTML",
-                protect_content=True,
+                protect_content=protection,
             )
             sent_id = sent.message_id
         except TelegramAPIError as exc:
@@ -501,28 +553,41 @@ async def deliver_episode(
             )
             return False
 
-    warning_id: int | None = None
-    if settings.delete_warning_enabled:
-        try:
-            warning = await bot.send_message(
-                chat_id=user_id,
-                text=tr("delete_warning", lang, seconds=settings.media_delete_after),
-                parse_mode="HTML",
-            )
-            warning_id = warning.message_id
-        except TelegramAPIError as exc:
-            logger.warning("تعذّر إرسال رسالة التحذير: %s", exc)
+    if protection:
+        # --- وضع الحماية: منع التحويل + الحذف التلقائي ---
+        warning_id: int | None = None
+        if settings.delete_warning_enabled:
+            try:
+                warning = await bot.send_message(
+                    chat_id=user_id,
+                    text=tr("delete_warning", lang, seconds=settings.media_delete_after),
+                    parse_mode="HTML",
+                )
+                warning_id = warning.message_id
+            except TelegramAPIError as exc:
+                logger.warning("تعذّر إرسال رسالة التحذير: %s", exc)
 
-    to_delete = [mid for mid in (sent_id, warning_id) if mid]
-    if to_delete:
-        asyncio.create_task(
-            delete_messages_later(
-                bot=bot,
-                chat_id=user_id,
-                message_ids=to_delete,
-                delay=settings.media_delete_after,
+        to_delete = [mid for mid in (sent_id, warning_id) if mid]
+        if to_delete:
+            asyncio.create_task(
+                delete_messages_later(
+                    bot=bot,
+                    chat_id=user_id,
+                    message_ids=to_delete,
+                    delay=settings.media_delete_after,
+                )
             )
+        return True
+
+    # --- الوضع الحالي: التحويل مسموح، بلا حذف تلقائي ---
+    try:
+        await bot.send_message(
+            chat_id=user_id,
+            text=tr("media_forward_note", lang),
+            parse_mode="HTML",
         )
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر إرسال ملاحظة التحويل: %s", exc)
 
     return True
 
@@ -655,7 +720,7 @@ def build_file_caption(
 ) -> str:
     """تعليق الملف المُسلَّم إلى المستخدم."""
     # تُهرَّب رموز HTML حتى لا يفشل نسخ الرسالة (copy_message) بسبب عنوان غريب
-    title = escape_html(movie.get("title_ar") or movie.get("title_en") or "—")
+    title = escape_html(primary_title(movie))
     quality = escape_html(episode.get("quality") or "720p")
     is_series = movie.get("media_type") == "tv"
 
