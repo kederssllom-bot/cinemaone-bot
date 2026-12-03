@@ -71,6 +71,7 @@ from services import (
     build_channel_caption,
     count_available_seasons,
     ensure_archive_reference,
+    ensure_arabic_overview,
     format_number,
     is_protection_enabled,
 )
@@ -218,6 +219,7 @@ async def send_preview(
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
     is_series = movie.get("media_type") == "tv"
+    await ensure_arabic_overview(movie)
     caption = movie.get("custom_caption") or build_channel_caption(
         movie,
         lang=lang,
@@ -267,6 +269,7 @@ async def publish_movie(
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
     is_series = movie.get("media_type") == "tv"
+    await ensure_arabic_overview(movie)
     caption = movie.get("custom_caption") or build_channel_caption(
         movie,
         lang=lang,
@@ -333,6 +336,7 @@ async def refresh_channel_post(
 
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
+    await ensure_arabic_overview(movie)
     caption = movie.get("custom_caption") or build_channel_caption(
         movie,
         lang=lang,
@@ -1857,6 +1861,7 @@ async def send_archive_draft_preview(
 ) -> Message:
     """معاينة بطاقة مسودة الأرشيف كما ستظهر في القناة."""
     movie = draft_to_movie(draft)
+    await ensure_arabic_overview(movie)
     caption = draft.get("custom_caption") or build_channel_caption(
         movie,
         lang=lang,

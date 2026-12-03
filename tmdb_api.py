@@ -17,13 +17,17 @@ tmdb_api.py — طبقة التكامل مع قاعدة بيانات TMDB (Exter
       من الاستجابة الإنجليزية (en-US) — فيظهر "Interstellar" بدل "بين النجوم"
       ويظهر البوستر الرسمي بالاسم الإنجليزي.
     * القصة (overview) والتصنيفات (genres) تُؤخذ من الاستجابة العربية (ar-SA).
+    * إن غابت القصة العربية أو طابقت القصة الإنجليزية (كأفلام 2026 الحديثة
+      التي لا يوفّرها TMDB مترجمة) تُترجم القصة الإنجليزية تلقائياً إلى
+      العربية الفصحى عبر Google Translate المجاني، مع OpenRouter كمسار
+      احتياطي — فلا تُكرَّر القصة الإنجليزية مرتين أبداً.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
+from typing import Any, Sequence
 
 import aiohttp
 
@@ -75,6 +79,353 @@ def resolve_language(value: str | None, default: str) -> str:
     return LANGUAGE_ALIASES.get(text.lower(), text)
 
 
+
+# ---------------------------------------------------------------------------
+# الترجمة التلقائية للقصة إلى العربية
+# ---------------------------------------------------------------------------
+# المسار الأساسي: Google Translate المجاني (بلا مفتاح).
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+GOOGLE_TRANSLATE_PARAMS: dict[str, str] = {
+    "client": "gtx",
+    "sl": "en",
+    "tl": "ar",
+    "dt": "t",
+}
+
+# نقطة بديلة من نفس العائلة (تُستعمل عند تعذّر الأولى أو تحديد الطلبات)
+GOOGLE_TRANSLATE_ALT_URL = "https://clients5.google.com/translate_a/t"
+GOOGLE_TRANSLATE_ALT_PARAMS: dict[str, str] = {
+    "client": "dict-chrome-ex",
+    "sl": "en",
+    "tl": "ar",
+}
+
+# أقصى حجم للنص المُرسل في طلب واحد (يُقسَّم النص الأطول)
+TRANSLATE_CHUNK_SIZE = 900
+
+# المسار الاحتياطي: OpenRouter (عنوانه ومفتاحه من إعدادات الذكاء الاصطناعي)
+OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+
+# أحرف عربية — تُستخدم للتأكد أن القصة «العربية» عربية فعلاً وليست إنجليزية
+ARABIC_CHARS_RE = re.compile(
+    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
+
+
+def is_arabic_text(text: str | None) -> bool:
+    """هل يحتوي النص على أحرف عربية؟"""
+    return bool(ARABIC_CHARS_RE.search(text or ""))
+
+
+def _normalize_for_compare(text: str | None) -> str:
+    """تطبيع النص للمقارنة (تُتجاهل المسافات وعلامات الترقيم)."""
+    return re.sub(
+        r"[\s\u064B-\u0652.,،؛;:!?\"'«»()\[\]\-—]+",
+        "",
+        text or "",
+    ).lower()
+
+
+def overview_needs_translation(
+    arabic_overview: str | None,
+    english_overview: str | None,
+) -> bool:
+    """
+    هل تحتاج القصة العربية إلى ترجمة تلقائية؟
+
+    نعم في الحالات التالية (وهي شائعة مع الأفلام الحديثة 2026 التي لا
+    توفّرها TMDB مترجمة):
+        * القصة العربية فارغة بينما القصة الإنجليزية متوفّرة.
+        * القصة العربية مطابقة للقصة الإنجليزية حرفياً.
+        * القصة العربية لا تحوي أي حرف عربي (أي أنها إنجليزية أصلاً).
+    """
+    ar = (arabic_overview or "").strip()
+    en = (english_overview or "").strip()
+    if not en:
+        return False
+    if not ar:
+        return True
+    if not is_arabic_text(ar):
+        return True
+    return _normalize_for_compare(ar) == _normalize_for_compare(en)
+
+
+def _split_for_translation(
+    text: str,
+    limit: int = TRANSLATE_CHUNK_SIZE,
+) -> list[str]:
+    """تقسيم النص الطويل إلى جمل متوسطة الحجم قبل الترجمة."""
+    if len(text) <= limit:
+        return [text]
+
+    sentences = re.split(r"(?<=[.!?\u061f\u2026])\s+", text)
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if not sentence.strip():
+            continue
+        if current and len(current) + len(sentence) + 1 > limit:
+            chunks.append(current.strip())
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current.strip():
+        chunks.append(current.strip())
+    return chunks or [text]
+
+
+def _clean_translation(text: str) -> str:
+    """تنظيف النص المترجم (حذف الأقواس والوسوم والأسطر الزائدة)."""
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^\x60\x60\x60[a-zA-Z]*\s*", "", cleaned)
+    cleaned = re.sub(r"\s*\x60\x60\x60$", "", cleaned)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)          # حذف وسوم HTML
+    cleaned = cleaned.strip().strip("\u201c\u201d\u2018\u2019").strip('"').strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()
+
+
+def _parse_google_translation(data: Any) -> str | None:
+    """استخراج النص المترجم من استجابة Google Translate."""
+    if not isinstance(data, list) or not data:
+        return None
+    segments = data[0]
+    if not isinstance(segments, list):
+        return None
+    parts: list[str] = []
+    for segment in segments:
+        if isinstance(segment, list) and segment:
+            first = segment[0]
+            if isinstance(first, str) and first.strip():
+                parts.append(first)
+    text = " ".join(part.strip() for part in parts if part.strip())
+    return text or None
+
+
+def _parse_dict_chrome_translation(data: Any) -> str | None:
+    """استخراج النص المترجم من استجابة نقطة Google البديلة."""
+    if isinstance(data, str):
+        return data.strip() or None
+    if isinstance(data, list) and data:
+        parts = [item for item in data if isinstance(item, str) and item.strip()]
+        if parts:
+            return " ".join(parts)
+    return None
+
+
+def _parse_openrouter_translation(data: Any) -> str | None:
+    """استخراج النص المترجم من استجابة OpenRouter (chat/completions)."""
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices") or []
+    if not isinstance(choices, list):
+        return None
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message") or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        if isinstance(content, str) and content.strip():
+            return _clean_translation(content)
+    return None
+
+
+class OverviewTranslator:
+    """
+    مترجم القصة من الإنجليزية إلى العربية الفصحى.
+
+    المسار الأساسي: Google Translate المجاني (بلا مفتاح).
+    المسار الاحتياطي: OpenRouter — يُستخدم عند فشل Google Translate،
+    وبياناته (المفتاح والعنوان وسلسلة النماذج) تأتي من إعدادات
+    الذكاء الاصطناعي الموجودة في المشروع.
+
+    الاستخدام:
+
+        translator = OverviewTranslator(
+            ai_api_key="sk-or-...",
+            ai_base_url="https://openrouter.ai/api/v1",
+        )
+        arabic = await translator.translate_to_arabic("English overview...")
+    """
+
+    SYSTEM_PROMPT = (
+        "أنت مترجم محترف يترجم نصوص الأفلام والمسلسلات إلى العربية الفصحى "
+        "السليمة. أرجع الترجمة فقط دون أي شرح أو تعليق أو علامات اقتباس."
+    )
+
+    def __init__(
+        self,
+        *,
+        ai_api_key: str | None = None,
+        ai_base_url: str = "",
+        ai_model: str = "",
+        ai_models: Sequence[str] = (),
+        timeout: int = 20,
+        enabled: bool = True,
+    ) -> None:
+        self.ai_api_key = (ai_api_key or "").strip() or None
+        self.ai_base_url = (ai_base_url or "").strip().rstrip("/")
+        self.ai_model = (ai_model or "").strip()
+        self.ai_models = tuple(m.strip() for m in ai_models if m and m.strip())
+        self.timeout = timeout
+        self.enabled = enabled
+        self._cache: dict[str, str] = {}
+        self._session: aiohttp.ClientSession | None = None
+
+    # ------------------------------------------------------------------
+    # إدارة الجلسة
+    # ------------------------------------------------------------------
+    async def start(self) -> None:
+        """فتح جلسة HTTP واحدة تُعاد استخدامها في كل الطلبات."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout),
+                headers={"Accept": "application/json"},
+            )
+
+    async def close(self) -> None:
+        """إغلاق جلسة HTTP."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    # ------------------------------------------------------------------
+    # الترجمة
+    # ------------------------------------------------------------------
+    async def translate_to_arabic(self, text: str) -> str | None:
+        """
+        ترجمة نص إنجليزي إلى عربية.
+
+        تُرجع None عند تعذّر الترجمة (فلا يتعطّل عرض القصة).
+        """
+        source = (text or "").strip()
+        if not source or not self.enabled:
+            return None
+
+        cached = self._cache.get(source)
+        if cached:
+            return cached
+
+        translated = await self._translate_google(source)
+        if not translated:
+            translated = await self._translate_google_alt(source)
+        if not translated:
+            translated = await self._translate_openrouter(source)
+
+        if translated:
+            if len(self._cache) > 500:
+                self._cache.clear()
+            self._cache[source] = translated
+        return translated
+
+    async def _translate_google(self, text: str) -> str | None:
+        """الترجمة عبر Google Translate المجاني."""
+        parts: list[str] = []
+        for chunk in _split_for_translation(text):
+            piece = await self._translate_google_chunk(chunk)
+            if not piece:
+                return None
+            parts.append(piece)
+        joined = " ".join(part.strip() for part in parts if part.strip())
+        return joined or None
+
+    async def _translate_google_chunk(self, text: str) -> str | None:
+        """طلب ترجمة واحد إلى Google Translate."""
+        await self.start()
+        assert self._session is not None
+
+        params = dict(GOOGLE_TRANSLATE_PARAMS)
+        params["q"] = text
+        try:
+            async with self._session.get(
+                GOOGLE_TRANSLATE_URL, params=params
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return None
+
+        parsed = _parse_google_translation(data)
+        if not parsed:
+            return None
+        return _clean_translation(parsed)
+
+    async def _translate_google_alt(self, text: str) -> str | None:
+        """
+        الترجمة عبر نقطة Google البديلة.
+
+        تُستعمل عند تعذّر النقطة الأساسية (مثل تحديد الطلبات 429).
+        """
+        await self.start()
+        assert self._session is not None
+
+        params = dict(GOOGLE_TRANSLATE_ALT_PARAMS)
+        params["q"] = text
+        try:
+            async with self._session.get(
+                GOOGLE_TRANSLATE_ALT_URL, params=params
+            ) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return None
+
+        parsed = _parse_dict_chrome_translation(data)
+        if not parsed:
+            return None
+        return _clean_translation(parsed)
+
+    async def _translate_openrouter(self, text: str) -> str | None:
+        """الترجمة عبر OpenRouter (المسار الاحتياطي)."""
+        if not self.ai_api_key:
+            return None
+        base_url = self.ai_base_url or OPENROUTER_DEFAULT_BASE_URL
+        models = [m for m in (self.ai_model, *self.ai_models) if m]
+        if not models:
+            return None
+
+        await self.start()
+        assert self._session is not None
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.ai_api_key}",
+        }
+        for model in models:
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": self.SYSTEM_PROMPT},
+                    {"role": "user", "content": text},
+                ],
+                "temperature": 0,
+            }
+            try:
+                async with self._session.post(
+                    f"{base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                ) as response:
+                    if response.status != 200:
+                        continue
+                    data = await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                continue
+
+            parsed = _parse_openrouter_translation(data)
+            if parsed:
+                return parsed
+        return None
+
+
 class TMDBError(Exception):
     """خطأ في الاتصال بخدمة TMDB."""
 
@@ -99,6 +450,8 @@ class TMDBClient:
         fallback_language: str = EN_LANGUAGE,
         image_base: str = "https://image.tmdb.org/t/p",
         timeout: int = 20,
+        translator: OverviewTranslator | None = None,
+        translate_overview: bool = True,
     ) -> None:
         self.api_key = api_key
         # اللغة العربية: القصة والتصنيفات
@@ -110,6 +463,9 @@ class TMDBClient:
         self.fallback_language = self.en_language
         self.image_base = image_base.rstrip("/")
         self.timeout = timeout
+        # مترجم القصة العربية (Google Translate ثم OpenRouter كبديل)
+        self.translator = translator
+        self.translate_overview = translate_overview
         self._session: aiohttp.ClientSession | None = None
         self._genre_cache: dict[str, dict[int, str]] = {}
 
@@ -339,7 +695,9 @@ class TMDBClient:
             genre_names = self._genre_names(arabic.get("genres"), genres_map)
 
         if not overview:
-            overview = data.get("overview") or ""
+            # لا تُنسخ القصة الإنجليزية في الحقل العربي: الترجمة التلقائية
+            # تتولّى توفير القصة العربية، وإلّا ظهر النص الإنجليزي مرتين.
+            overview = ""
 
         if not genre_names:
             genre_names = self._genre_names(data.get("genres"), genres_map)
@@ -370,6 +728,39 @@ class TMDBClient:
             "imdb_id": (data.get("external_ids") or {}).get("imdb_id"),
             "popularity": float(data.get("popularity") or 0),
         }
+
+
+    async def _ensure_arabic_overview(self, item: dict[str, Any]) -> dict[str, Any]:
+        """
+        ضمان وجود قصة عربية سليمة داخل العنصر المُوحَّد.
+
+        إن كانت القصة العربية فارغة أو مطابقة للقصة الإنجليزية (وهو ما يحدث
+        مع الأفلام الحديثة التي لا يوفّرها TMDB مترجمة) تُترجم القصة
+        الإنجليزية تلقائياً إلى العربية الفصحى.
+        """
+        if not self.translate_overview or self.translator is None:
+            return item
+        if not overview_needs_translation(
+            item.get("overview"), item.get("overview_en")
+        ):
+            return item
+        translated = await self.translator.translate_to_arabic(
+            item.get("overview_en") or ""
+        )
+        if translated:
+            item["overview"] = translated
+        return item
+
+    async def _normalize_async(
+        self,
+        data: dict[str, Any],
+        media_type: str,
+        genres: dict[int, str] | None = None,
+        arabic: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """توحيد بيانات العمل ثم ترجمة القصة العربية عند الحاجة."""
+        item = self._normalize(data, media_type, genres, arabic)
+        return await self._ensure_arabic_overview(item)
 
     @staticmethod
     def _genre_names(
@@ -458,7 +849,9 @@ class TMDBClient:
             key = (media_type, int(item.get("id") or 0))
             genres = await self._genres_map(media_type)
             results.append(
-                self._normalize(item, media_type, genres, arabic_map.get(key))
+                await self._normalize_async(
+                    item, media_type, genres, arabic_map.get(key)
+                )
             )
 
         return self._sort_by_popularity(results, year)[:limit]
@@ -547,7 +940,7 @@ class TMDBClient:
                 if not isinstance(item, dict):
                     continue
                 results.append(
-                    self._normalize(
+                    await self._normalize_async(
                         item,
                         media_type,
                         genres,
@@ -578,7 +971,7 @@ class TMDBClient:
                 {"append_to_response": "external_ids"},
             )
             genres = await self._genres_map(candidate)
-            return self._normalize(
+            return await self._normalize_async(
                 english,
                 candidate,
                 genres,
@@ -618,7 +1011,7 @@ class TMDBClient:
         )
 
         genres = await self._genres_map(media_type)
-        return self._normalize(
+        return await self._normalize_async(
             english,
             media_type,
             genres,

@@ -144,6 +144,19 @@ async def _lookup_tmdb(tmdb: Any, parsed: ParsedName) -> dict[str, Any] | None:
         logger.error("فشل البحث في TMDB أثناء فهرسة الأرشيف: %s", exc)
         return None
 
+    if not results and parsed.year:
+        # البحث بالسنة لم يُرجع نتيجة (سنة خاطئة أو عمل غير مفهرس بالسنة)
+        # ← إعادة البحث بالاسم وحده بدون السنة قبل اعتبار المسودة غير مطابقة.
+        try:
+            results = await tmdb.search(parsed.title, limit=5)
+        except Exception as exc:  # pragma: no cover - خدمة خارجية
+            logger.error("فشل البحث في TMDB بدون السنة أثناء فهرسة الأرشيف: %s", exc)
+            results = []
+        if results:
+            logger.info(
+                "تم مطابقة «%s» بالبحث بالاسم بدون السنة", parsed.title
+            )
+
     if not results:
         logger.info("لا توجد نتيجة في TMDB لـ: %s", parsed.searchable)
         return None

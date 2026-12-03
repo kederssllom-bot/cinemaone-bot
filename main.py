@@ -47,8 +47,8 @@ from config import settings
 from database import Database
 from locales import TEXT
 from middlewares import DatabaseMiddleware, SubscriptionMiddleware, UserStateMiddleware
-from services import notify_admin
-from tmdb_api import TMDBClient
+from services import notify_admin, set_translator
+from tmdb_api import OverviewTranslator, TMDBClient
 from user_handlers import chat_router
 from user_handlers import router as user_router
 
@@ -667,10 +667,19 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
 
     db = Database(settings.database_path)
+    # مترجم القصة: Google Translate المجاني أولاً، ثم OpenRouter كبديل
+    translator = OverviewTranslator(
+        ai_api_key=settings.ai_api_key,
+        ai_base_url=settings.ai_base_url,
+        ai_model=settings.ai_model,
+        ai_models=settings.ai_models,
+    )
+    set_translator(translator)
     tmdb = TMDBClient(
         api_key=settings.tmdb_api_key,
         language=settings.tmdb_language,
         fallback_language=settings.tmdb_fallback_language,
+        translator=translator,
     )
     ai = AIAssistant(
         api_key=settings.ai_api_key,

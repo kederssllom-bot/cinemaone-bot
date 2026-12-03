@@ -13,16 +13,103 @@ archive_parser.py — استخراج اسم العمل وسنته من ملفا�
     * سنة الإنتاج إن وُجدت.
     * جودة الفيديو.
 
+كما يقرأ الكابشن (تعليق الملف) وهو غالباً متعدد الأسطر، فيستخرج منه
+العنوان الإنجليزي من أول سطر نظيف، ويتخلّص من:
+
+    * معرّفات تيلجرام (@username) والروابط (t.me/...).
+    * الإيموجيات ورموز الفواصل (🔹 | • —).
+    * الكلمات العربية الشائعة في وصف الفيديوهات (الجودة، مترجم، مدبلج،
+      كامل، فيلم، مسلسل، حصرياً، مشاهدة، تحميل).
+    * رموز المنصات والجودات (DSNP، NF، AMZN، HMAX، ATVP، WEBRip،
+      WEB-DL، HDRip، HDCAM، DVDRip، x265، HEVC، 10bit، AAC، DD5.1).
+    * سطور الحقوق والمعرّفات في أسفل الكابشن (لا يُؤخذ منها العنوان).
+
 ثم يُستعمل الاسم والسنة للبحث في TMDB عبر clean_query في tmdb_api.py.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
-# الأنماط
+# أنماط معرّفات تيلجرام والروابط
+# ---------------------------------------------------------------------------
+# روابط تيليجرام (بصيغة كاملة أو مختصرة): https://t.me/xxx أو t.me/xxx
+TELEGRAM_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/\S*",
+    re.IGNORECASE,
+)
+
+# أي رابط آخر (http/https/www)
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+# معرّف تيليجرام: @username  (لا يُلتقط لو كان جزءاً من بريد إلكتروني)
+TELEGRAM_HANDLE_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_]{2,}")
+
+# ---------------------------------------------------------------------------
+# الإيموجيات ورموز الفواصل
+# ---------------------------------------------------------------------------
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF"   # الرموز التعبيرية (🔹 🎬 ⚠️ …)
+    "\U0001F1E6-\U0001F1FF"   # أعلام الدول
+    "\u2190-\u21FF"           # الأسهم
+    "\u2300-\u23FF"           # رموز تقنية (⏱ ⏳ ▶ …)
+    "\u25A0-\u27BF"           # الأشكال الهندسية (★ ✔ ▪ …)
+    "\u2B00-\u2BFF"
+    "\uFE0F\u200D]"           # محدّدات الإيموجي
+)
+
+# رموز الفواصل بين أجزاء العنوان
+SEPARATOR_RE = re.compile(
+    r"[|•▸▪◾▶▷➤⟫»›⇒→\u2014\u2013~]"
+)
+
+# ---------------------------------------------------------------------------
+# الكلمات العربية الشائعة في وصف الفيديوهات
+# ---------------------------------------------------------------------------
+ARABIC_NOISE_WORDS: tuple[str, ...] = (
+    # الجودة
+    "الجودة", "بالجودة", "جودة", "بجودة", "بدقة",
+    # الترجمة والدبلجة
+    "مترجم", "مترجمة", "مترجمه", "مدبلج", "مدبلجة", "ترجمة",
+    # نوع المحتوى
+    "كامل", "كاملة", "فيلم", "مسلسل", "حلقات", "حلقة",
+    # التسويق
+    "حصريا", "حصري", "مشاهدة", "تحميل", "مجانا", "مباشر",
+)
+
+# سطور الحقوق والمعرّفات (تُتجاهل عند استخراج العنوان)
+CREDIT_LINE_KEYWORDS: tuple[str, ...] = (
+    # عربية
+    "حقوق", "محفوظ", "محفوظة", "تابعونا", "اشترك", "اشتركوا",
+    "انضم", "قناتنا", "النشر", "الملكية", "الجميع",
+    # english
+    "rights reserved", "all rights", "copyright", "subscribe",
+    "follow us", "join us", "join our", "our channel", "telegram",
+    "website", "www.", "powered by", "made with",
+)
+
+
+def _word_pattern(words: Sequence[str]) -> str:
+    """
+    بناء نمط كلمات يتجاهل التشكيل العربي في نهاية الكلمة.
+
+    مثال: «حصرياً» تُطابَق بالكلمة «حصريا» مع علامة التشكيل.
+    """
+    parts = [re.escape(word) + r"[\u064B-\u065F\u0670]*" for word in words]
+    return r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)"
+
+
+# نمط الكلمات العربية الشائعة (تُحذف من الكابشن)
+ARABIC_NOISE_RE = re.compile(_word_pattern(ARABIC_NOISE_WORDS))
+
+# أحرف لاتينية (تُستعمل للتأكد أن الاسم المستخرج إنجليزي)
+LATIN_RE = re.compile(r"[A-Za-z]")
+
+# ---------------------------------------------------------------------------
+# أنماط
 # ---------------------------------------------------------------------------
 # امتدادات الملفات (تُحذف من نهاية الاسم)
 EXTENSION_RE = re.compile(
@@ -49,7 +136,7 @@ SEASON_EPISODE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:الموسم|الحلقة|الحلقه|سلسلة)\s*\d{1,3}"),
 )
 
-# رموز الجودة والمصدر والترميز — تُحذف من الاسم
+# رموز الجودة والمصدر والترميز والمنصّات — تُحذف من الاسم
 JUNK_WORDS: tuple[str, ...] = (
     # الجودة
     "2160p", "1440p", "1080p", "1080i", "720p", "576p", "480p", "360p", "240p",
@@ -57,14 +144,17 @@ JUNK_WORDS: tuple[str, ...] = (
     # المصدر
     "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "remux", "webrip",
     "web-dl", "webdl", "web", "hdtv", "dvdrip", "dvd", "dvd5", "dvd9",
-    "hdrip", "camrip", "telesync", "scr",
+    "hdrip", "camrip", "telesync", "scr", "hdcam",
+    # رموز المنصّات (Disney+ / Netflix / Amazon / HBO Max / Apple TV+)
+    "dsnp", "nf", "amzn", "hmax", "atvp", "hbo",
     # الترميز والصوت
     "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "vp9", "xvid",
     "10bit", "8bit", "aac", "aac2", "ac3", "eac3", "dts", "dts-hd", "truehd",
-    "atmos", "ddp", "flac", "opus",
+    "atmos", "ddp", "dd5.1", "dd7.1", "ddp5.1", "ddp7.1", "flac", "opus",
     # الإصدارات والوسوم
     "subs", "subbed", "dubbed", "multi", "dual", "repack", "proper",
     "internal", "limited", "complete", "torrent", "yify", "rarbg",
+    "retail", "unrated", "imax", "extended", "remastered",
     # لغات الترجمة الشائعة في أسماء الملفات
     "arabic", "ara", "dub", "sub", "tam", "hindi",
 )
@@ -105,6 +195,15 @@ EDGE_JUNK_RE = re.compile(r"^[\s\-–—:;,.|_]+|[\s\-–—:;,.|_]+$")
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts",
     ".webm", ".m4v", ".mpg", ".mpeg", ".3gp", ".ogv", ".vob", ".mp4v",
+)
+
+# أسماء عامة لا تصلح أن تكون عنوان عمل (تُفضَّل المصادر الأخرى)
+WEAK_TITLES: frozenset[str] = frozenset(
+    {
+        "video", "videos", "file", "files", "movie", "movies", "film",
+        "clip", "download", "downloaded", "unknown", "untitled", "test",
+        "media", "vid", "part", "sample", "new", "copy", "final",
+    }
 )
 
 
@@ -221,28 +320,77 @@ def _clean_title(text: str) -> str:
     return EDGE_JUNK_RE.sub("", cleaned).strip()
 
 
-def parse_media_name(*sources: str | None) -> ParsedName:
+# ---------------------------------------------------------------------------
+# تنظيف الكابشن
+# ---------------------------------------------------------------------------
+def _strip_identifiers(text: str) -> str:
+    """حذف معرّفات تيلجرام (@username) والروابط (t.me/... وغيرها)."""
+    cleaned = TELEGRAM_LINK_RE.sub(" ", text)
+    cleaned = URL_RE.sub(" ", cleaned)
+    cleaned = TELEGRAM_HANDLE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _remove_emoji(text: str) -> str:
+    """حذف الإيموجيات من النص."""
+    return EMOJI_RE.sub(" ", text)
+
+
+def _is_credit_line(text: str) -> bool:
+    """هل هذا سطر حقوق أو معرّفات (لا يُؤخذ منه اسم العمل)؟"""
+    lowered = (text or "").lower()
+    for keyword in CREDIT_LINE_KEYWORDS:
+        if keyword in lowered:
+            return True
+    return False
+
+
+def _first_cut_index(text: str) -> int | None:
+    """موضع أول رمز فاصل أو كلمة عربية في النص (لقطعه)."""
+    positions: list[int] = []
+    match = SEPARATOR_RE.search(text)
+    if match:
+        positions.append(match.start())
+    match = ARABIC_NOISE_RE.search(text)
+    if match:
+        positions.append(match.start())
+    if not positions:
+        return None
+    return min(positions)
+
+
+def _title_from_line(line: str) -> str:
     """
-    تحليل أسماء الملفات/التعليقات واستخراج اسم العمل وسنته وجودته.
+    استخراج اسم العمل من سطر واحد.
 
-    تُجرّب المصادر بالترتيب ويُعتمد أول مصدر ينتج اسماً غير فارغ.
+    تُحذف معرّفات تيلجرام والروابط والإيموجيات، ثم يُؤخذ الجزء السابق
+    لأول رمز فاصل أو كلمة عربية (وهو عادةً العنوان الإنجليزي).
     """
-    for source in sources:
-        if not source:
-            continue
-        parsed = _parse_one(source)
-        if parsed.title:
-            return parsed
-    return ParsedName()
+    text = _strip_identifiers(line)
+    text = _remove_emoji(text)
+
+    cut = _first_cut_index(text)
+    head = text[:cut].strip() if cut is not None else text.strip()
+    if head and LATIN_RE.search(head):
+        return head
+
+    # لا يوجد عنوان إنجليزي قبل أول رمز/كلمة ← حذف الكلمات العربية
+    # ورموز الفواصل من السطر كله (كحالة: «فيلم مترجم بجودة WEB-DL»).
+    fallback = ARABIC_NOISE_RE.sub(" ", text)
+    fallback = SEPARATOR_RE.sub(" ", fallback)
+    fallback = re.sub(r"\s+", " ", fallback).strip()
+    return fallback
 
 
-def _parse_one(raw: str) -> ParsedName:
-    """تحليل نص واحد (اسم ملف أو تعليق)."""
-    text = (raw or "").strip()
-    if not text:
-        return ParsedName()
+def _build_parsed(text: str, quality: str) -> ParsedName:
+    """
+    تحويل اسم مرشَّح إلى (اسم + سنة + جودة + موسم + حلقة).
 
-    quality = detect_quality(text)
+    ينظّف الأقواس والرموز و Quality ومطابقة رموز المنصّات والجودات.
+    """
+    year: int | None = None
+    season: int | None = None
+    episode: int | None = None
 
     # 1) حذف الامتداد
     text = EXTENSION_RE.sub("", text)
@@ -280,3 +428,84 @@ def _parse_one(raw: str) -> ParsedName:
         season=season,
         episode=episode,
     )
+
+
+def _title_score(parsed: ParsedName) -> int:
+    """
+    تقييم اسم مستخرج لاختيار الأفضل بين اسم الملف والكابشن.
+
+    تُفضَّل الأسماء التي تحمل سنة واسماً إنجليزياً واضحاً، وتُستبعد
+    الأسماء العامة (video / file / movie …).
+    """
+    title = (parsed.title or "").strip().lower()
+    score = 0
+    if title in WEAK_TITLES:
+        score -= 10
+    if parsed.year:
+        score += 3
+    if len(title) >= 3:
+        score += 1
+    if LATIN_RE.search(title):
+        score += 1
+    return score
+
+
+def parse_media_name(*sources: str | None) -> ParsedName:
+    """
+    تحليل أسماء الملفات/التعليقات واستخراج اسم العمل وسنته وجودته.
+
+    تُجرّب المصادر بالترتيب (اسم الملف ثم الكابشن) ويُعتمد أفضل نتيجة:
+    الاسم الإنجليزي من أول سطر نظيف، مع الأفضلية للاسم الذي يحمل سنة.
+    """
+    best: ParsedName | None = None
+
+    for source in sources:
+        if not source:
+            continue
+        parsed = _parse_one(source)
+        if not parsed.title:
+            continue
+        if best is None or _title_score(parsed) > _title_score(best):
+            best = parsed
+
+    return best or ParsedName()
+
+
+def _parse_one(raw: str) -> ParsedName:
+    """
+    تحليل نص واحد (اسم ملف أو تعليق).
+
+    النصوص متعدّدة الأسطر (الكابشن) تُقرأ سطراً سطراً: يؤخذ أول سطر
+    نظيف (قبل أي رمز فاصل أو كلمة عربية) ولا تُؤخذ سطور الحقوق أو
+    المعرّفات في الأسفل.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ParsedName()
+
+    quality = detect_quality(text)
+    fallback: ParsedName | None = None
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+
+        candidate = _title_from_line(line)
+        if not candidate:
+            continue
+        if _is_credit_line(candidate):
+            continue
+
+        parsed = _build_parsed(candidate, quality)
+        if not parsed.title:
+            continue
+        # أسماء عامة (video / file / movie …) ليست عنوان عمل ← تخطَّ السطر
+        if parsed.title.strip().lower() in WEAK_TITLES:
+            continue
+        if LATIN_RE.search(parsed.title):
+            return parsed
+        if fallback is None:
+            fallback = parsed
+
+    return fallback or ParsedName(quality=quality)

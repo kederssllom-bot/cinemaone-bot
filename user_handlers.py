@@ -63,6 +63,7 @@ from services import (
     build_movie_caption,
     deliver_episode,
     deliver_movie_file,
+    ensure_arabic_overview,
     format_number,
     notify_admin,
     pick_best_episode,
@@ -175,6 +176,7 @@ async def render_movie(
         is_series=movie.get("media_type") == "tv",
     )
 
+    await ensure_arabic_overview(movie)
     caption = build_movie_caption(
         movie,
         lang,

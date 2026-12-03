@@ -31,6 +31,7 @@ from aiogram.types import (
 
 from config import Settings
 from locales import escape_html, tr
+from tmdb_api import OverviewTranslator, overview_needs_translation
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,108 @@ QUALITY_RANKS: dict[str, int] = {
     "720p": 1, "hd": 1,
     "480p": 0, "sd": 0,
 }
+
+
+# ---------------------------------------------------------------------------
+# القصة العربية: ترجمة تلقائية عند غيابها من TMDB
+# ---------------------------------------------------------------------------
+# مترجم القصة المشترك (يُضبط عند بدء التشغيل من main.py)
+_TRANSLATOR: OverviewTranslator | None = None
+
+
+def set_translator(translator: OverviewTranslator | None) -> None:
+    """
+    ضبط مترجم القصة المشترك.
+
+    يُستدعى عند بدء التشغيل كي تستعمل طبقة TMDB وطبقة الخدمات
+    مترجماً واحداً (مع تخزين مؤقت مشترك للنصوص المترجمة).
+    """
+    global _TRANSLATOR
+    if translator is not None:
+        _TRANSLATOR = translator
+
+
+def get_translator() -> OverviewTranslator:
+    """
+    الحصول على مترجم القصة (ينشئه من إعدادات الذكاء الاصطناعي عند الحاجة).
+
+    المسار الأساسي: Google Translate المجاني.
+    المسار الاحتياطي: OpenRouter بالمفتاح الموجود في الإعدادات.
+    """
+    global _TRANSLATOR
+    if _TRANSLATOR is None:
+        from config import settings as app_settings
+
+        _TRANSLATOR = OverviewTranslator(
+            ai_api_key=getattr(app_settings, "ai_api_key", None),
+            ai_base_url=getattr(app_settings, "ai_base_url", ""),
+            ai_model=getattr(app_settings, "ai_model", ""),
+            ai_models=getattr(app_settings, "ai_models", ()),
+        )
+    return _TRANSLATOR
+
+
+async def ensure_arabic_overview(
+    movie: dict[str, Any],
+    *,
+    translator: OverviewTranslator | None = None,
+) -> dict[str, Any]:
+    """
+    ضمان وجود قصة عربية سليمة قبل بناء نص المنشور.
+
+    الحالات التي تُترجم فيها القصة تلقائياً:
+        * القصة العربية فارغة (أفلام 2026 الحديثة مثلاً).
+        * القصة العربية مطابقة للقصة الإنجليزية.
+        * القصة العربية إنجليزية أصلاً (لا تحوي أحرفاً عربية).
+
+    تُرجع نفس القاموس بعد تحديث حقل «overview» (المُعدَّل في مكانه).
+    """
+    if not isinstance(movie, dict):
+        return movie
+
+    arabic = (movie.get("overview") or "").strip()
+    english = (movie.get("overview_en") or "").strip()
+    if not overview_needs_translation(arabic, english):
+        return movie
+
+    translator = translator or get_translator()
+    try:
+        translated = await translator.translate_to_arabic(english)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.warning("تعذّرت ترجمة القصة إلى العربية: %s", exc)
+        return movie
+
+    if translated:
+        movie["overview"] = translated
+    return movie
+
+
+def story_blocks(movie: dict[str, Any]) -> tuple[str, str]:
+    """
+    قصّتا القصة المعروضة: (العربية، الإنجليزية).
+
+    القاعدة: الاقتباس الأول عربي والاقتباس الثاني إنجليزي دائماً.
+    وإن تعذّرت القصة العربية تُعرض القصة الإنجليزية مرة واحدة فقط
+    (لا تُكرَّر مرتين).
+    """
+    arabic = (movie.get("overview") or "").strip()
+    english = (movie.get("overview_en") or "").strip()
+
+    if arabic and english:
+        # القصة العربية تطابق الإنجليزية (الترجمة لم تُنفَّذ) ← تُعرض مرة واحدة
+        if _same_text(arabic, english):
+            arabic = ""
+
+    return arabic, english
+
+
+def _same_text(first: str, second: str) -> bool:
+    """مقارنة نصين بعد تجاهل المسافات وعلامات الترقيم."""
+    def normalize(text: str) -> str:
+        return re.sub(r"[\s.,،؛;:!?\"'«»()\[\]—-]+", "", text).lower()
+
+    return normalize(first) == normalize(second)
+
 
 
 # ---------------------------------------------------------------------------
@@ -227,8 +330,7 @@ def build_movie_caption(
     lines.append("")
     lines.append(tr("post_story_series" if is_series else "post_story_movie", lang))
 
-    overview_ar = (movie.get("overview") or "").strip()
-    overview_en = (movie.get("overview_en") or "").strip()
+    overview_ar, overview_en = story_blocks(movie)
     if overview_ar:
         lines.append(f"<blockquote>{overview_ar}</blockquote>")
     if overview_en:
@@ -299,8 +401,7 @@ def build_channel_caption(
     lines.append(tr("post_separator", lang))
     lines.append(tr("post_story_series" if is_series else "post_story_movie", lang))
 
-    overview_ar = (movie.get("overview") or "").strip()
-    overview_en = (movie.get("overview_en") or "").strip()
+    overview_ar, overview_en = story_blocks(movie)
     if overview_ar:
         lines.append(f"<blockquote>{overview_ar}</blockquote>")
     if overview_en:
@@ -332,6 +433,7 @@ async def send_movie_card(
     يرسل الصورة مع النص كتعليق، وإن تعذّر إرسال الصورة (حجم أو نوع غير
     مدعوم) يُرسل النص وحده — فلا يفشل العرض أبداً.
     """
+    await ensure_arabic_overview(movie)
     caption = build_movie_caption(
         movie,
         lang,
