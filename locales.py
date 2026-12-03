@@ -773,6 +773,122 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "📥 إضافة حلقات لعمل منشور",
         "en": "📥 Add episodes to a published title",
     },
+    "admin_btn_archive_drafts": {
+        "ar": "📥 مسودات الأرشيف الجاهزة",
+        "en": "📥 Ready archive drafts",
+    },
+    "admin_archive_drafts_title": {
+        "ar": (
+            "📥 <b>مسودات الأرشيف الجاهزة</b> ({count})\n\n"
+            "اضغط «👁️ معاينة ونشر» لمعاينة البطاقة كما ستظهر في القناة،\n"
+            "أو «🚀 نشر الكل تلقائياً» لنشرها دفعة واحدة."
+        ),
+        "en": (
+            "📥 <b>Ready archive drafts</b> ({count})\n\n"
+            "Tap “👁️ Preview & publish” to see the post exactly as it will "
+            "appear in the channel, or “🚀 Publish all” to publish them all.",
+        ),
+    },
+    "admin_archive_drafts_empty": {
+        "ar": (
+            "لا توجد مسودات جاهزة حالياً.\n"
+            "ارفع ملف فيديو إلى قناة الأرشيف وسيُفهرس تلقائياً."
+        ),
+        "en": (
+            "There are no ready drafts yet.\n"
+            "Upload a video to the archive channel and it will be indexed "
+            "automatically."
+        ),
+    },
+    "admin_archive_publish_all": {
+        "ar": "🚀 نشر الكل تلقائياً",
+        "en": "🚀 Publish all automatically",
+    },
+    "admin_archive_publish_all_yes": {
+        "ar": "✅ نعم، انشر الكل",
+        "en": "✅ Yes, publish all",
+    },
+    "admin_archive_publish_all_no": {
+        "ar": "❌ إلغاء",
+        "en": "❌ Cancel",
+    },
+    "admin_archive_publish_all_confirm": {
+        "ar": (
+            "🚀 <b>نشر {count} مسودة</b> في القناة الرئيسية؟\n\n"
+            "يُنشر كل عمل تباعاً بفاصل 3 ثوانٍ لتفادي حدود تيلجرام."
+        ),
+        "en": (
+            "🚀 <b>Publish {count} drafts</b> to the main channel?\n\n"
+            "Each title is published in turn with a 3-second gap to avoid "
+            "Telegram rate limits."
+        ),
+    },
+    "admin_archive_publishing": {
+        "ar": "⏳ جارٍ نشر {count} مسودة في القناة…",
+        "en": "⏳ Publishing {count} drafts to the channel…",
+    },
+    "admin_archive_publish_all_done": {
+        "ar": "🚀 اكتمل النشر: نجحت {published} مسودة، فشلت {failed}.",
+        "en": "🚀 Publishing finished: {published} succeeded, {failed} failed.",
+    },
+    "admin_archive_confirm_publish": {
+        "ar": "✅ تأكيد ونشر في القناة",
+        "en": "✅ Confirm & publish to channel",
+    },
+    "admin_archive_edit_text": {
+        "ar": "✏️ تعديل النص",
+        "en": "✏️ Edit text",
+    },
+    "admin_archive_change_tmdb": {
+        "ar": "🔍 تغيير نتيجة TMDB",
+        "en": "🔍 Change TMDB result",
+    },
+    "admin_archive_delete": {
+        "ar": "🗑️ حذف المسودة",
+        "en": "🗑️ Delete draft",
+    },
+    "admin_archive_back_list": {
+        "ar": "↩️ رجوع إلى قائمة المسودات",
+        "en": "↩️ Back to the drafts list",
+    },
+    "admin_archive_edit_prompt": {
+        "ar": "✏️ أرسل النص الجديد للمنشور (سيُستعمل كما هو):",
+        "en": "✏️ Send the new post text (it will be used as is):",
+    },
+    "admin_archive_text_updated": {
+        "ar": "✏️ تم تحديث نص المسودة. هذه هي المعاينة قبل النشر:",
+        "en": "✏️ Draft text updated. Here is the preview before publishing:",
+    },
+    "admin_archive_tmdb_prompt": {
+        "ar": "🔍 أرسل اسم العمل كما هو في TMDB للبحث عن نتيجة بديلة:",
+        "en": "🔍 Send the title as it appears on TMDB to find an alternative:",
+    },
+    "admin_archive_tmdb_empty": {
+        "ar": "🔍 لا توجد نتائج مطابقة.",
+        "en": "🔍 No matching results.",
+    },
+    "admin_archive_tmdb_updated": {
+        "ar": "🔍 تم تحديث نتيجة TMDB. هذه هي المعاينة قبل النشر:",
+        "en": "🔍 TMDB result updated. Here is the preview before publishing:",
+    },
+    "admin_archive_draft_published": {
+        "ar": "✅ تم نشر العمل في القناة الرئيسية.",
+        "en": "✅ The title has been published to the main channel.",
+    },
+    "admin_archive_draft_deleted": {
+        "ar": "🗑️ تم حذف المسودة.",
+        "en": "🗑️ The draft has been deleted.",
+    },
+    "admin_archive_draft_unmatched": {
+        "ar": (
+            "⚠️ لم يُطابق هذا الملف مع أي عمل في TMDB.\n"
+            "استعمل «🔍 تغيير نتيجة TMDB» لاختيار العمل الصحيح."
+        ),
+        "en": (
+            "⚠️ This file did not match any TMDB title.\n"
+            "Use “🔍 Change TMDB result” to pick the right one."
+        ),
+    },
     "admin_btn_custom": {
         "ar": "🧰 صانع المنشورات",
         "en": "🧰 Custom post builder",

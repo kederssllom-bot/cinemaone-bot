@@ -19,6 +19,7 @@ admin_handlers.py — لوحة إدارة القناة (Admin Panel)
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import secrets
@@ -42,6 +43,10 @@ from aiogram.types import (
 from bulk_import import import_rows, parse_csv
 from database import Database
 from keyboards import (
+    admin_archive_draft_preview_keyboard,
+    admin_archive_draft_search_keyboard,
+    admin_archive_drafts_keyboard,
+    admin_archive_publish_all_keyboard,
     admin_custom_buttons_keyboard,
     admin_episodes_staging_keyboard,
     admin_menu_keyboard,
@@ -109,6 +114,8 @@ class AdminFlow(StatesGroup):
     waiting_custom_buttons = State()  # أزرار المنشور المخصص
     waiting_import = State()        # انتظار ملف CSV للاستيراد
     waiting_force_sub = State()     # انتظار قناة اشتراك إجباري
+    waiting_archive_text = State()  # تعديل نص منشور مسودة الأرشيف
+    waiting_archive_search = State()  # تغيير نتيجة TMDB لمسودة الأرشيف
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +399,9 @@ async def cmd_admin(message: Message, db: Database, settings: Any, lang: str) ->
     await message.answer(
         text=tr("admin_menu_title", lang, channel=channel_name(lang)),
         parse_mode="HTML",
-        reply_markup=admin_menu_keyboard(lang),
+        reply_markup=admin_menu_keyboard(
+            lang, await db.count_archive_drafts(status="pending")
+        ),
     )
 
 
@@ -405,7 +414,9 @@ async def cb_admin_menu(callback: CallbackQuery, db: Database, settings: Any, la
     await callback.message.answer(
         text=tr("admin_menu_title", lang, channel=channel_name(lang)),
         parse_mode="HTML",
-        reply_markup=admin_menu_keyboard(lang),
+        reply_markup=admin_menu_keyboard(
+            lang, await db.count_archive_drafts(status="pending")
+        ),
     )
     await callback.answer()
 
@@ -891,6 +902,10 @@ async def on_admin_episode(
         size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
         duration=message.video.duration if message.video else None,
     )
+
+    # إن كان لهذه الرسالة مسودة مفهرسة مسبقاً فهي ليست جديدة:
+    # تُوسم «مرتبطة» فتختفي من قائمة المسودات الجاهزة (تفادياً للتكرار).
+    await db.link_archive_draft(archive_chat, archive_message)
 
     staged_ids = list(data.get("staged_message_ids") or [])
     staged_ids.append(message.message_id)
@@ -1798,3 +1813,568 @@ async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
     except Exception as exc:  # pragma: no cover - نظام الملفات / الشبكة
         logger.error("فشل إنشاء النسخة الاحتياطية: %s", exc)
         return False
+
+
+# ===========================================================================
+# 10) مسودات الأرشيف: الفهرسة التلقائية والنشر الجماعي
+# ===========================================================================
+def _draft_id_from_callback(callback: CallbackQuery) -> int | None:
+    """استخراج رقم المسودة من بيانات الزر (adm:adr:xxx:{id})."""
+    parts = (callback.data or "").split(":")
+    try:
+        return int(parts[3])
+    except (IndexError, ValueError):
+        return None
+
+
+def draft_to_movie(draft: dict[str, Any]) -> dict[str, Any]:
+    """تحويل مسودة الأرشيف إلى قالب عمل تُبنى منه بطاقة المنشور."""
+    return {
+        "id": 0,
+        "code": "",
+        "media_type": draft.get("media_type") or "movie",
+        "title": draft.get("title") or "",
+        "title_en": draft.get("title") or "",
+        "title_ar": draft.get("title_ar"),
+        "year": draft.get("year"),
+        "overview": draft.get("overview") or "",
+        "overview_en": draft.get("overview_en") or "",
+        "poster_path": draft.get("poster_path"),
+        "rating": float(draft.get("rating") or 0),
+        "genres": list(draft.get("genres") or []),
+        "runtime": draft.get("runtime"),
+        "total_seasons": int(draft.get("total_seasons") or 0),
+        "total_episodes": int(draft.get("total_episodes") or 0),
+        "custom_caption": draft.get("custom_caption"),
+    }
+
+
+async def send_archive_draft_preview(
+    bot: Any,
+    chat_id: int,
+    draft: dict[str, Any],
+    lang: str,
+) -> Message:
+    """معاينة بطاقة مسودة الأرشيف كما ستظهر في القناة."""
+    movie = draft_to_movie(draft)
+    caption = draft.get("custom_caption") or build_channel_caption(
+        movie,
+        lang=lang,
+        views=0,
+        episodes_count=1,
+        seasons_count=1,
+    )
+    if not draft.get("tmdb_id"):
+        caption = f"{tr('admin_archive_draft_unmatched', lang)}\n\n{caption}"
+
+    keyboard = admin_archive_draft_preview_keyboard(int(draft["id"]), lang)
+    poster = draft.get("poster_path")
+
+    if poster:
+        try:
+            return await bot.send_photo(
+                chat_id=chat_id,
+                photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال بوستر معاينة المسودة: %s", exc)
+
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+async def publish_archive_draft(
+    bot: Any,
+    settings: Any,
+    db: Database,
+    draft: dict[str, Any],
+    lang: str,
+) -> tuple[bool, str]:
+    """
+    نشر مسودة الأرشيف في القناة الرئيسية.
+
+    تُنشأ نسخة العمل (movie) مع حلقة واحدة مرتبطة برسالة الأرشيف، ثم
+    يُنشر المنشور بالطريقة المعتادة. عند النجاح تُوسم المسودة «منشورة».
+    """
+    code = await generate_code(db)
+    movie_id = await db.create_movie(
+        code=code,
+        media_type=draft.get("media_type") or "movie",
+        title_ar=draft.get("title_ar") or draft.get("title") or "—",
+        title_en=draft.get("title") or "—",
+        year=draft.get("year"),
+        overview=draft.get("overview") or "",
+        overview_en=draft.get("overview_en") or "",
+        poster_path=draft.get("poster_path"),
+        backdrop_path=draft.get("backdrop_path"),
+        rating=float(draft.get("rating") or 0),
+        genres=list(draft.get("genres") or []),
+        runtime=draft.get("runtime"),
+        total_seasons=int(draft.get("total_seasons") or 0),
+        total_episodes=int(draft.get("total_episodes") or 0),
+        tmdb_id=draft.get("tmdb_id"),
+    )
+
+    await db.add_episode(
+        movie_id,
+        season=int(draft.get("season") or 1),
+        episode=int(draft.get("episode") or 1),
+        title=None,
+        quality=draft.get("quality") or "720p",
+        file_id=draft.get("file_id"),
+        file_unique_id=draft.get("file_unique_id"),
+        archive_chat_id=int(draft.get("archive_chat_id") or 0),
+        archive_message_id=int(draft.get("archive_message_id") or 0),
+        size_mb=float(draft.get("size_mb") or 0),
+        duration=draft.get("duration"),
+    )
+
+    if draft.get("custom_caption"):
+        await db.update_movie(movie_id, custom_caption=draft["custom_caption"])
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        return False, "تعذّر إنشاء سجل العمل."
+
+    ok, error = await publish_movie(bot, settings, db, movie, lang)
+    if ok:
+        await db.update_archive_draft(
+            int(draft["id"]), status="published", movie_id=movie_id
+        )
+    return ok, error
+
+
+@router.callback_query(F.data == "adm:adr:list")
+async def cb_admin_archive_drafts(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """عرض قائمة المسودات الجاهزة من قناة الأرشيف."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    drafts = await db.list_archive_drafts(status="pending", limit=50)
+    if not drafts:
+        await callback.message.answer(
+            text=tr("admin_archive_drafts_empty", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("admin_archive_drafts_title", lang, count=len(drafts)),
+        parse_mode="HTML",
+        reply_markup=admin_archive_drafts_keyboard(drafts, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:adr:view:"))
+async def cb_admin_archive_draft_view(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """معاينة بطاقة المسودة كما ستظهر في القناة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    draft = await db.get_archive_draft(draft_id) if draft_id else None
+    if draft is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await send_archive_draft_preview(
+        callback.message.bot, callback.message.chat.id, draft, lang
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:adr:pub:"))
+async def cb_admin_archive_draft_publish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """تأكيد نشر مسودة الأرشيف في القناة الرئيسية."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    draft = await db.get_archive_draft(draft_id) if draft_id else None
+    if draft is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    ok, error = await publish_archive_draft(
+        callback.message.bot, settings, db, draft, lang
+    )
+    if ok:
+        await callback.message.answer(
+            text=tr("admin_archive_draft_published", lang),
+            parse_mode="HTML",
+            reply_markup=admin_archive_drafts_keyboard(
+                await db.list_archive_drafts(status="pending", limit=50), lang
+            ),
+        )
+    else:
+        await callback.message.answer(
+            text=f"⚠️ {error or 'unknown error'}",
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:adr:edit:"))
+async def cb_admin_archive_draft_edit(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء تعديل نص منشور المسودة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    if not draft_id or await db.get_archive_draft(draft_id) is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await state.set_state(AdminFlow.waiting_archive_text)
+    await state.update_data(archive_draft_id=draft_id)
+    await callback.message.answer(
+        text=tr("admin_archive_edit_prompt", lang),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_archive_text)
+async def on_admin_archive_text(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """حفظ النص الجديد للمسودة ثم إعادة عرض المعاينة."""
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    draft_id = data.get("archive_draft_id")
+    text = (message.text or "").strip()
+    await state.clear()
+
+    if not draft_id or not text:
+        await message.answer(
+            text=tr("admin_archive_edit_prompt", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    await db.update_archive_draft(int(draft_id), custom_caption=text)
+    draft = await db.get_archive_draft(int(draft_id))
+
+    await message.answer(
+        text=tr("admin_archive_text_updated", lang),
+        parse_mode="HTML",
+    )
+    if draft is not None:
+        await send_archive_draft_preview(
+            message.bot, message.chat.id, draft, lang
+        )
+
+
+@router.callback_query(F.data.startswith("adm:adr:tmdb:"))
+async def cb_admin_archive_draft_tmdb(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء البحث عن نتيجة TMDB بديلة للمسودة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    if not draft_id or await db.get_archive_draft(draft_id) is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await state.set_state(AdminFlow.waiting_archive_search)
+    await state.update_data(archive_draft_id=draft_id)
+    await callback.message.answer(
+        text=tr("admin_archive_tmdb_prompt", lang),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_archive_search)
+async def on_admin_archive_search(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """البحث في TMDB وعرض النتائج لاختيار نتيجة بديلة للمسودة."""
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    draft_id = data.get("archive_draft_id")
+    query = (message.text or "").strip()
+    await state.clear()
+
+    if not draft_id or not query:
+        return
+
+    try:
+        results = await tmdb.search(query, limit=5)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل البحث في TMDB: %s", exc)
+        results = []
+
+    if not results:
+        await message.answer(
+            text=tr("admin_archive_tmdb_empty", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    await state.update_data(
+        archive_draft_id=int(draft_id),
+        archive_results=results,
+    )
+    await message.answer(
+        text=tr("admin_search_results", lang, count=len(results)),
+        parse_mode="HTML",
+        reply_markup=admin_archive_draft_search_keyboard(
+            int(draft_id), results, lang
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:adr:pick:"))
+async def cb_admin_archive_draft_pick(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """تطبيق نتيجة TMDB المختارة على المسودة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        draft_id = int(parts[3])
+        index = int(parts[4])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    results = data.get("archive_results") or []
+    if index < 0 or index >= len(results):
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    chosen = results[index]
+    details = None
+    try:
+        details = await tmdb.get_details(
+            str(chosen.get("media_type") or "movie"),
+            int(chosen.get("tmdb_id") or 0),
+        )
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل جلب التفاصيل: %s", exc)
+    details = details or chosen
+
+    await db.update_archive_draft(
+        draft_id,
+        media_type=str(details.get("media_type") or "movie"),
+        title=str(details.get("title") or details.get("original_title") or ""),
+        title_ar=details.get("title_ar"),
+        year=details.get("year"),
+        overview=details.get("overview") or "",
+        overview_en=details.get("overview_en") or "",
+        poster_path=details.get("poster_path"),
+        backdrop_path=details.get("backdrop_path"),
+        rating=float(details.get("rating") or 0),
+        genres=list(details.get("genres") or []),
+        runtime=details.get("runtime"),
+        total_seasons=int(details.get("total_seasons") or 0),
+        total_episodes=int(details.get("total_episodes") or 0),
+        tmdb_id=details.get("tmdb_id"),
+    )
+    await state.clear()
+
+    draft = await db.get_archive_draft(draft_id)
+    await callback.message.answer(
+        text=tr("admin_archive_tmdb_updated", lang),
+        parse_mode="HTML",
+    )
+    if draft is not None:
+        await send_archive_draft_preview(
+            callback.message.bot, callback.message.chat.id, draft, lang
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:adr:del:"))
+async def cb_admin_archive_draft_delete(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """حذف مسودة الأرشيف دون نشرها."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    if not draft_id:
+        await callback.answer()
+        return
+
+    await db.delete_archive_draft(draft_id)
+    await callback.message.answer(
+        text=tr("admin_archive_draft_deleted", lang),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:adr:all")
+async def cb_admin_archive_publish_all(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """طلب تأكيد النشر الجماعي لكل المسودات الجاهزة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    drafts = await db.list_archive_drafts(status="pending", limit=50)
+    if not drafts:
+        await callback.message.answer(
+            text=tr("admin_archive_drafts_empty", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("admin_archive_publish_all_confirm", lang, count=len(drafts)),
+        parse_mode="HTML",
+        reply_markup=admin_archive_publish_all_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:adr:allyes")
+async def cb_admin_archive_publish_all_confirm(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    نشر كل المسودات الجاهزة تباعاً.
+
+    يُفصل 3 ثوانٍ بين كل منشور لتفادي حدود تيلجرام (FloodWait).
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    drafts = await db.list_archive_drafts(status="pending", limit=50)
+    if not drafts:
+        await callback.message.answer(
+            text=tr("admin_archive_drafts_empty", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    status = await callback.message.answer(
+        text=tr("admin_archive_publishing", lang, count=len(drafts)),
+        parse_mode="HTML",
+    )
+
+    published = 0
+    failed = 0
+    for index, draft in enumerate(drafts):
+        ok, _ = await publish_archive_draft(
+            callback.message.bot, settings, db, draft, lang
+        )
+        if ok:
+            published += 1
+        else:
+            failed += 1
+        if index < len(drafts) - 1:
+            await asyncio.sleep(3)
+
+    try:
+        await status.edit_text(
+            text=tr(
+                "admin_archive_publish_all_done",
+                lang,
+                published=published,
+                failed=failed,
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as exc:  # pragma: no cover - تحديث الرسالة اختياري
+        logger.warning("تعذّر تحديث رسالة حالة النشر: %s", exc)
+
+    await callback.answer()

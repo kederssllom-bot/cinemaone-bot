@@ -193,6 +193,40 @@ CREATE TABLE IF NOT EXISTS chat_history (
     created_at  TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS archive_drafts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_chat_id   INTEGER NOT NULL,
+    archive_message_id INTEGER NOT NULL,
+    file_id           TEXT,
+    file_unique_id    TEXT,
+    file_name         TEXT,
+    quality           TEXT    NOT NULL DEFAULT '720p',
+    size_mb           REAL    NOT NULL DEFAULT 0,
+    duration          INTEGER,
+    season            INTEGER,
+    episode           INTEGER,
+    media_type        TEXT    NOT NULL DEFAULT 'movie',
+    title             TEXT    NOT NULL DEFAULT '',
+    title_ar          TEXT,
+    year              INTEGER,
+    overview          TEXT    NOT NULL DEFAULT '',
+    overview_en       TEXT    NOT NULL DEFAULT '',
+    poster_path       TEXT,
+    backdrop_path     TEXT,
+    rating            REAL    NOT NULL DEFAULT 0,
+    genres            TEXT    NOT NULL DEFAULT '[]',
+    runtime           INTEGER,
+    total_seasons     INTEGER NOT NULL DEFAULT 0,
+    total_episodes    INTEGER NOT NULL DEFAULT 0,
+    tmdb_id           INTEGER,
+    custom_caption    TEXT,
+    status            TEXT    NOT NULL DEFAULT 'pending',
+    movie_id          INTEGER,
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL,
+    UNIQUE (archive_chat_id, archive_message_id)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key               TEXT PRIMARY KEY,
     value             TEXT
@@ -220,6 +254,8 @@ CREATE INDEX IF NOT EXISTS idx_reports_status  ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
 CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_archive_drafts_status ON archive_drafts(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_episodes_archive ON episodes(archive_chat_id, archive_message_id);
 """
 
 
@@ -790,6 +826,191 @@ class Database:
 
     async def delete_episode(self, episode_id: int) -> None:
         await self._execute("DELETE FROM episodes WHERE id = ?", (episode_id,))
+
+    # ==================================================================
+    # مسودات الأرشيف (الفهرسة التلقائية لقناة الأرشيف)
+    # ==================================================================
+    async def create_archive_draft(
+        self,
+        *,
+        archive_chat_id: int,
+        archive_message_id: int,
+        file_id: str | None = None,
+        file_unique_id: str | None = None,
+        file_name: str | None = None,
+        quality: str = "720p",
+        size_mb: float = 0.0,
+        duration: int | None = None,
+        season: int | None = None,
+        episode: int | None = None,
+        media_type: str = "movie",
+        title: str = "",
+        title_ar: str | None = None,
+        year: int | None = None,
+        overview: str = "",
+        overview_en: str = "",
+        poster_path: str | None = None,
+        backdrop_path: str | None = None,
+        rating: float = 0.0,
+        genres: Iterable[str] = (),
+        runtime: int | None = None,
+        total_seasons: int = 0,
+        total_episodes: int = 0,
+        tmdb_id: int | None = None,
+    ) -> int:
+        """
+        حفظ مسودة فهرسة جديدة من قناة الأرشيف وإرجاع معرّفها.
+
+        لا تُنشأ نسخة مكرّرة لنفس رسالة الأرشيف (قيد UNIQUE).
+        """
+        now = to_iso(utcnow())
+        return await self._insert(
+            """
+            INSERT OR IGNORE INTO archive_drafts (
+                archive_chat_id, archive_message_id, file_id, file_unique_id,
+                file_name, quality, size_mb, duration, season, episode,
+                media_type, title, title_ar, year, overview, overview_en,
+                poster_path, backdrop_path, rating, genres, runtime,
+                total_seasons, total_episodes, tmdb_id, status, created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                int(archive_chat_id), int(archive_message_id), file_id,
+                file_unique_id, file_name, quality, float(size_mb), duration,
+                season, episode, media_type, title, title_ar, year, overview,
+                overview_en, poster_path, backdrop_path, float(rating),
+                json.dumps(list(genres), ensure_ascii=False), runtime,
+                int(total_seasons), int(total_episodes), tmdb_id, now, now,
+            ),
+        )
+
+    async def get_archive_draft(self, draft_id: int) -> dict[str, Any] | None:
+        """جلب مسودة بمعرّفها."""
+        row = await self._fetch_one(
+            "SELECT * FROM archive_drafts WHERE id = ?", (int(draft_id),)
+        )
+        return self._hydrate_draft(row) if row else None
+
+    async def find_archive_draft(
+        self, archive_chat_id: int, archive_message_id: int
+    ) -> dict[str, Any] | None:
+        """البحث عن مسودة مرتبطة برسالة في قناة الأرشيف."""
+        row = await self._fetch_one(
+            """
+            SELECT * FROM archive_drafts
+             WHERE archive_chat_id = ? AND archive_message_id = ?
+            """,
+            (int(archive_chat_id), int(archive_message_id)),
+        )
+        return self._hydrate_draft(row) if row else None
+
+    async def list_archive_drafts(
+        self,
+        status: str | None = "pending",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """قائمة مسودات الأرشيف (الأحدث أولاً)."""
+        query = "SELECT * FROM archive_drafts"
+        params: list[Any] = []
+        if status:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(int(limit))
+        rows = await self._fetch_all(query, params)
+        return [self._hydrate_draft(row) for row in rows]
+
+    async def count_archive_drafts(self, status: str = "pending") -> int:
+        """عدد المسودات المعلّقة."""
+        row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM archive_drafts WHERE status = ?",
+            (status,),
+        )
+        return int(row["total"]) if row else 0
+
+    async def update_archive_draft(self, draft_id: int, **fields: Any) -> None:
+        """تحديث حقول مسودة الأرشيف (تُتجاهل الحقول غير المعروفة)."""
+        allowed = {
+            "file_id", "file_unique_id", "file_name", "quality", "size_mb",
+            "duration", "season", "episode", "media_type", "title", "title_ar", "year", "overview",
+            "overview_en", "poster_path", "backdrop_path", "rating", "genres",
+            "runtime", "total_seasons", "total_episodes", "tmdb_id",
+            "custom_caption", "status", "movie_id",
+        }
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key == "genres":
+                value = json.dumps(list(value or []), ensure_ascii=False)
+            elif key == "rating":
+                value = float(value or 0)
+            updates[key] = value
+
+        if not updates:
+            return
+
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        params = list(updates.values()) + [to_iso(utcnow()), int(draft_id)]
+        await self._execute(
+            f"UPDATE archive_drafts SET {assignments}, updated_at = ? WHERE id = ?",
+            params,
+        )
+
+    async def delete_archive_draft(self, draft_id: int) -> None:
+        """حذف مسودة الأرشيف."""
+        await self._execute(
+            "DELETE FROM archive_drafts WHERE id = ?", (int(draft_id),)
+        )
+
+    async def archive_message_has_episode(
+        self, archive_chat_id: int, archive_message_id: int
+    ) -> bool:
+        """هل رُبطت رسالة الأرشيف بحلقة يدوياً؟ (لتفادي التكرار)."""
+        row = await self._fetch_one(
+            """
+            SELECT id FROM episodes
+             WHERE archive_chat_id = ? AND archive_message_id = ?
+             LIMIT 1
+            """,
+            (int(archive_chat_id), int(archive_message_id)),
+        )
+        return row is not None
+
+    async def link_archive_draft(
+        self, archive_chat_id: int, archive_message_id: int
+    ) -> None:
+        """
+        وسم المسودة المرتبطة برسالة أرشيف，已成为 مرجعاً لحلقة manual.
+
+        Thus تختفي من قائمة «المسودات الجاهزة» حتى لا يُنشر العمل مرتين.
+        """
+        await self._execute(
+            """
+            UPDATE archive_drafts
+               SET status = 'linked', updated_at = ?
+             WHERE archive_chat_id = ? AND archive_message_id = ?
+               AND status = 'pending'
+            """,
+            (to_iso(utcnow()), int(archive_chat_id), int(archive_message_id)),
+        )
+
+    @staticmethod
+    def _hydrate_draft(row: dict[str, Any]) -> dict[str, Any]:
+        """تحويل حقل التصنيفات النصي إلى قائمة."""
+        draft = dict(row)
+        raw = draft.get("genres")
+        if isinstance(raw, str):
+            try:
+                draft["genres"] = json.loads(raw)
+            except (ValueError, TypeError):
+                draft["genres"] = []
+        elif raw is None:
+            draft["genres"] = []
+        return draft
 
     # ==================================================================
     # التقييمات

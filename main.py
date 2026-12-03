@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover - نادر
 from admin_handlers import router as admin_router
 from admin_handlers import run_backup
 from ai_assistant import AIAssistant
+from archive_watcher import router as archive_router
 from config import settings
 from database import Database
 from locales import TEXT
@@ -560,6 +561,8 @@ def build_dispatcher(
     #      أوامر البوت أو الإدارة.
     dp.include_router(user_router)
     dp.include_router(admin_router)
+    # مراقبة قناة الأرشيف (فهرسة الملفات الجديدة تلقائياً)
+    dp.include_router(archive_router)
     dp.include_router(chat_router)
 
     # معالج الأخطاء العام — يحفظ الخطأ في قاعدة البيانات ليظهر في صفحة الحالة

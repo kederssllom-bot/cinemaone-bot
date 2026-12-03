@@ -406,8 +406,15 @@ def watchlist_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKey
 # ==========================================================================
 # لوحة الأدمن
 # ==========================================================================
-def admin_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """القائمة الرئيسية للوحة الأدمن."""
+def admin_menu_keyboard(lang: str, drafts_count: int = 0) -> InlineKeyboardMarkup:
+    """القائمة الرئيسية للوحة الأدمن.
+
+    drafts_count يعرض عدد المسودات الجاهزة من قناة الأرشيف بجوار الزر.
+    """
+    drafts_label = tr("admin_btn_archive_drafts", lang)
+    if drafts_count > 0:
+        drafts_label = f"{drafts_label} ({int(drafts_count)})"
+
     return build_keyboard(
         [
             [
@@ -418,6 +425,13 @@ def admin_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
                     tr("admin_btn_add_episodes", lang),
                     callback_data="adm:episodes",
                     style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(
+                    drafts_label,
+                    callback_data="adm:adr:list",
+                    style=STYLE_SUCCESS,
                 ),
             ],
             [
@@ -436,6 +450,171 @@ def admin_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def admin_archive_drafts_button(lang: str) -> InlineKeyboardMarkup:
+    """زر واحد يفتح قائمة مسودات الأرشيف (يُستعمل في إشعار الأدمن)."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_btn_archive_drafts", lang),
+                    callback_data="adm:adr:list",
+                    style=STYLE_SUCCESS,
+                ),
+            ]
+        ]
+    )
+
+
+def admin_archive_drafts_keyboard(
+    drafts: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    قائمة المسودات الجاهزة من قناة الأرشيف.
+
+    في أعلى القائمة زر «🚀 نشر الكل تلقائياً»، وتحته زر لكل مسودة
+    «👁️ معاينة ونشر» يحمل اسم العمل وسنته.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if drafts:
+        rows.append(
+            [
+                styled_button(
+                    tr("admin_archive_publish_all", lang),
+                    callback_data="adm:adr:all",
+                    style=STYLE_SUCCESS,
+                )
+            ]
+        )
+
+    for draft in drafts:
+        title = draft.get("title") or "—"
+        year = draft.get("year")
+        suffix = f" ({year})" if year else ""
+        kind = "📺" if draft.get("media_type") == "tv" else "🎬"
+        mark = "" if draft.get("tmdb_id") else " ⚠️"
+        rows.append(
+            [
+                styled_button(
+                    f"👁️ معاينة ونشر — {kind} {title}{suffix}{mark}",
+                    callback_data=f"adm:adr:view:{int(draft['id'])}",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            styled_button(
+                tr("btn_back", lang),
+                callback_data="adm:menu",
+                style=STYLE_PRIMARY,
+            )
+        ]
+    )
+    return build_keyboard(rows)
+
+
+def admin_archive_draft_preview_keyboard(
+    draft_id: int,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """أزرار معاينة مسودة الأرشيف: نشر / تعديل النص / تغيير TMDB / حذف."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_archive_confirm_publish", lang),
+                    callback_data=f"adm:adr:pub:{int(draft_id)}",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_archive_edit_text", lang),
+                    callback_data=f"adm:adr:edit:{int(draft_id)}",
+                    style=STYLE_PRIMARY,
+                ),
+                styled_button(
+                    tr("admin_archive_change_tmdb", lang),
+                    callback_data=f"adm:adr:tmdb:{int(draft_id)}",
+                    style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(
+                    tr("admin_archive_delete", lang),
+                    callback_data=f"adm:adr:del:{int(draft_id)}",
+                    style=STYLE_DANGER,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_archive_back_list", lang),
+                    callback_data="adm:adr:list",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+        ]
+    )
+
+
+def admin_archive_publish_all_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """أزرار تأكيد النشر الجماعي (أو الإلغاء)."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_archive_publish_all_yes", lang),
+                    callback_data="adm:adr:allyes",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_archive_publish_all_no", lang),
+                    callback_data="adm:adr:list",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+        ]
+    )
+
+
+def admin_archive_draft_search_keyboard(
+    draft_id: int,
+    results: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """نتائج بحث TMDB لاختيار نتيجة بديلة لمسودة الأرشيف."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, result in enumerate(results):
+        title = result.get("title") or result.get("original_title") or "—"
+        year = result.get("year") or "—"
+        kind = "🎬" if result.get("media_type") == "movie" else "📺"
+        rows.append(
+            [
+                styled_button(
+                    f"{kind} {title} ({year})",
+                    callback_data=f"adm:adr:pick:{int(draft_id)}:{index}",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            styled_button(
+                tr("btn_cancel", lang),
+                callback_data="adm:adr:list",
+                style=STYLE_PRIMARY,
+            )
+        ]
+    )
+    return build_keyboard(rows)
 
 
 def admin_search_results_keyboard(results: Sequence[dict[str, Any]]) -> InlineKeyboardMarkup:

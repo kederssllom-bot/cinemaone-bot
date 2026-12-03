@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any, Sequence
 
 from aiogram import Bot
@@ -641,6 +642,33 @@ async def find_archive_message(
     return None
 
 
+# ---------------------------------------------------------------------------
+# سجلّ رسائل الأرشيف التي نسخها البوت بنفسه
+# ---------------------------------------------------------------------------
+# حين يرفع الأدمن ملفاً إلى محادثة البوت، ينسخه البوت إلى قناة الأرشيف، فيصل
+# إشعار channel_post جديد عن هذه الرسالة. ولئلا تُفهرس تلقائياً وتتعارض مع
+# الإضافة اليدوية، تُسجَّل أرقام الرسائل التي نسخها البوت هنا وتُتجاهل.
+_SELF_ARCHIVE_POSTS: dict[tuple[int, int], float] = {}
+_SELF_ARCHIVE_LIMIT = 500
+
+
+def register_self_archive_post(chat_id: int, message_id: int) -> None:
+    """تسجيل رسالة في الأرشيف نسخها البوت بنفسه (لتفادي الفهرسة التلقائية)."""
+    now = time.monotonic()
+    _SELF_ARCHIVE_POSTS[(int(chat_id), int(message_id))] = now
+    if len(_SELF_ARCHIVE_POSTS) > _SELF_ARCHIVE_LIMIT:
+        cutoff = now - 3600
+        for key in [
+            item for item, stamp in _SELF_ARCHIVE_POSTS.items() if stamp < cutoff
+        ]:
+            _SELF_ARCHIVE_POSTS.pop(key, None)
+
+
+def is_self_archive_post(chat_id: int, message_id: int) -> bool:
+    """هل هذه الرسالة نسخة وضعها البوت بنفسه في قناة الأرشيف؟"""
+    return (int(chat_id), int(message_id)) in _SELF_ARCHIVE_POSTS
+
+
 async def ensure_archive_reference(
     bot: Bot,
     settings: Settings,
@@ -665,6 +693,8 @@ async def ensure_archive_reference(
             from_chat_id=message.chat.id,
             message_id=message.message_id,
         )
+        # النسخة التي يضعها البوت لا تُفهرس تلقائياً (تفادياً للتكرار)
+        register_self_archive_post(archive_chat, int(copied.message_id))
         return archive_chat, int(copied.message_id)
     except TelegramAPIError as exc:
         logger.warning("تعذّر حفظ الملف في قناة الأرشيف (%s): %s", archive_chat, exc)

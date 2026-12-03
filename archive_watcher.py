@@ -1,0 +1,203 @@
+"""
+archive_watcher.py — المراقبة التلقائية لقناة الأرشيف (الفهرسة الجماعية)
+=========================================================================
+عندما يرفع الأدمن (أو يُعاد توجيه) ملف فيديو إلى قناة الأرشيف، يلتقطه البوت
+الناشر تلقائياً، ويستخرج اسم العمل وسنته من اسم الملف أو التعليق، ثم يبحث
+عنه في TMDB ويحفظ النتيجة في جدول «مسودات الأرشيف» (archive_drafts) جاهزة
+للمراجعة والنشر من لوحة الأدمن.
+
+القواعد:
+    * البوت الناشر فقط هو من يفهرس (البوتات الاحتياطية لا تفعل).
+    * رسائل البوت نفسه (نسخ الإضافة اليدوية) تُتجاهل — لا تعارض مع
+      الإضافة اليدوية الحالية.
+    * الرسائل المرتبطة بحلقة يدوياً تُتجاهل أيضاً.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from aiogram import Router
+from aiogram.types import Message
+
+from archive_parser import ParsedName, looks_like_video, parse_media_name
+from database import Database
+from keyboards import admin_archive_drafts_button
+from services import is_self_archive_post
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="archive")
+
+
+@router.channel_post()
+async def on_archive_channel_post(
+    message: Message,
+    db: Database,
+    settings: Any,
+    tmdb: Any,
+) -> None:
+    """
+    التقاط ملف فيديو جديد في قناة الأرشيف وفهرسته.
+
+    يُستخرج اسم العمل وسنته من اسم الملف (file_name) أو التعليق (caption)،
+    ثم يُبحث في TMDB وتُحفظ التفاصيل الكاملة كمسودة جاهزة.
+    """
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    if not archive_chat:
+        return
+    try:
+        chat_id = int(message.chat.id)
+    except (TypeError, ValueError):
+        return
+    if chat_id != archive_chat:
+        return
+
+    # البوت الناشر وحده من يفهرس (البوتات الاحتياطية لا تحتاج ذلك)
+    if not getattr(settings, "is_primary", False):
+        return
+
+    media = message.video or message.document or message.animation
+    if media is None:
+        return
+    file_id = getattr(media, "file_id", None)
+    if not file_id:
+        return
+
+    file_name = getattr(media, "file_name", None)
+    # المرفقات غير الفيديو (ترجمة، صورة، ...) لا تُفهرس
+    if message.video is None and not looks_like_video(file_name):
+        return
+
+    message_id = int(message.message_id)
+
+    # نسخة وضعها البوت بنفسه (الإضافة اليدوية) → تُتجاهل
+    if is_self_archive_post(chat_id, message_id):
+        return
+
+    # رسالة مرتبطة بحلقة يدوياً → لا تُفهرس (تفادياً للتكرار)
+    if await db.archive_message_has_episode(chat_id, message_id):
+        return
+
+    # مسودة سابقة لنفس الرسالة → لا تكرار
+    if await db.find_archive_draft(chat_id, message_id) is not None:
+        return
+
+    parsed = parse_media_name(file_name, message.caption)
+    if not parsed.title:
+        logger.info("تعذّر استخراج اسم العمل من رسالة الأرشيف %s", message_id)
+        return
+
+    details = await _lookup_tmdb(tmdb, parsed)
+
+    draft_id = await db.create_archive_draft(
+        archive_chat_id=chat_id,
+        archive_message_id=message_id,
+        file_id=file_id,
+        file_unique_id=getattr(media, "file_unique_id", None),
+        file_name=(file_name or message.caption or "")[:240],
+        quality=parsed.quality,
+        size_mb=round((getattr(media, "file_size", 0) or 0) / (1024 * 1024), 2),
+        duration=getattr(media, "duration", None),
+        season=parsed.season,
+        episode=parsed.episode,
+        media_type=str((details or {}).get("media_type") or "movie"),
+        title=str((details or {}).get("title") or parsed.title),
+        title_ar=(details or {}).get("title_ar"),
+        year=(details or {}).get("year") or parsed.year,
+        overview=str((details or {}).get("overview") or ""),
+        overview_en=str((details or {}).get("overview_en") or ""),
+        poster_path=(details or {}).get("poster_path"),
+        backdrop_path=(details or {}).get("backdrop_path"),
+        rating=float((details or {}).get("rating") or 0),
+        genres=list((details or {}).get("genres") or []),
+        runtime=(details or {}).get("runtime"),
+        total_seasons=int((details or {}).get("total_seasons") or 0),
+        total_episodes=int((details or {}).get("total_episodes") or 0),
+        tmdb_id=(details or {}).get("tmdb_id"),
+    )
+    # يُقرأ السجل بالرقم المرتبط بالرسالة (INSERT OR IGNORE قد يُتجاهل)
+    saved = await db.find_archive_draft(chat_id, message_id)
+    if saved is None:
+        return
+    draft_id = int(saved["id"])
+
+    logger.info(
+        "فُهرست رسالة الأرشيف %s باسم: %s", message_id, parsed.title
+    )
+    await _notify_admin(message.bot, settings, db, draft_id)
+
+
+async def _lookup_tmdb(tmdb: Any, parsed: ParsedName) -> dict[str, Any] | None:
+    """
+    البحث عن العمل في TMDB وجلب تفاصيله الكاملة.
+
+    تُعتمد أول نتيجة (وهي مرتّبة بالشهرة) ثم تُجلب تفاصيلها بالإنجليزية.
+    """
+    if tmdb is None:
+        return None
+
+    try:
+        results = await tmdb.search(parsed.searchable, limit=5)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل البحث في TMDB أثناء فهرسة الأرشيف: %s", exc)
+        return None
+
+    if not results:
+        logger.info("لا توجد نتيجة في TMDB لـ: %s", parsed.searchable)
+        return None
+
+    best = results[0]
+    try:
+        details = await tmdb.get_details(
+            str(best.get("media_type") or "movie"),
+            int(best.get("tmdb_id") or 0),
+        )
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل جلب تفاصيل TMDB أثناء فهرسة الأرشيف: %s", exc)
+        details = None
+
+    return details or best
+
+
+async def _notify_admin(
+    bot: Any,
+    settings: Any,
+    db: Database,
+    draft_id: int,
+) -> None:
+    """إشعار المالك بوجود مسودة جديدة جاهزة."""
+    admin_id = int(getattr(settings, "admin_id", 0) or 0)
+    if not admin_id or bot is None:
+        return
+
+    draft = await db.get_archive_draft(draft_id)
+    if draft is None:
+        return
+
+    lang = "ar"
+    try:
+        lang = await db.get_language(admin_id)
+    except Exception:  # pragma: no cover - قاعدة البيانات
+        pass
+
+    title = draft.get("title") or "—"
+    year = draft.get("year")
+    suffix = f" ({year})" if year else ""
+    matched = "✅" if draft.get("tmdb_id") else "⚠️"
+    text = (
+        f"{matched} <b>مسودة أرشيف جديدة</b>\n"
+        f"🎬 {title}{suffix}\n"
+        f"📦 {draft.get('file_name') or ''}"
+    )
+
+    try:
+        await bot.send_message(
+            chat_id=admin_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=admin_archive_drafts_button(lang),
+        )
+    except Exception as exc:  # pragma: no cover - شبكة فقط
+        logger.warning("تعذّر إشعار الأدمن بمسودة الأرشيف: %s", exc)
