@@ -46,7 +46,13 @@ TELEGRAM_LINK_RE = re.compile(
 URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 
 # معرّف تيليجرام: @username  (لا يُلتقط لو كان جزءاً من بريد إلكتروني)
-TELEGRAM_HANDLE_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_]{2,}")
+TELEGRAM_HANDLE_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_]+")
+
+# معرّف يحتوي نقطة (نمط شائع مثل @t.me_link)
+DOTTED_HANDLE_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+")
+
+# بريد إلكتروني (يُحذف مع معرّفات تيلجرام)
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 # ---------------------------------------------------------------------------
 # الإيموجيات ورموز الفواصل
@@ -311,7 +317,13 @@ def _unwrap_brackets(text: str) -> str:
 
 
 def _clean_title(text: str) -> str:
-    """تنظيف النص النهائي ليصير اسم عمل صالحاً للبحث."""
+    """
+    تنظيف النص النهائي ليصير اسم عمل صالحاً للبحث.
+
+    تُحذف المعرّفات (‏@username و t.me/...) قبل تحويل «_» و«-» إلى
+    مساحات، وإلّا تغيّر شكل المعرّف قبل حذفه.
+    """
+    text = _strip_identifiers(text)
     cleaned = text.replace(".", " ").replace("_", " ").replace("+", " ")
     cleaned = cleaned.replace("-", " ").replace("–", " ").replace("—", " ")
     cleaned = cleaned.replace("~", " ").replace("•", " ")
@@ -324,9 +336,16 @@ def _clean_title(text: str) -> str:
 # تنظيف الكابشن
 # ---------------------------------------------------------------------------
 def _strip_identifiers(text: str) -> str:
-    """حذف معرّفات تيلجرام (@username) والروابط (t.me/... وغيرها)."""
+    """
+    حذف معرّفات تيلجرام (@username) والروابط (t.me/...) والبريد الإلكتروني.
+
+    الترتيب مهم: تُحذف المعرّفات أولاً (قبل تحويل «_» أو «-» إلى مساحات)
+    حتى لا يتحوّل «@Mr_A_93 Aquaman» إلى «Mr A 93 Aquaman».
+    """
     cleaned = TELEGRAM_LINK_RE.sub(" ", text)
     cleaned = URL_RE.sub(" ", cleaned)
+    cleaned = EMAIL_RE.sub(" ", cleaned)
+    cleaned = DOTTED_HANDLE_RE.sub(" ", cleaned)
     cleaned = TELEGRAM_HANDLE_RE.sub(" ", cleaned)
     return cleaned
 

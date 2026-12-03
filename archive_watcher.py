@@ -89,7 +89,37 @@ async def on_archive_channel_post(
         logger.info("تعذّر استخراج اسم العمل من رسالة الأرشيف %s", message_id)
         return
 
+    # منع التكرار (1): الملف نفسه مضاف مسبقاً (حلقة أو مسودة)
+    file_unique_id = getattr(media, "file_unique_id", None)
+    if file_unique_id:
+        if await db.episode_exists_by_file_unique_id(file_unique_id):
+            logger.info(
+                "تجاهل رسالة الأرشيف %s: الملف مضاف مسبقاً كحلقة", message_id
+            )
+            return
+        if await db.find_archive_draft_by_file_unique_id(file_unique_id) is not None:
+            logger.info(
+                "تجاهل رسالة الأرشيف %s: توجد مسودة سابقة بنفس الملف", message_id
+            )
+            return
+
     details = await _lookup_tmdb(tmdb, parsed)
+
+    # منع التكرار (2): نفس عمل TMDB مُفهرس مسبقاً أو منشور في القناة
+    tmdb_id = (details or {}).get("tmdb_id")
+    if tmdb_id:
+        if await db.find_archive_draft_by_tmdb_id(tmdb_id) is not None:
+            logger.info(
+                "تجاهل رسالة الأرشيف %s: يوجد عمل TMDB نفسه في المسودات (%s)",
+                message_id, tmdb_id,
+            )
+            return
+        if await db.published_movie_by_tmdb_id(tmdb_id) is not None:
+            logger.info(
+                "تجاهل رسالة الأرشيف %s: العمل منشور مسبقاً في القناة (%s)",
+                message_id, tmdb_id,
+            )
+            return
 
     draft_id = await db.create_archive_draft(
         archive_chat_id=chat_id,

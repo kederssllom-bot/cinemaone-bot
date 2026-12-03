@@ -980,6 +980,73 @@ class Database:
         )
         return row is not None
 
+
+    async def find_archive_draft_by_file_unique_id(
+        self, file_unique_id: str
+    ) -> dict[str, Any] | None:
+        """
+        البحث عن مسودة سابقة بنفس معرّف الملف (file_unique_id).
+
+        يُستعمل لمنع فهرسة الملف نفسه أكثر من مرة.
+        """
+        if not file_unique_id:
+            return None
+        row = await self._fetch_one(
+            """
+            SELECT * FROM archive_drafts
+             WHERE file_unique_id = ?
+             ORDER BY id DESC LIMIT 1
+            """,
+            (str(file_unique_id),),
+        )
+        return self._hydrate_draft(row) if row else None
+
+    async def find_archive_draft_by_tmdb_id(
+        self, tmdb_id: int
+    ) -> dict[str, Any] | None:
+        """
+        البحث عن مسودة سابقة بنفس معرّف TMDB.
+
+        يُستعمل لمنع تكرار نفس العمل في القناة (مثلاً حلقات المسلسل نفسه).
+        """
+        if not tmdb_id:
+            return None
+        row = await self._fetch_one(
+            """
+            SELECT * FROM archive_drafts
+             WHERE tmdb_id = ?
+             ORDER BY id DESC LIMIT 1
+            """,
+            (int(tmdb_id),),
+        )
+        return self._hydrate_draft(row) if row else None
+
+    async def episode_exists_by_file_unique_id(self, file_unique_id: str) -> bool:
+        """هل الملف مضاف مسبقاً كحلقة في أي عمل؟ (منع التكرار)"""
+        if not file_unique_id:
+            return False
+        row = await self._fetch_one(
+            "SELECT id FROM episodes WHERE file_unique_id = ? LIMIT 1",
+            (str(file_unique_id),),
+        )
+        return row is not None
+
+    async def published_movie_by_tmdb_id(
+        self, tmdb_id: int
+    ) -> dict[str, Any] | None:
+        """العمل المنشور مسبقاً بنفس معرّف TMDB (منع تكرار المنشور)."""
+        if not tmdb_id:
+            return None
+        row = await self._fetch_one(
+            """
+            SELECT * FROM movies
+             WHERE tmdb_id = ? AND is_published = 1
+             ORDER BY id DESC LIMIT 1
+            """,
+            (int(tmdb_id),),
+        )
+        return row
+
     async def link_archive_draft(
         self, archive_chat_id: int, archive_message_id: int
     ) -> None:

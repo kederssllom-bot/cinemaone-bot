@@ -1853,6 +1853,22 @@ def draft_to_movie(draft: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _draft_is_publishable(draft: dict[str, Any]) -> bool:
+    """
+    هل تستحق المسودة النشر في القناة؟
+
+    لا تُنشر المسودة إلا إذا كانت:
+        * مطابقة لـ TMDB (tmdb_id موجود).
+        * لها صورة بوستر (poster_path).
+    فالمسودة الفارغة (بلا TMDB أو بلا صورة) تُترك للأدمن لمراجعتها يدوياً
+    بدل أن تُنشر في القناة نصاً فارغاً أو مكرراً.
+    """
+    if not (draft.get("tmdb_id") or 0):
+        return False
+    poster = str(draft.get("poster_path") or "").strip()
+    return bool(poster)
+
+
 async def send_archive_draft_preview(
     bot: Any,
     chat_id: int,
@@ -1908,7 +1924,12 @@ async def publish_archive_draft(
 
     تُنشأ نسخة العمل (movie) مع حلقة واحدة مرتبطة برسالة الأرشيف، ثم
     يُنشر المنشور بالطريقة المعتادة. عند النجاح تُوسم المسودة «منشورة».
+
+    المسودات غير المطابقة لـ TMDB أو بلا صورة بوستر لا تُنشر إطلاقاً.
     """
+    if not _draft_is_publishable(draft):
+        return False, tr("admin_archive_draft_not_publishable", lang)
+
     code = await generate_code(db)
     movie_id = await db.create_movie(
         code=code,
@@ -2310,8 +2331,17 @@ async def cb_admin_archive_publish_all(
         await callback.answer()
         return
 
+    ready = [draft for draft in drafts if _draft_is_publishable(draft)]
+    skipped = len(drafts) - len(ready)
+
+    confirm_text = tr("admin_archive_publish_all_confirm", lang, count=len(ready))
+    if skipped:
+        confirm_text += "\n" + tr(
+            "admin_archive_publish_all_confirm_skipped", lang, count=skipped
+        )
+
     await callback.message.answer(
-        text=tr("admin_archive_publish_all_confirm", lang, count=len(drafts)),
+        text=confirm_text,
         parse_mode="HTML",
         reply_markup=admin_archive_publish_all_keyboard(lang),
     )
@@ -2351,14 +2381,27 @@ async def cb_admin_archive_publish_all_confirm(
         await callback.answer()
         return
 
+    # لا تُنشر المسودات الفارغة (بلا مطابقة TMDB أو بلا صورة بوستر)
+    ready = [draft for draft in drafts if _draft_is_publishable(draft)]
+    skipped = len(drafts) - len(ready)
+
+    if not ready:
+        await callback.message.answer(
+            text=tr("admin_archive_publish_all_none_ready", lang, count=skipped),
+            parse_mode="HTML",
+            reply_markup=admin_archive_drafts_keyboard(drafts, lang),
+        )
+        await callback.answer()
+        return
+
     status = await callback.message.answer(
-        text=tr("admin_archive_publishing", lang, count=len(drafts)),
+        text=tr("admin_archive_publishing", lang, count=len(ready)),
         parse_mode="HTML",
     )
 
     published = 0
     failed = 0
-    for index, draft in enumerate(drafts):
+    for index, draft in enumerate(ready):
         ok, _ = await publish_archive_draft(
             callback.message.bot, settings, db, draft, lang
         )
@@ -2366,7 +2409,7 @@ async def cb_admin_archive_publish_all_confirm(
             published += 1
         else:
             failed += 1
-        if index < len(drafts) - 1:
+        if index < len(ready) - 1:
             await asyncio.sleep(3)
 
     try:
@@ -2376,6 +2419,7 @@ async def cb_admin_archive_publish_all_confirm(
                 lang,
                 published=published,
                 failed=failed,
+                skipped=skipped,
             ),
             parse_mode="HTML",
         )

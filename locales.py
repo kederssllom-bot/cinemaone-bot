@@ -823,13 +823,52 @@ TEXT: dict[str, dict[str, str]] = {
             "Telegram rate limits."
         ),
     },
+    "admin_archive_publish_all_confirm_skipped": {
+        "ar": (
+            "⚠️ {count} مسودة بلا مطابقة TMDB أو بلا صورة بوستر لن تُنشر — "
+            "راجعها يدوياً."
+        ),
+        "en": (
+            "⚠️ {count} draft(s) with no TMDB match or poster will not be "
+            "published — please review them manually."
+        ),
+    },
+    "admin_archive_publish_all_none_ready": {
+        "ar": (
+            "🚫 لا توجد مسودات صالحة للنشر الآن: {count} مسودة بلا مطابقة "
+            "TMDB أو بلا صورة بوستر.\n"
+            "استعمل «🔍 تغيير نتيجة TMDB» أو ارفعها في قناة الأرشيف من جديد."
+        ),
+        "en": (
+            "🚫 No publishable drafts right now: {count} draft(s) have no TMDB "
+            "match or poster.\n"
+            "Use “🔍 Change TMDB result” or re-upload them to the archive "
+            "channel."
+        ),
+    },
     "admin_archive_publishing": {
         "ar": "⏳ جارٍ نشر {count} مسودة في القناة…",
         "en": "⏳ Publishing {count} drafts to the channel…",
     },
     "admin_archive_publish_all_done": {
-        "ar": "🚀 اكتمل النشر: نجحت {published} مسودة، فشلت {failed}.",
-        "en": "🚀 Publishing finished: {published} succeeded, {failed} failed.",
+        "ar": (
+            "🚀 اكتمل النشر: نجحت {published} مسودة، فشلت {failed}، "
+            "وتُخطّت {skipped} مسودة (بلا مطابقة TMDB أو بلا صورة)."
+        ),
+        "en": (
+            "🚀 Publishing finished: {published} succeeded, {failed} failed, "
+            "{skipped} skipped (no TMDB match or no poster)."
+        ),
+    },
+    "admin_archive_draft_not_publishable": {
+        "ar": (
+            "🚫 المسودة بلا مطابقة TMDB أو بلا صورة بوستر — لم تُنشر.\n"
+            "استعمل «🔍 تغيير نتيجة TMDB» لربطها بالعمل الصحيح."
+        ),
+        "en": (
+            "🚫 The draft has no TMDB match or poster — it was not published.\n"
+            "Use “🔍 Change TMDB result” to link it to the right title."
+        ),
     },
     "admin_archive_confirm_publish": {
         "ar": "✅ تأكيد ونشر في القناة",
