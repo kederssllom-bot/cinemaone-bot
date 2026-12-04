@@ -24,7 +24,6 @@ import json
 import logging
 import re
 import secrets
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -45,6 +44,7 @@ from archive_parser import parse_media_name
 from archive_watcher import lookup_tmdb_media
 from bulk_import import import_rows, parse_csv
 from database import Database
+from db_backup import create_snapshot
 from keyboards import (
     admin_archive_draft_preview_keyboard,
     admin_archive_draft_search_keyboard,
@@ -1893,8 +1893,9 @@ async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
     """
     نسخ قاعدة البيانات إلى مجلد النسخ الاحتياطية وإرسالها للأدمن.
 
-    في وضع SQLite يُنسخ الملف كما هو، وفي وضع PostgreSQL (قاعدة سحابية)
-    لا يوجد ملف محلي فتُصدَّر الجداول في ملف JSON.
+    تُنسخ قاعدة البيانات المحلية (cinemaone.db) نسخةً متسقة (تشمل بيانات
+    WAL) عبر واجهة backup في sqlite3، وتُرسل نسخة نصية (JSON) كخطة بديلة
+    إن تعذّر نسخ الملف.
 
     تُستدعى يدوياً من لوحة الأدمن، وتلقائياً كل 24 ساعة من main.py.
     """
@@ -1902,23 +1903,26 @@ async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
         settings.ensure_dirs()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
-        if getattr(db, "is_postgres", False):
+        target = Path(settings.backup_dir) / f"cinemaone-{stamp}.db"
+        created = await asyncio.to_thread(
+            create_snapshot, Path(settings.database_path), target
+        )
+
+        if not created:
+            # خطة بديلة: تصدير الجداول في ملف JSON
             dump = await db.export_dump()
-            target = Path(settings.backup_dir) / f"database-{stamp}.json"
+            target = Path(settings.backup_dir) / f"cinemaone-{stamp}.json"
             target.write_text(
                 json.dumps(dump, ensure_ascii=False, indent=2, default=str),
                 encoding="utf-8",
             )
-        else:
-            target = Path(settings.backup_dir) / f"database-{stamp}.db"
-            shutil.copy2(settings.database_path, target)
 
         document = FSInputFile(str(target), filename=target.name)
         await bot.send_document(
             chat_id=settings.admin_id,
             document=document,
             caption=(
-                f"💾 نسخة احتياطية من قاعدة بيانات channel"
+                f"💾 نسخة احتياطية من قاعدة بيانات سينما ون"
                 f"\n🕒 {stamp}"
             ),
         )

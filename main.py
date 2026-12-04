@@ -43,8 +43,10 @@ from admin_handlers import router as admin_router
 from admin_handlers import run_backup
 from ai_assistant import AIAssistant
 from archive_watcher import router as archive_router
+from archive_watcher import start_archive_worker, stop_archive_worker
 from config import settings
 from database import Database
+from db_backup import DatabaseBackupManager, restore_database_from_archive
 from locales import TEXT
 from middlewares import DatabaseMiddleware, SubscriptionMiddleware, UserStateMiddleware
 from services import notify_admin, set_translator
@@ -392,10 +394,39 @@ async def on_startup(
     """تهيئة الخدمات بعد بدء التشغيل."""
     settings.ensure_dirs()
 
+    # --- الاستعادة التلقائية لقاعدة البيانات من قناة الأرشيف ---
+    # إذا كانت قاعدة البيانات المحلية جديدة أو فارغة (وهو حال القرص
+    # المؤقت على Render بعد كل نشر) تُستعاد آخر نسخة مثبتة في قناة
+    # الأرشيف *قبل* فتح الاتصال واستقبال أي رسالة.
+    try:
+        await restore_database_from_archive(bot, settings)
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("تعذّرت استعادة قاعدة البيانات من الأرشيف: %s", exc)
+
     await db.connect()
     await db.init()
     await tmdb.start()
     await ai.start()
+
+    # --- مدير النسخ الاحتياطي التلقائي ---
+    # كل إضافة/نشر/تعديل إعدادات يجدول نسخة (debounce 10 ثوانٍ) تُرفع
+    # صامتة إلى قناة الأرشيف وتُثبَّت، فتُحفظ البيانات دائماً.
+    backup_manager = DatabaseBackupManager(
+        bot=bot,
+        settings=settings,
+        db_path=settings.database_path,
+    )
+    db.set_mutation_listener(backup_manager.request_backup)
+    runtime["db_backup_manager"] = backup_manager
+    logger.info(
+        "النسخ الاحتياطي التلقائي: %s",
+        "مفعّل (كل 10 ثوانٍ بعد آخر تعديل)" if backup_manager.enabled
+        else "معطّل لهذا البوت",
+    )
+
+    # --- عامل طابور الأرشيف ---
+    # يعالج رسائل قناة الأرشيف واحدة تلو الأخرى فلا يسقط أي فيلم.
+    await start_archive_worker(db, settings, tmdb)
 
     try:
         me = await bot.get_me()
@@ -513,6 +544,12 @@ async def on_shutdown(
             logger.info("أُوقف خادم الويب.")
         except Exception as exc:  # pragma: no cover - إيقاف
             logger.warning("تعذّر إيقاف خادم الويب: %s", exc)
+
+    await stop_archive_worker()
+
+    backup_manager = runtime.get("db_backup_manager")
+    if backup_manager is not None:
+        backup_manager.close()
 
     await tmdb.close()
     await ai.close()
@@ -664,10 +701,18 @@ async def main() -> None:
         logger.error("تعذّر إنشاء البوت. تأكد من صحة BOT_TOKEN: %s", exc)
         return
 
+    # --- استعادة قاعدة البيانات من قناة الأرشيف (أقرب نقطة للإقلاع) ---
+    # تُنفَّذ قبل بدء الـ Polling حتى لا يستقبل البوت أي رسالة قبل
+    # استرجاع آخر نسخة احتياطية (مهم على Render بسبب القرص المؤقت).
+    try:
+        await restore_database_from_archive(bot, settings)
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("تعذّرت استعادة قاعدة البيانات من الأرشيف: %s", exc)
+
     dp = Dispatcher(storage=MemoryStorage())
 
-    # رابط PostgreSQL السحابي (إن ضبط) وإلا SQLite المحلي
-    db = Database(settings.database_path, settings.database_url)
+    # قاعدة بيانات محلية فقط: SQLite عبر aiosqlite (ملف cinemaone.db)
+    db = Database(settings.database_path)
     # مترجم القصة: Google Translate المجاني أولاً، ثم OpenRouter كبديل
     translator = OverviewTranslator(
         ai_api_key=settings.ai_api_key,

@@ -259,8 +259,8 @@ async def cli() -> int:
     dry_run = "--dry-run" in sys.argv[2:]
 
     settings = config.settings
-    # رابط PostgreSQL السحابي (إن ضبط) وإلا SQLite المحلي
-    db = Database(settings.database_path, settings.database_url)
+    # قاعدة بيانات محلية فقط: SQLite عبر aiosqlite (ملف cinemaone.db)
+    db = Database(settings.database_path)
     await db.connect()
     await db.init()
 

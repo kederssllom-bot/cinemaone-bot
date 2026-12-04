@@ -11,10 +11,15 @@ archive_watcher.py — المراقبة التلقائية لقناة الأرش
     * رسائل البوت نفسه (نسخ الإضافة اليدوية) تُتجاهل — لا تعارض مع
       الإضافة اليدوية الحالية.
     * الرسائل المرتبطة بحلقة يدوياً تُتجاهل أيضاً.
+    * رسائل النسخ الاحتياطي لقاعدة البيانات (#CINEMAONE_DB_BACKUP وملفات
+      .db) تُتجاهل تماماً — فهي ليست أعمالاً.
+    * كل رسالة تُوضع في طابور (asyncio.Queue) وعامل خلفي واحد يعالج
+      الرسائل بالتسلسل، فلا يسقط أي فيلم عند إعادة توجيه دفعة كبيرة.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -25,6 +30,7 @@ from aiogram.types import Message
 
 from archive_parser import ParsedName, looks_like_video, parse_media_name
 from database import Database
+from db_backup import is_backup_message
 from keyboards import admin_archive_drafts_button
 from services import is_self_archive_post
 
@@ -59,6 +65,74 @@ def notify_interval_seconds(settings: Any) -> int:
     return max(0, value)
 
 
+# ---------------------------------------------------------------------------
+# طابور معالجة الأرشيف
+# ---------------------------------------------------------------------------
+# عند إعادة توجيه 30-50 ملفاً دفعة واحدة، لا يجوز أن يُفهرس أكثر من ملف
+# واحد في اللحظة نفسها (طلبات TMDB + كتابة في القاعدة + إشعارات للأدمن).
+# لذلك تُوضع كل رسالة في طابور غير محدود، ويستهلكها عامل خلفي واحد
+# الرسائل واحدة تلو الأخرى بالتسلسل — فلا تسقط أي رسالة أبداً مهما
+# كان عددها.
+_archive_queue: "asyncio.Queue[Message]" = asyncio.Queue()
+_worker_task: asyncio.Task | None = None
+
+
+def archive_queue_size() -> int:
+    """عدد الرسائل المنتظرة في الطابور (للتشخيص)."""
+    return _archive_queue.qsize()
+
+
+async def start_archive_worker(db: Database, settings: Any, tmdb: Any) -> None:
+    """
+    بدء العامل الخلفي الذي يعالج رسائل الأرشيف بالتسلسل.
+
+    يُستدعى عند الإقلاع (قبل استقبال الرسائل) من main.py.
+    """
+    global _worker_task
+    if _worker_task is not None and not _worker_task.done():
+        return
+    _worker_task = asyncio.create_task(
+        _archive_worker(db, settings, tmdb),
+        name="archive-watcher",
+    )
+    logger.info("بدأ عامل طابور الأرشيف.")
+
+
+async def stop_archive_worker() -> None:
+    """إيقاف العامل الخلفي عند إغلاق البوت."""
+    global _worker_task
+    if _worker_task is None:
+        return
+    _worker_task.cancel()
+    try:
+        await _worker_task
+    except (asyncio.CancelledError, Exception):  # pragma: no cover - إيقاف
+        pass
+    _worker_task = None
+
+
+async def _archive_worker(db: Database, settings: Any, tmdb: Any) -> None:
+    """
+    العامل الخلفي: يأخذ الرسائل من الطابور ويعالجها واحدة تلو الأخرى.
+
+    أي خطأ في رسالة واحدة لا يوقف العامل ولا يُسقط بقية الرسائل.
+    """
+    while True:
+        message = await _archive_queue.get()
+        try:
+            await process_archive_message(message, db, settings, tmdb)
+        except asyncio.CancelledError:  # pragma: no cover - إيقاف
+            raise
+        except Exception as exc:  # pragma: no cover - حماية العامل
+            logger.error(
+                "خطأ أثناء معالجة رسالة الأرشيف %s: %s",
+                getattr(message, "message_id", "?"),
+                exc,
+            )
+        finally:
+            _archive_queue.task_done()
+
+
 @router.channel_post()
 async def on_archive_channel_post(
     message: Message,
@@ -67,10 +141,10 @@ async def on_archive_channel_post(
     tmdb: Any,
 ) -> None:
     """
-    التقاط ملف فيديو جديد في قناة الأرشيف وفهرسته.
+    التقاط ملف فيديو جديد في قناة الأرشيف ووضعه في طابور الفهرسة.
 
-    يُستخرج اسم العمل وسنته من اسم الملف (file_name) أو التعليق (caption)،
-    ثم يُبحث في TMDB وتُحفظ التفاصيل الكاملة كمسودة جاهزة.
+    الفهرسة نفسها (TMDB + قاعدة البيانات) تتم في العامل الخلفي بالتسلسل
+    حتى لا يسقط أي فيلم عند إعادة توجيه دفعة كبيرة دفعة واحدة.
     """
     archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
     if not archive_chat:
@@ -84,6 +158,64 @@ async def on_archive_channel_post(
 
     # البوت الناشر وحده من يفهرس (البوتات الاحتياطية لا تحتاج ذلك)
     if not getattr(settings, "is_primary", False):
+        return
+
+    # رسائل النسخ الاحتياطي لقاعدة البيانات (ملفات .db) تُتجاهل تماماً
+    if is_backup_message(message):
+        logger.debug(
+            "تجاهل رسالة نسخة احتياطية في الأرشيف: %s",
+            getattr(message, "message_id", "?"),
+        )
+        return
+
+    media = message.video or message.document or message.animation
+    if media is None:
+        return
+    file_id = getattr(media, "file_id", None)
+    if not file_id:
+        return
+
+    file_name = getattr(media, "file_name", None)
+    # المرفقات غير الفيديو (ترجمة، صورة، ...) لا تُفهرس
+    if message.video is None and not looks_like_video(file_name):
+        return
+
+    if _worker_task is not None and not _worker_task.done():
+        _archive_queue.put_nowait(message)
+        logger.debug(
+            "أُضيفت رسالة الأرشيف %s إلى الطابور (%d منتظر).",
+            getattr(message, "message_id", "?"),
+            _archive_queue.qsize(),
+        )
+        return
+
+    # لا يوجد عامل يعمل (تشغيل يدوي/اختبار) → معالجة مباشرة كي لا تضيع
+    await process_archive_message(message, db, settings, tmdb)
+
+
+async def process_archive_message(
+    message: Message,
+    db: Database,
+    settings: Any,
+    tmdb: Any,
+) -> None:
+    """
+    فهرسة رسالة أرشيف واحدة (تسمية العمل عبر TMDB وحفظها كمسودة).
+
+    تُستدعى من العامل الخلفي (يستهلك الطابور بالتسلسل).
+    """
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    if not archive_chat:
+        return
+    try:
+        chat_id = int(message.chat.id)
+    except (TypeError, ValueError):
+        return
+    if chat_id != archive_chat:
+        return
+
+    # رسائل النسخ الاحتياطي (ملفات .db) لا تُفهرس أبداً
+    if is_backup_message(message):
         return
 
     media = message.video or message.document or message.animation
