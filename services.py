@@ -499,6 +499,19 @@ async def send_movie_card(
 # -------------------------------------------------------------------
 # إرسال الملفات مع الحماية والحذف المؤقت
 # -------------------------------------------------------------------
+# مهام الخلفية: نحتفظ بمرجع للمهمة حتى لا يجمّعها Python قبل انتهائها
+# (وإلا أُلغيت مهمة حذف الفيديو وبقي الملف في محادثة المستخدم).
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_background(coro: Any) -> asyncio.Task[Any]:
+    """تشغيل مهمة في الخلفية مع الاحتفاظ بمرجع لها حتى تُنجز."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
 async def delete_messages_later(
     bot: Bot,
     chat_id: int,
@@ -557,6 +570,44 @@ async def _try_copy(
         return None
 
 
+# -------------------------------------------------------------------
+# مصدر الملف: قناة الأرشيف (تعمل مع البوتات الثلاثة)
+# -------------------------------------------------------------------
+def archive_source(
+    settings: Settings,
+    episode: dict[str, Any],
+) -> tuple[int, int] | None:
+    """
+    تحديد (معرّف القناة، رقم الرسالة) لنسخة الملف داخل قناة الأرشيف.
+
+    الأولوية لقناة الأرشيف العامة (ARCHIVE_CHANNEL_ID) دائماً، لأن:
+        * البوتات الثلاثة (الأساسي والاحتياطيان) مشرفة فيها.
+        * رقم الرسالة (archive_message_id) محفوظ في قاعدة البيانات المشتركة
+          cinemaone.db، فيصلح للنسخ من أي بوت.
+        * أما file_id فيرتبط بالبوت الذي رفع الملف وحده، فلا يصلح لغيره.
+
+    تُعيد None إن لم يتوفّر مرجع صالح في الأرشيف.
+    """
+    try:
+        message_id = int(episode.get("archive_message_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not message_id:
+        return None
+
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    if archive_chat:
+        return archive_chat, message_id
+
+    chat_id = episode.get("archive_chat_id")
+    if chat_id:
+        try:
+            return int(chat_id), message_id
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 async def copy_from_archive(
     bot: Bot,
     settings: Settings,
@@ -574,21 +625,26 @@ async def copy_from_archive(
         البوتات الثلاثة جميعاً لأن الثلاثة مشرفة في القناة نفسها.
 
     تُجرَّب المراجع بالترتيب:
-        1) مرجع الأرشيف المحفوظ مع الحلقة (archive_chat_id + archive_message_id).
-        2) قناة الأرشيف العامة ARCHIVE_CHANNEL_ID مع رقم الرسالة المحفوظ.
+        1) قناة الأرشيف العامة ARCHIVE_CHANNEL_ID مع رقم الرسالة المحفوظ
+           (archive_message_id) — هذا هو المسار الذي يعمل من البوتات الثلاثة.
+        2) مرجع الأرشيف المحفوظ مع الحلقة (archive_chat_id + archive_message_id).
         3) البحث داخل قناة الأرشيف عبر file_unique_id أو file_id.
 
     تعيد رقم الرسالة المُرسلة أو None عند تعذّر النسخ.
     """
     archive_chat_id = episode.get("archive_chat_id")
     archive_message_id = episode.get("archive_message_id")
-    settings_archive = int(getattr(settings, "archive_channel_id", 0) or 0)
 
+    # المرجع الأول: قناة الأرشيف العامة (ARCHIVE_CHANNEL_ID) مع رقم
+    # الرسالة المحفوظ — يعمل من البوت الأساسي والاحتياطيين جميعاً.
     candidates: list[tuple[int, int]] = []
+    source = archive_source(settings, episode)
+    if source is not None:
+        candidates.append(source)
+
+    # المرجع الثاني: القناة المحفوظة مع الحلقة (إن اختلفت عن الأرشيف).
     if archive_chat_id and archive_message_id:
-        candidates.append((int(archive_chat_id), int(archive_message_id)))
-    if settings_archive and archive_message_id:
-        pair = (settings_archive, int(archive_message_id))
+        pair = (int(archive_chat_id), int(archive_message_id))
         if pair not in candidates:
             candidates.append(pair)
 
@@ -618,6 +674,7 @@ async def deliver_episode(
     *,
     caption: str | None = None,
     db: Any | None = None,
+    movie: dict[str, Any] | None = None,
 ) -> bool | None:
     """
     إرسال حلقة إلى المستخدم.
@@ -627,7 +684,9 @@ async def deliver_episode(
            تيليجرام أن المستخدم مشترك في القناة الرئيسية (وأي قنوات
            إجبارية إضافية).
         1. نسخ الرسالة من قناة الأرشيف (copy_message) — وهذا ما يجعل
-           الملف متاحاً للبوتات الاحتياطية كلها.
+           الملف متاحاً للبوتات الاحتياطية كلها. المصدر الأول هو قناة
+           الأرشيف العامة ARCHIVE_CHANNEL_ID مع رقم الرسالة المحفوظ
+           (archive_message_id)، فهو صالح لكل البوتات المشرفة فيها.
         2. إن تعذّر النسخ، يُرسل file_id مباشرةً (يعمل للبوت الناشر فقط).
         3. حسب إعداد «الحماية والحذف التلقائي»:
            * **مفعّل**: protect_content=True + تنبيه الحذف + حذف بعد المهلة.
@@ -654,6 +713,11 @@ async def deliver_episode(
             return None
 
     protection = await is_protection_enabled(db, settings)
+
+    # --- كابشن نظيف: عنوان العمل + الموسم/الحلقة + الجودة ---
+    # (يُستبدل تعليق رسالة الأرشيف الأصلي بهذا التعليق الموحّد)
+    if not caption:
+        caption = build_file_caption(movie or {}, episode, lang)
 
     # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
     sent_id: int | None = await copy_from_archive(
@@ -691,58 +755,36 @@ async def deliver_episode(
             )
             return False
 
-    # مدة الحذف التلقائي — من إعدادات الأدمن (افتراضياً دقيقة واحدة)
+    # مدة الحذف التلقائي — من إعدادات الأدمن (دقيقة واحدة افتراضياً)
     delete_after = await get_delete_after(db, settings)
 
-    if protection:
-        # --- وضع الحماية: منع التحويل + الحذف التلقائي ---
-        warning_id: int | None = None
-        if settings.delete_warning_enabled:
-            try:
-                warning = await bot.send_message(
-                    chat_id=user_id,
-                    text=tr("delete_warning", lang, seconds=delete_after),
-                    parse_mode="HTML",
-                )
-                warning_id = warning.message_id
-            except TelegramAPIError as exc:
-                logger.warning("تعذّر إرسال رسالة التحذير: %s", exc)
-
-        to_delete = [mid for mid in (sent_id, warning_id) if mid]
-        if to_delete:
-            asyncio.create_task(
-                delete_messages_later(
-                    bot=bot,
-                    chat_id=user_id,
-                    message_ids=to_delete,
-                    delay=delete_after,
-                )
-            )
-        return True
-
-    # --- الوضع الافتراضي: التحويل مسموح (protect_content=False) ---
-    # لكن الفيديو ورسالة التنبيه يُحذفان تلقائياً بعد المدة المضبوطة
-    # (دقيقة واحدة افتراضياً) لحماية القناة من الحظر. المستخدم يبقى
-    # حراً في تحويل الفيديو إلى «رسائلك المحفوظة» قبل انتهاء المهلة.
+    # --- تنبيه الحذف: يُرسل للمستخدم في الحالتين (حماية أو تحويل مسموح) ---
     warning_id: int | None = None
     if settings.delete_warning_enabled:
         try:
-            warning = await bot.send_message(
-                chat_id=user_id,
-                text=tr(
+            if protection:
+                warning_text = tr("delete_warning", lang, seconds=delete_after)
+            else:
+                warning_text = tr(
                     "media_delete_warning",
                     lang,
                     duration=format_delete_duration(delete_after, lang),
-                ),
+                )
+            warning = await bot.send_message(
+                chat_id=user_id,
+                text=warning_text,
                 parse_mode="HTML",
             )
             warning_id = warning.message_id
         except TelegramAPIError as exc:
             logger.warning("تعذّر إرسال رسالة تنبيه الحذف: %s", exc)
 
+    # --- الحذف التلقائي: الفيديو + رسالة التنبيه بعد المدة ---
+    # (يحذف الملف من محادثة المستخدم بعد دقيقة افتراضياً، فتبقى القناة
+    #  محمية من الحظر ويبقى المستخدم حراً في التحويل قبل انتهاء المهلة)
     to_delete = [mid for mid in (sent_id, warning_id) if mid]
     if to_delete and delete_after > 0:
-        asyncio.create_task(
+        _spawn_background(
             delete_messages_later(
                 bot=bot,
                 chat_id=user_id,
@@ -751,7 +793,7 @@ async def deliver_episode(
             )
         )
         logger.info(
-            "سُلّم الملف للمستخدم %s وسيُحذف بعد %s ثانية",
+            "سُلّم الملف للمستخدم %s من قناة الأرشيف وسيُحذف بعد %s ثانية",
             user_id, delete_after,
         )
 
@@ -942,12 +984,16 @@ async def deliver_movie_file(
     lang: str,
     *,
     db: Any | None = None,
+    episode: dict[str, Any] | None = None,
 ) -> bool | None:
     """
     تسليم الملف الفعلي (فيلم أو حلقة) إلى المستخدم.
 
     تختار أفضل نسخة متاحة في الأرشيف ثم تسلّمها عبر deliver_episode
     التي تتحقق من الاشتراك الإجباري وتنسخ الملف من قناة الأرشيف.
+
+    إن مُرِّرت حلقة محددة (episode) — كما في روابط ep_ID — فتسليمها هي
+    بدل اختيار أفضل نسخة.
 
     تعيد:
         True  — تم التسليم بنجاح.
@@ -957,12 +1003,12 @@ async def deliver_movie_file(
     if db is None:
         return False
 
-    episodes = await db.get_episodes(movie["id"])
-    if not episodes:
-        logger.info("لا يوجد ملف متاح للعمل %s", movie.get("id"))
-        return False
-
-    episode = pick_best_episode(episodes)
+    if episode is None:
+        episodes = await db.get_episodes(movie["id"])
+        if not episodes:
+            logger.info("لا يوجد ملف متاح للعمل %s", movie.get("id"))
+            return False
+        episode = pick_best_episode(episodes)
     if episode is None:
         return False
 
@@ -974,6 +1020,7 @@ async def deliver_movie_file(
         lang=lang,
         caption=build_file_caption(movie, episode, lang),
         db=db,
+        movie=movie,
     )
 
 

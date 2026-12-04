@@ -21,6 +21,7 @@ services.deliver_episode، التي:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from aiogram import F, Router
@@ -119,6 +120,105 @@ def extract_payload(message: Message) -> str:
     if len(parts) > 1:
         return parts[1].strip()
     return ""
+
+
+# -------------------------------------------------------------------
+# الروابط العميقة: movie_ID / series_ID / ep_ID / رمز العمل
+# -------------------------------------------------------------------
+# البادئات المدعومة في روابط منشور القناة:
+#     movie_ID / series_ID / tv_ID -> عمل بمعرّفه في القاعدة المشتركة
+#     ep_ID / episode_ID            -> حلقة بمعرّفها
+#     رقم مجرّد (12345)             -> عمل بمعرّفه، أو حلقة إن لم يوجد عمل
+#     رمز العمل (8 خانات)           -> يُبحث عنه في عمود code
+DEEP_LINK_KINDS: dict[str, str] = {
+    "movie": "movie",
+    "m": "movie",
+    "film": "movie",
+    "work": "movie",
+    "series": "movie",
+    "tv": "movie",
+    "show": "movie",
+    "s": "movie",
+    "ep": "episode",
+    "episode": "episode",
+    "e": "episode",
+    "file": "episode",
+}
+
+DEEP_LINK_RE = re.compile(r"^(?P<prefix>[a-z]+)[_-]?(?P<id>\d+)$", re.IGNORECASE)
+
+
+async def resolve_deep_link(
+    db: Database,
+    payload: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """
+    تحويل رمز الرابط العميق إلى (العمل، الحلقة) من القاعدة المشتركة.
+
+    تُعالج كل صيغ الروابط بالطريقة نفسها في البوتات الثلاثة جميعاً
+    (الأساسي والاحتياطيين) لأن كلها تقرأ الملف نفسه cinemaone.db:
+
+        * movie_ID / series_ID / tv_ID -> العمل بمعرّفه.
+        * ep_ID / episode_ID            -> الحلقة بمعرّفها (وعملها).
+        * 12345                        -> عمل بمعرّفه، أو حلقة.
+        * ABCD2345 (رمز العمل)          -> البحث في عمود code.
+
+    إن لم يُعثر على العمل بأي شكل، تُعيد (None, None) ليُبلَّغ المستخدم
+    برسالة «لم يُعثر على العنصر المطلوب».
+    """
+    raw = str(payload or "").strip()
+    if not raw:
+        return None, None
+    token = raw.split()[0]
+
+    kind: str | None = None
+    numeric_id: int | None = None
+    match = DEEP_LINK_RE.match(token)
+    if match:
+        kind = DEEP_LINK_KINDS.get(match.group("prefix").lower())
+        numeric_id = int(match.group("id"))
+
+    # --- 1) حلقة بمعرّفها (ep_ID / episode_ID) ---
+    if kind == "episode" and numeric_id:
+        episode = await db.get_episode(numeric_id)
+        if episode:
+            movie = await db.get_movie(int(episode.get("movie_id") or 0))
+            if movie:
+                return movie, episode
+        # قد يكون رمز عمل يبدأ ببادئة مشابهة — نتابع البحث بالرمز
+
+    # --- 2) عمل بمعرّفه (movie_ID / series_ID / tv_ID) ---
+    elif kind == "movie" and numeric_id:
+        movie = await db.get_movie(numeric_id)
+        if movie:
+            return movie, None
+        episode = await db.get_episode(numeric_id)
+        if episode:
+            movie = await db.get_movie(int(episode.get("movie_id") or 0))
+            if movie:
+                return movie, episode
+        # نتابع البحث بالرمز
+
+    # --- 3) رقم مجرّد بلا بادئة ---
+    elif token.isdigit():
+        movie = await db.get_movie(int(token))
+        if movie:
+            return movie, None
+        episode = await db.get_episode(int(token))
+        if episode:
+            movie = await db.get_movie(int(episode.get("movie_id") or 0))
+            if movie:
+                return movie, episode
+
+    # --- 4) رمز العمل: البحث في القاعدة المشتركة (عمود code) ---
+    for candidate in (token, token.upper(), token.lower()):
+        if not candidate:
+            continue
+        movie = await db.get_movie_by_code(candidate)
+        if movie:
+            return movie, None
+
+    return None, None
 
 
 def poster_thumb(movie: dict[str, Any]) -> str | None:
@@ -554,12 +654,21 @@ async def cmd_start(
             await state.update_data(pending_movie_code=payload)
             await db.set_pending_movie_code(user_id, payload)
             return
-        movie = await db.get_movie_by_code(payload)
+        # البحث عن العمل في القاعدة المشتركة cinemaone.db — بنفس
+        # الطريقة تماماً في البوت الأساسي والاحتياطيين (روابط
+        # movie_ID / series_ID / ep_ID / رمز العمل).
+        movie, episode = await resolve_deep_link(db, payload)
         if movie is None:
+            logger.warning(
+                "تعذّر العثور على العمل من الرمز «%s» في القاعدة المشتركة.",
+                payload,
+            )
             await message.answer(tr("error_not_found", lang))
             await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
             return
-        await db.register_view(user_id, movie["id"], None)
+        await db.register_view(
+            user_id, movie["id"], int(episode["id"]) if episode else None
+        )
         await db.set_pending_movie_code(user_id, None)
         delivered = await deliver_movie_file(
             bot=message.bot,
@@ -568,6 +677,7 @@ async def cmd_start(
             user_id=user_id,
             lang=lang,
             db=db,
+            episode=episode,
         )
         if delivered is None:
             return
@@ -717,9 +827,15 @@ async def cb_check_subscription(
         # الملف المطلوب (من رابط القناة أو زر «مشاهدة الآن») يُسلَّم الآن
         pending_code = await take_pending_movie_code(callback, db, state)
         if pending_code:
-            movie = await db.get_movie_by_code(pending_code)
+            # نفس محلّل الروابط العميقة المستخدم في /start — لضمان
+            # تسليم الملف من أي بوت بعد تأكيد الاشتراك.
+            movie, episode = await resolve_deep_link(db, pending_code)
             if movie is not None:
-                await db.register_view(callback.from_user.id, movie["id"], None)
+                await db.register_view(
+                    callback.from_user.id,
+                    movie["id"],
+                    int(episode["id"]) if episode else None,
+                )
                 delivered = await deliver_movie_file(
                     bot=callback.bot,
                     settings=settings,
@@ -727,6 +843,7 @@ async def cb_check_subscription(
                     user_id=callback.from_user.id,
                     lang=lang,
                     db=db,
+                    episode=episode,
                 )
                 if delivered is None:
                     return
