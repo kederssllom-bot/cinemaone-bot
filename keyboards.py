@@ -517,6 +517,25 @@ def watchlist_keyboard(movies: Sequence[dict[str, Any]], lang: str) -> InlineKey
 # ==========================================================================
 # لوحة الأدمن
 # ==========================================================================
+# ---------------------------------------------------------------------------
+# إدارة وحذف الأعمال المنشورة
+# ---------------------------------------------------------------------------
+# ملاحظة: نصوص هذه الشاشة ثابتة داخل keyboards.py لأن التعديل كان مقصوراً
+# على (admin_handlers.py / keyboards.py / database.py) دون المساس بملف
+# النصوص locales.py.
+ADMIN_BTN_MANAGE_DELETE = "🗑️ إدارة وحذف الأعمال"
+ADMIN_BTN_PUBLISHED_SERIES = "📺 المسلسلات المنشورة"
+ADMIN_BTN_PUBLISHED_MOVIES = "🎬 الأفلام المنشورة"
+ADMIN_BTN_DELETE_CONFIRM = "🗑️ تأكيد حذف العمل نهائياً"
+ADMIN_BTN_CANCEL = "↩️ إلغاء"
+ADMIN_BTN_BACK = "🔙 رجوع"
+ADMIN_BTN_PREV_PAGE = "◀️ السابق"
+ADMIN_BTN_NEXT_PAGE = "التالي ▶️"
+
+#: عدد الأعمال في كل صفحة من قائمة الأعمال المنشورة
+ADMIN_PUBLISHED_PAGE_SIZE = 10
+
+
 def admin_menu_keyboard(lang: str, drafts_count: int = 0) -> InlineKeyboardMarkup:
     """القائمة الرئيسية للوحة الأدمن.
 
@@ -536,6 +555,13 @@ def admin_menu_keyboard(lang: str, drafts_count: int = 0) -> InlineKeyboardMarku
                     tr("admin_btn_add_series", lang),
                     callback_data="adm:add_series",
                     style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(
+                    ADMIN_BTN_MANAGE_DELETE,
+                    callback_data="adm:manage_delete",
+                    style=STYLE_DANGER,
                 ),
             ],
             [
@@ -565,6 +591,100 @@ def admin_menu_keyboard(lang: str, drafts_count: int = 0) -> InlineKeyboardMarku
             ],
             [
                 styled_button(tr("admin_btn_backup", lang), callback_data="adm:backup", style=STYLE_SUCCESS),
+            ],
+        ]
+    )
+
+
+def admin_manage_delete_keyboard() -> InlineKeyboardMarkup:
+    """خياران: المسلسلات المنشورة أو الأفلام المنشورة."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    ADMIN_BTN_PUBLISHED_SERIES,
+                    callback_data="adm:del:list:tv:0",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    ADMIN_BTN_PUBLISHED_MOVIES,
+                    callback_data="adm:del:list:movie:0",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(ADMIN_BTN_BACK, callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def admin_published_works_keyboard(
+    movies: Sequence[dict[str, Any]],
+    media_type: str,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    """
+    قائمة الأعمال المنشورة (10 أعمال في كل صفحة).
+
+    كل عمل له زر «🗑️ <العنوان> (<السنة>)» يفتح شاشة التأكيد، وتحتها
+    أزرار التنقل بين الصفحات (عند وجود أكثر من صفحة) وزر الرجوع.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    for movie in movies:
+        title = movie.get("title_en") or movie.get("title_ar") or "—"
+        year = movie.get("year") or "—"
+        rows.append(
+            [
+                styled_button(
+                    f"🗑️ {title} ({year})",
+                    callback_data=f"adm:del:confirm:{movie['id']}",
+                    style=STYLE_DANGER,
+                )
+            ]
+        )
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            styled_button(
+                ADMIN_BTN_PREV_PAGE,
+                callback_data=f"adm:del:list:{media_type}:{page - 1}",
+            )
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            styled_button(
+                ADMIN_BTN_NEXT_PAGE,
+                callback_data=f"adm:del:list:{media_type}:{page + 1}",
+            )
+        )
+    if nav:
+        rows.append(nav)
+
+    rows.append(
+        [styled_button(ADMIN_BTN_BACK, callback_data="adm:manage_delete")]
+    )
+    return build_keyboard(rows)
+
+
+def admin_delete_confirm_keyboard(movie_id: int) -> InlineKeyboardMarkup:
+    """زر «🗑️ تأكيد حذف العمل نهائياً» مع زر الإلغاء."""
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    ADMIN_BTN_DELETE_CONFIRM,
+                    callback_data=f"adm:del:do:{movie_id}",
+                    style=STYLE_DANGER,
+                )
+            ],
+            [
+                styled_button(ADMIN_BTN_CANCEL, callback_data="adm:manage_delete"),
             ],
         ]
     )

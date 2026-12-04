@@ -797,6 +797,71 @@ class Database:
         await self._execute("DELETE FROM movies WHERE id = ?", (movie_id,))
         self._notify_mutation("movie")
 
+    async def delete_movie_with_episodes(self, movie_id: int) -> dict[str, Any]:
+        """
+        حذف عمل وكل ما يتعلق به: الحلقات والتقييمات وقوائم المشاهدة
+        وسجل المشاهدات.
+
+        تُحذف الحلقات والصفوف المرتبطة صراحةً (لا اعتماداً على
+        ON DELETE CASCADE وحده) حتى يبقى الحذف مضموناً مهما كانت حالة
+        مفاتيح الأجنبية في الاتصال، وبلا المساس بأي عمل آخر.
+
+        تعيد قاموساً فيه:
+            deleted   : هل حُذف العمل فعلاً
+            episodes  : عدد الحلقات المحذوفة
+            movie     : بيانات العمل قبل الحذف
+            chat_id   : معرّف قناة المنشور (main_chat_id)
+            message_id: رقم رسالة المنشور (main_message_id)
+        """
+        movie = await self.get_movie(movie_id)
+        if movie is None:
+            return {
+                "deleted": False,
+                "episodes": 0,
+                "movie": None,
+                "chat_id": None,
+                "message_id": None,
+            }
+
+        async with self._lock:
+            cursor = await self.conn.execute(
+                "DELETE FROM episodes WHERE movie_id = ?", (int(movie_id),)
+            )
+            episodes = cursor.rowcount or 0
+            await self.conn.execute(
+                "DELETE FROM ratings WHERE movie_id = ?", (int(movie_id),)
+            )
+            await self.conn.execute(
+                "DELETE FROM watchlist WHERE movie_id = ?", (int(movie_id),)
+            )
+            await self.conn.execute(
+                "DELETE FROM view_log WHERE movie_id = ?", (int(movie_id),)
+            )
+            await self.conn.execute(
+                "DELETE FROM movies WHERE id = ?", (int(movie_id),)
+            )
+            await self.conn.commit()
+
+        # إبلاغ مُنبّه التغييرات ⇒ تتحدّث النسخة الاحتياطية التلقائية
+        self._notify_mutation("movie")
+
+        return {
+            "deleted": True,
+            "episodes": int(episodes),
+            "movie": movie,
+            "chat_id": movie.get("main_chat_id"),
+            "message_id": movie.get("main_message_id"),
+        }
+
+    def notify_mutation(self, kind: str = "movie") -> None:
+        """
+        إبلاغ مُنبّه تغييرات قاعدة البيانات (واجهة عامة).
+
+        يُستدعى بعد العمليات الكبيرة (مثل حذف عمل) لتحديث النسخة
+        الاحتياطية التلقائية فوراً بدل انتظار الموعد الدوري.
+        """
+        self._notify_mutation(kind)
+
     @staticmethod
     def _hydrate_movie(row: dict[str, Any]) -> dict[str, Any]:
         """تحويل حقول JSON النصية إلى قوائم بايثون."""

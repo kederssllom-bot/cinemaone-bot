@@ -46,18 +46,22 @@ from bulk_import import import_rows, parse_csv
 from database import Database
 from db_backup import create_snapshot
 from keyboards import (
+    ADMIN_PUBLISHED_PAGE_SIZE,
     admin_archive_draft_preview_keyboard,
     admin_archive_draft_search_keyboard,
     admin_archive_drafts_keyboard,
     admin_archive_publish_all_keyboard,
     admin_custom_buttons_keyboard,
     admin_delete_after_keyboard,
+    admin_delete_confirm_keyboard,
     admin_episodes_staging_keyboard,
+    admin_manage_delete_keyboard,
     admin_menu_keyboard,
     admin_movie_actions_keyboard,
     admin_movies_picker_keyboard,
     admin_preview_full_keyboard,
     admin_publish_preview_keyboard,
+    admin_published_works_keyboard,
     admin_reports_keyboard,
     admin_requests_keyboard,
     admin_search_results_keyboard,
@@ -3118,4 +3122,242 @@ async def cb_admin_archive_publish_all_confirm(
     except Exception as exc:  # pragma: no cover - تحديث الرسالة اختياري
         logger.warning("تعذّر تحديث رسالة حالة النشر: %s", exc)
 
+    await callback.answer()
+
+
+# ===========================================================================
+# 11) إدارة وحذف الأعمال المنشورة
+# ===========================================================================
+@router.callback_query(F.data == "adm:manage_delete")
+async def cb_admin_manage_delete(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    شاشة إدارة وحذف الأعمال.
+
+    خياران للمشرف: «📺 المسلسلات المنشورة» أو «🎬 الأفلام المنشورة».
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=(
+            "🗑️ <b>إدارة وحذف الأعمال</b>\n"
+            "اختر نوع الأعمال التي تريد إدارتها — سيظهر لكل عمل زر حذف."
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_manage_delete_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del:list:"))
+async def cb_admin_published_works(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    قائمة الأعمال المنشورة (10 أعمال في كل صفحة) مع زر حذف لكل عمل.
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    media_type = parts[3] if len(parts) > 3 else "tv"
+    if media_type not in ("tv", "movie"):
+        media_type = "tv"
+    try:
+        page = max(0, int(parts[4])) if len(parts) > 4 else 0
+    except (TypeError, ValueError):
+        page = 0
+
+    total = await db.count_movies(published_only=True, media_type=media_type)
+    total_pages = max(
+        1, (total + ADMIN_PUBLISHED_PAGE_SIZE - 1) // ADMIN_PUBLISHED_PAGE_SIZE
+    )
+    page = min(page, total_pages - 1)
+
+    movies = await db.list_movies(
+        limit=ADMIN_PUBLISHED_PAGE_SIZE,
+        offset=page * ADMIN_PUBLISHED_PAGE_SIZE,
+        published_only=True,
+        media_type=media_type,
+    )
+
+    label = "📺 المسلسلات المنشورة" if media_type == "tv" else "🎬 الأفلام المنشورة"
+
+    if not movies:
+        await callback.message.answer(
+            text=f"{label}\n\nلا توجد أعمال منشورة من هذا النوع.",
+            parse_mode="HTML",
+            reply_markup=admin_manage_delete_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    header = (
+        f"{label} — <b>{total}</b> عمل\n"
+        f"🗑️ اختر العمل المراد حذفه (صفحة {page + 1} من {total_pages})"
+    )
+    await callback.message.answer(
+        text=header,
+        parse_mode="HTML",
+        reply_markup=admin_published_works_keyboard(movies, media_type, page, total_pages),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:del:confirm:"))
+async def cb_admin_delete_confirm(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    عرض تفاصيل العمل قبل الحذف مع زر «🗑️ تأكيد حذف العمل نهائياً».
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[3])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer("⚠️ العمل غير موجود.", show_alert=True)
+        return
+
+    episodes = await db.get_episodes(movie_id)
+    title = movie.get("title_en") or movie.get("title_ar") or "—"
+    year = movie.get("year") or "—"
+    kind = "📺 مسلسل" if movie.get("media_type") == "tv" else "🎬 فيلم"
+
+    text = (
+        f"{kind} <b>{title}</b> ({year})\n"
+        f"🗂 عدد الحلقات: {len(episodes)}\n\n"
+        "⚠️ <b>تحذير:</b> سيُحذف العمل وجميع حلقاته نهائياً من قاعدة "
+        "البيانات، وتُحذف رسالة منشوره من القناة العامة. "
+        "لا يمكن التراجع عن هذه العملية."
+    )
+
+    await callback.message.answer(
+        text=text,
+        parse_mode="HTML",
+        reply_markup=admin_delete_confirm_keyboard(movie_id),
+    )
+    await callback.answer()
+
+
+async def snapshot_database_now(settings: Any) -> bool:
+    """
+    نسخة احتياطية محلية فورية بعد حذف عمل.
+
+    تُنسخ قاعدة البيانات (مع بيانات WAL) إلى مجلد النسخ الاحتياطية فوراً،
+    فتتوفّر نسخة تعكس الحذف قبل أن يعمل المجدول التلقائي (كل 10 ثوانٍ بعد
+    آخر تعديل).
+    """
+    try:
+        settings.ensure_dirs()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = Path(settings.backup_dir) / f"cinemaone-{stamp}.db"
+        created = await asyncio.to_thread(
+            create_snapshot, Path(settings.database_path), target
+        )
+        if created:
+            logger.info("نسخة احتياطية فورية بعد الحذف: %s", target)
+        return bool(created)
+    except Exception as exc:  # pragma: no cover - نظام الملفات
+        logger.warning("تعذّر إنشاء نسخة احتياطية فورية: %s", exc)
+        return False
+
+
+@router.callback_query(F.data.startswith("adm:del:do:"))
+async def cb_admin_delete_execute(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    الحذف النهائي للعمل:
+
+        1. حذف العمل وحلقاته وما يتعلق به من قاعدة البيانات.
+        2. محاولة حذف منشور العمل من القناة العامة (داخل try/except).
+        3. تحديث النسخة الاحتياطية فوراً.
+
+    لا يُمسّ بأي عمل آخر في قاعدة البيانات.
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[3])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer("⚠️ العمل غير موجود.", show_alert=True)
+        return
+
+    title = movie.get("title_en") or movie.get("title_ar") or "—"
+
+    # 1) الحذف من قاعدة البيانات (العمل + حلقاته + تقييماته + قائمته)
+    result = await db.delete_movie_with_episodes(movie_id)
+
+    # 2) حذف منشور العمل من القناة العامة (إن كان رقم الرسالة محفوظاً)
+    channel_deleted = False
+    chat_id = result.get("chat_id") or settings.main_channel_id
+    message_id = result.get("message_id")
+    if message_id:
+        target_chat: Any = chat_id
+        if str(chat_id).lstrip("-").isdigit():
+            target_chat = int(chat_id)
+        try:
+            await callback.bot.delete_message(
+                chat_id=target_chat,
+                message_id=int(message_id),
+            )
+            channel_deleted = True
+        except Exception as exc:  # pragma: no cover - شبكة / صلاحية
+            logger.warning(
+                "تعذّر حذف منشور القناة (%s/%s): %s", chat_id, message_id, exc
+            )
+
+    # 3) تحديث النسخة الاحتياطية فوراً
+    db.notify_mutation("movie")
+    snapshot_ok = await snapshot_database_now(settings)
+
+    lines = [
+        f"✅ تم حذف «{title}» نهائياً.",
+        f"🗂 حلقات محذوفة: {int(result.get('episodes') or 0)}",
+        "🗑️ منشور القناة: "
+        + ("حُذف" if channel_deleted else "تعذّر حذفه (أُبقي كما هو)"),
+        "💾 النسخة الاحتياطية: "
+        + ("حُدّثت فوراً" if snapshot_ok else "سيتم تحديثها تلقائياً"),
+    ]
+
+    await callback.message.answer(
+        text="\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(
+            lang, await db.count_archive_drafts(status="pending")
+        ),
+    )
     await callback.answer()
