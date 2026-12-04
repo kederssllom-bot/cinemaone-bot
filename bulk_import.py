@@ -259,7 +259,8 @@ async def cli() -> int:
     dry_run = "--dry-run" in sys.argv[2:]
 
     settings = config.settings
-    db = Database(settings.database_path)
+    # رابط PostgreSQL السحابي (إن ضبط) وإلا SQLite المحلي
+    db = Database(settings.database_path, settings.database_url)
     await db.connect()
     await db.init()
 

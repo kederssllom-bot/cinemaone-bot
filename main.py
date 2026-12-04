@@ -666,7 +666,8 @@ async def main() -> None:
 
     dp = Dispatcher(storage=MemoryStorage())
 
-    db = Database(settings.database_path)
+    # رابط PostgreSQL السحابي (إن ضبط) وإلا SQLite المحلي
+    db = Database(settings.database_path, settings.database_url)
     # مترجم القصة: Google Translate المجاني أولاً، ثم OpenRouter كبديل
     translator = OverviewTranslator(
         ai_api_key=settings.ai_api_key,

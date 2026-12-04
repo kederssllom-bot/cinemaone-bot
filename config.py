@@ -84,6 +84,27 @@ def _get_list(key: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     return tuple(part for part in parts if part)
 
 
+def normalize_database_url(raw: str) -> str:
+    """
+    توحيد صيغة رابط قاعدة البيانات (PostgreSQL).
+
+    تُقبل الصيغ الشائعة:
+        postgresql://user:pass@host:5432/db
+        postgres://user:pass@host:5432/db
+        postgresql+asyncpg://user:pass@host:5432/db
+    وتُعاد دائماً بصيغة «postgresql://» الصالحة لـ asyncpg.
+    """
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    lowered = url.lower()
+    if lowered.startswith("postgresql+asyncpg://"):
+        url = "postgresql://" + url[len("postgresql+asyncpg://"):]
+    elif lowered.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
 # ---------------------------------------------------------------------------
 # كائن الإعدادات
 # ---------------------------------------------------------------------------
@@ -143,6 +164,9 @@ class Settings:
 
     # --- التخزين ---
     database_path: Path = DEFAULT_DATABASE_PATH
+    # رابط PostgreSQL السحابي (مثال: postgresql://…@host:5432/db).
+    # عند ضبطه يُستخدم PostgreSQL عبر asyncpg بدل SQLite المحلي.
+    database_url: str = ""
     backup_dir: Path = BACKUP_DIR
     log_dir: Path = LOG_DIR
 
@@ -156,6 +180,11 @@ class Settings:
     def is_primary(self) -> bool:
         """هل هذا البوت هو البوت الناشر (المسؤول عن النشر في القناة)؟"""
         return self.bot_role.lower() == "primary"
+
+    @property
+    def is_postgres(self) -> bool:
+        """هل الاتصال بقاعدة البيانات عبر PostgreSQL (سحابي) بدل SQLite؟"""
+        return self.database_url.lower().startswith("postgres")
 
     @property
     def server_count(self) -> int:
@@ -249,6 +278,7 @@ def load_settings() -> Settings:
         backup_interval_hours=_get_int("BACKUP_INTERVAL_HOURS", 24),
         backup_enabled=_get_bool("BACKUP_ENABLED", True),
         database_path=Path(_get("DATABASE_PATH", str(DEFAULT_DATABASE_PATH))),
+        database_url=normalize_database_url(_get("DATABASE_URL")),
         backup_dir=Path(_get("BACKUP_DIR", str(BACKUP_DIR))),
         log_dir=Path(_get("LOG_DIR", str(LOG_DIR))),
         allow_reports=_get_bool("ALLOW_REPORTS", True),

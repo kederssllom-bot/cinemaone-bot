@@ -20,6 +20,7 @@ admin_handlers.py — لوحة إدارة القناة (Admin Panel)
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -1796,15 +1797,27 @@ async def cb_admin_backup(
 
 async def run_backup(bot: Any, settings: Any, db: Database) -> bool:
     """
-    نسخ ملف قاعدة البيانات إلى مجلد النسخ الاحتياطية وإرساله للأدمن.
+    نسخ قاعدة البيانات إلى مجلد النسخ الاحتياطية وإرسالها للأدمن.
+
+    في وضع SQLite يُنسخ الملف كما هو، وفي وضع PostgreSQL (قاعدة سحابية)
+    لا يوجد ملف محلي فتُصدَّر الجداول في ملف JSON.
 
     تُستدعى يدوياً من لوحة الأدمن، وتلقائياً كل 24 ساعة من main.py.
     """
     try:
         settings.ensure_dirs()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        target = Path(settings.backup_dir) / f"database-{stamp}.db"
-        shutil.copy2(settings.database_path, target)
+
+        if getattr(db, "is_postgres", False):
+            dump = await db.export_dump()
+            target = Path(settings.backup_dir) / f"database-{stamp}.json"
+            target.write_text(
+                json.dumps(dump, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
+            )
+        else:
+            target = Path(settings.backup_dir) / f"database-{stamp}.db"
+            shutil.copy2(settings.database_path, target)
 
         document = FSInputFile(str(target), filename=target.name)
         await bot.send_document(
