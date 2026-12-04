@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -45,6 +45,8 @@ from keyboards import (
     channel_post_keyboard,
     collect_qualities,
     episodes_keyboard,
+    episodes_reply_keyboard,
+    episode_nav_keyboard,
     home_only_keyboard,
     language_inline_keyboard,
     language_keyboard,
@@ -55,6 +57,8 @@ from keyboards import (
     qualities_keyboard,
     rating_keyboard,
     seasons_keyboard,
+    seasons_reply_keyboard,
+    series_seasons_card_keyboard,
     styled_button,
     watchlist_keyboard,
 )
@@ -64,6 +68,7 @@ from locales import (
     rank_name,
     rank_next_threshold,
     reply_action,
+    season_reply_number,
     tr,
 )
 from ai_assistant import match_catalog_titles
@@ -339,6 +344,203 @@ async def render_movie(
 
 
 # ===========================================================================
+# تصفّح المسلسلات: شاشة المواسم + التنقل الذكي بين الحلقات
+# ===========================================================================
+def season_episodes(
+    episodes: Sequence[dict[str, Any]],
+    season: int,
+) -> list[dict[str, Any]]:
+    """حلقات موسم معيّن مرتّبة بأرقامها."""
+    selected = [
+        episode for episode in episodes
+        if int(episode.get("season") or 1) == int(season)
+    ]
+    return sorted(selected, key=lambda ep: int(ep.get("episode") or 0))
+
+
+async def open_series_seasons(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    movie: dict[str, Any],
+    user_id: int,
+    lang: str,
+    state: FSMContext,
+    *,
+    card_message: Message | None = None,
+) -> None:
+    """
+    فتح شاشة مواسم المسلسل.
+
+    بعد التحقق من الاشتراك الإجباري يتبدّل الكيبورد السفلي إلى أزرار
+    المواسم («🗂 الموسم 1» …) وفوقها في الأسفل زرّا «🔙 رجوع»
+    و«🏠 القائمة الرئيسية».
+
+    card_message: إن مُرّرت رسالة بطاقة العمل فتُعدَّل أزرارها بدل
+    إرسال بطاقة ثانية (تفادياً لتكرار البطاقات في المحادثة).
+    """
+    if not await enforce_subscription(
+        bot=bot, db=db, settings=settings, user_id=user_id, lang=lang
+    ):
+        return
+
+    episodes = await db.get_episodes(movie["id"])
+    seasons = sorted({int(ep.get("season") or 1) for ep in episodes})
+
+    # حفظ سياق المسلسل (لزر «🔙 رجوع للمواسم»)
+    await state.update_data(series_movie_id=int(movie["id"]))
+
+    if not seasons:
+        await bot.send_message(
+            chat_id=user_id,
+            text=tr("series_seasons_empty", lang),
+            reply_markup=main_menu_reply_keyboard(lang),
+        )
+        return
+
+    views = await db.get_movie_views(movie["id"])
+    summary = await db.get_movie_rating_summary(movie["id"])
+    keyboard = series_seasons_card_keyboard(movie["id"], seasons, lang)
+
+    if card_message is not None:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=card_message.chat.id,
+                message_id=card_message.message_id,
+                reply_markup=keyboard,
+            )
+        except TelegramAPIError:
+            pass
+    else:
+        await send_movie_card(
+            bot=bot,
+            chat_id=user_id,
+            movie=movie,
+            lang=lang,
+            keyboard=keyboard,
+            views=views,
+            episodes_count=len(episodes),
+            rating_summary=summary,
+        )
+
+    # شريط المواسم: الكيبورد السفلي الديناميكي
+    await bot.send_message(
+        chat_id=user_id,
+        text=tr("series_seasons_header", lang, title=primary_title(movie)),
+        parse_mode="HTML",
+        reply_markup=seasons_reply_keyboard(seasons, lang),
+    )
+
+
+async def play_series_episode(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    lang: str,
+    user_id: int,
+    movie: dict[str, Any],
+    episode: dict[str, Any],
+    *,
+    prev_episode_id: int | None = None,
+    next_episode_id: int | None = None,
+) -> bool:
+    """
+    تسليم حلقة مع أزرار التنقل الذكية وتحديث الكيبورد السفلي.
+
+    الفيديو يُنسخ من قناة الأرشيف (فتعمل البوتات الثلاثة)، ومعه تنبيه
+    الحذف والحذف التلقائي بعد دقيقة. وتحت الفيديو يظهر زرّا التنقل
+    حسب موقع الحلقة داخل الموسم:
+
+        * أول حلقة  -> «الحلقة التالية ➡️» فقط.
+        * حلقة وسطى -> «⬅️ الحلقة السابقة» و«الحلقة التالية ➡️».
+        * آخر حلقة  -> «⬅️ الحلقة السابقة» فقط.
+    """
+    season = int(episode.get("season") or 1)
+    number = int(episode.get("episode") or 0)
+
+    delivered = await deliver_episode(
+        bot=bot,
+        settings=settings,
+        episode=episode,
+        user_id=user_id,
+        lang=lang,
+        caption=build_file_caption(movie, episode, lang),
+        db=db,
+        reply_markup=episode_nav_keyboard(
+            movie["id"], prev_episode_id, next_episode_id, lang
+        ),
+    )
+    if delivered is None:
+        # تم الحجب بسبب عدم الاشتراك (أُرسلت رسالة الطلب مسبقاً)
+        return False
+    if not delivered:
+        await bot.send_message(
+            chat_id=user_id,
+            text=tr("send_failed", lang),
+            reply_markup=home_only_keyboard(lang),
+        )
+        return False
+
+    await db.register_view(user_id, movie["id"], int(episode["id"]))
+    await db.increment_watch_count(user_id)
+    await db.set_last_watched(user_id, movie["id"], int(episode["id"]))
+
+    # الكيبورد السفلي أثناء المشاهدة: رجوع للمواسم + القائمة الرئيسية
+    await bot.send_message(
+        chat_id=user_id,
+        text=tr("series_episode_now", lang, season=season, episode=number),
+        reply_markup=episodes_reply_keyboard(lang),
+    )
+    return True
+
+
+async def play_season_first_episode(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    lang: str,
+    user_id: int,
+    movie: dict[str, Any],
+    season: int,
+    state: FSMContext,
+) -> bool:
+    """
+    بدء موسم معيّن: تُرسل أول حلقة فيه فوراً مع أزرار التنقل.
+
+    تُستدعى عند الضغط على زر «🗂 الموسم N» في الكيبورد السفلي الديناميكي
+    أو على زر الموسم المضمّن في بطاقة المسلسل.
+    """
+    episodes = await db.get_episodes(movie["id"])
+    selected = season_episodes(episodes, season)
+    if not selected:
+        await bot.send_message(
+            chat_id=user_id,
+            text=tr("no_episodes_yet", lang),
+            reply_markup=episodes_reply_keyboard(lang),
+        )
+        return False
+
+    await state.update_data(
+        series_movie_id=int(movie["id"]), series_season=int(season)
+    )
+
+    first = selected[0]
+    next_episode_id = int(selected[1]["id"]) if len(selected) > 1 else None
+
+    return await play_series_episode(
+        bot=bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=user_id,
+        movie=movie,
+        episode=first,
+        prev_episode_id=None,
+        next_episode_id=next_episode_id,
+    )
+
+
+# ===========================================================================
 # المساعد الذكي بسياق كامل (أرشيف القناة + سجل الحوار)
 # ===========================================================================
 async def ask_assistant(
@@ -473,10 +675,16 @@ class ReplyButtonFilter(BaseFilter):
 
     وجود فلتر مخصّص (بدل التقاط كل النصوص) يمنع ابتلاع المحادثة الحرّة
     مع المساعد الذكي.
+
+    يشمل أزرار المواسم الديناميكية («🗂 الموسم 1») لأن نصها متغيّر
+    ولا يمكن حصره في قائمة ثابتة.
     """
 
     async def __call__(self, message: Message, *args: Any, **kwargs: Any) -> bool:
-        return bool(reply_action(message.text or ""))
+        text = message.text or ""
+        if reply_action(text):
+            return True
+        return season_reply_number(text) is not None
 
 
 class _ReplyCallback:
@@ -509,6 +717,7 @@ async def show_series_catalog(
     )
     if not movies:
         await bot.send_message(
+            chat_id=chat_id,
             text=tr("no_movies_in_catalog", lang),
             reply_markup=home_only_keyboard(lang),
         )
@@ -518,6 +727,7 @@ async def show_series_catalog(
     total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
 
     await bot.send_message(
+        chat_id=chat_id,
         text=tr("catalog_header", lang, count=total),
         parse_mode="HTML",
         reply_markup=catalog_keyboard(movies, 0, total_pages, lang),
@@ -534,7 +744,33 @@ async def on_reply_button(
     bot_username: str | None,
 ) -> None:
     """تنفيذ أزرار الكيبورد السفلي الدائم."""
-    action = reply_action(message.text or "", lang)
+    text = message.text or ""
+
+    # --- أزرار المواسم الديناميكية (نصها متغيّر حسب المسلسل) ---
+    season = season_reply_number(text)
+    if season is not None:
+        data = await state.get_data()
+        movie_id = data.get("series_movie_id")
+        movie = await db.get_movie(int(movie_id)) if movie_id else None
+        if movie is None:
+            await message.answer(
+                text=tr("error_not_found", lang),
+                reply_markup=main_menu_reply_keyboard(lang),
+            )
+            return
+        await play_season_first_episode(
+            bot=message.bot,
+            db=db,
+            settings=settings,
+            lang=lang,
+            user_id=message.from_user.id,
+            movie=movie,
+            season=season,
+            state=state,
+        )
+        return
+
+    action = reply_action(text, lang)
     if not action:
         return
 
@@ -568,6 +804,26 @@ async def on_reply_button(
         )
     elif action == "profile":
         await cb_profile(fake, db=db, settings=settings, lang=lang)
+    elif action == "back_seasons":
+        # «🔙 رجوع للمواسم»: العودة إلى قائمة مواسم نفس المسلسل
+        data = await state.get_data()
+        movie_id = data.get("series_movie_id")
+        movie = await db.get_movie(int(movie_id)) if movie_id else None
+        if movie is None:
+            await show_main_menu(
+                bot=message.bot, chat_id=message.from_user.id, lang=lang
+            )
+            return
+        await open_series_seasons(
+            bot=message.bot, db=db, settings=settings, movie=movie,
+            user_id=message.from_user.id, lang=lang, state=state,
+        )
+    elif action in {"back", "home_full"}:
+        # «🔙 رجوع» من شاشة المواسم أو «🏠 القائمة الرئيسية» من أي مكان:
+        # العودة إلى القائمة الرئيسية الكاملة.
+        await show_main_menu(
+            bot=message.bot, chat_id=message.from_user.id, lang=lang
+        )
     elif action == "home":
         await show_main_menu(
             bot=message.bot, chat_id=message.from_user.id, lang=lang
@@ -666,6 +922,23 @@ async def cmd_start(
             await message.answer(tr("error_not_found", lang))
             await show_main_menu(bot=message.bot, chat_id=user_id, lang=lang)
             return
+
+        # مسلسل: تُفتح شاشة المواسم (كيبورد سفلي ديناميكي) بدل تسليم
+        # ملف مباشرةً — فيختار المشاهد الموسم والحلقة بنفسه.
+        if movie.get("media_type") == "tv" and episode is None:
+            await db.register_view(user_id, movie["id"], None)
+            await db.set_pending_movie_code(user_id, None)
+            await open_series_seasons(
+                bot=message.bot,
+                db=db,
+                settings=settings,
+                movie=movie,
+                user_id=user_id,
+                lang=lang,
+                state=state,
+            )
+            return
+
         await db.register_view(
             user_id, movie["id"], int(episode["id"]) if episode else None
         )
@@ -1169,8 +1442,19 @@ async def cb_movie_root(callback: CallbackQuery, db: Database, lang: str) -> Non
 
 
 @router.callback_query(F.data.regexp(r"^mv:\d+:seasons$"))
-async def cb_movie_seasons(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """عرض قائمة المواسم."""
+async def cb_movie_seasons(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    فتح شاشة مواسم المسلسل.
+
+    بعد التحقق من الاشتراك الإجباري يتحوّل الكيبورد السفلي إلى أزرار
+    المواسم («🗂 الموسم 1» …) مع زري «🔙 رجوع» و«🏠 القائمة الرئيسية».
+    """
     parts = (callback.data or "").split(":")
     try:
         movie_id = int(parts[1])
@@ -1178,20 +1462,40 @@ async def cb_movie_seasons(callback: CallbackQuery, db: Database, lang: str) -> 
         await callback.answer()
         return
 
-    seasons = await db.get_seasons(movie_id)
-    if not seasons:
-        await callback.answer(tr("no_episodes_yet", lang))
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
         return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=seasons_keyboard(movie_id, seasons, lang)
-    )
+    seasons = await db.get_seasons(movie_id)
+    if not seasons:
+        await callback.answer(tr("no_episodes_yet", lang), show_alert=True)
+        return
+
     await callback.answer()
+    await open_series_seasons(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        movie=movie,
+        user_id=callback.from_user.id,
+        lang=lang,
+        state=state,
+        card_message=callback.message,
+    )
 
 
 @router.callback_query(F.data.regexp(r"^mv:\d+:season:\d+$"))
-async def cb_movie_season(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """عرض حلقات موسم معيّن."""
+async def cb_movie_season(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    بدء موسم معيّن: تُرسل أول حلقة فيه فوراً مع أزرار التنقل الذكي.
+    """
     parts = (callback.data or "").split(":")
     try:
         movie_id = int(parts[1])
@@ -1200,21 +1504,96 @@ async def cb_movie_season(callback: CallbackQuery, db: Database, lang: str) -> N
         await callback.answer()
         return
 
-    episodes = await db.get_episodes(movie_id)
-    filtered = [ep for ep in episodes if int(ep.get("season") or 1) == season]
-    if not filtered:
-        await callback.answer(tr("no_episodes_yet", lang))
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
         return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=episodes_keyboard(movie_id, season, filtered, lang)
+    await callback.answer(tr("sending_file", lang))
+    await play_season_first_episode(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=callback.from_user.id,
+        movie=movie,
+        season=season,
+        state=state,
     )
-    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^snav:\d+:\d+$"))
+async def cb_series_nav(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    التنقل الذكي بين الحلقات (السابقة / التالية).
+
+    تُرسل الحلقة المطلوبة فوراً مع أزرار تنقل محدَّثة حسب موقعها
+    داخل الموسم (أول حلقة: التالي فقط، وسطى: الاثنان، أخيرة: السابق فقط).
+    """
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[1])
+        episode_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    episode = await db.get_episode(episode_id)
+    movie = await db.get_movie(movie_id)
+    if episode is None or movie is None:
+        await callback.answer(tr("episode_unavailable", lang), show_alert=True)
+        return
+
+    season = int(episode.get("season") or 1)
+    selected = season_episodes(await db.get_episodes(movie_id), season)
+    index = next(
+        (
+            position
+            for position, item in enumerate(selected)
+            if int(item.get("id") or 0) == episode_id
+        ),
+        -1,
+    )
+    if index < 0:
+        await callback.answer(tr("episode_unavailable", lang), show_alert=True)
+        return
+
+    prev_episode_id = int(selected[index - 1]["id"]) if index > 0 else None
+    next_episode_id = (
+        int(selected[index + 1]["id"]) if index + 1 < len(selected) else None
+    )
+
+    await state.update_data(series_movie_id=int(movie_id), series_season=season)
+
+    await callback.answer(tr("sending_file", lang))
+    await play_series_episode(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=callback.from_user.id,
+        movie=movie,
+        episode=episode,
+        prev_episode_id=prev_episode_id,
+        next_episode_id=next_episode_id,
+    )
 
 
 @router.callback_query(F.data.regexp(r"^mv:\d+:episodes$"))
-async def cb_movie_episodes(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """عرض كل الحلقات (أو الموسم الأول إن كان متاحاً)."""
+async def cb_movie_episodes(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء أول موسم متاح: تُرسل أول حلقة فيه فوراً."""
     parts = (callback.data or "").split(":")
     try:
         movie_id = int(parts[1])
@@ -1222,19 +1601,29 @@ async def cb_movie_episodes(callback: CallbackQuery, db: Database, lang: str) ->
         await callback.answer()
         return
 
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
     episodes = await db.get_episodes(movie_id)
     if not episodes:
-        await callback.answer(tr("no_episodes_yet", lang))
+        await callback.answer(tr("no_episodes_yet", lang), show_alert=True)
         return
 
     seasons = sorted({int(ep.get("season") or 1) for ep in episodes})
-    season = seasons[0]
-    filtered = [ep for ep in episodes if int(ep.get("season") or 1) == season]
 
-    await callback.message.edit_reply_markup(
-        reply_markup=episodes_keyboard(movie_id, season, filtered, lang)
+    await callback.answer(tr("sending_file", lang))
+    await play_season_first_episode(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        user_id=callback.from_user.id,
+        movie=movie,
+        season=seasons[0],
+        state=state,
     )
-    await callback.answer()
 
 
 @router.callback_query(F.data.regexp(r"^mv:\d+:play$"))

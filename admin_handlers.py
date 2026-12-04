@@ -61,6 +61,8 @@ from keyboards import (
     admin_reports_keyboard,
     admin_requests_keyboard,
     admin_search_results_keyboard,
+    admin_series_results_keyboard,
+    admin_series_upload_keyboard,
     admin_force_sub_keyboard,
     admin_settings_keyboard,
     build_keyboard,
@@ -80,6 +82,8 @@ from services import (
     format_number,
     get_delete_after,
     is_protection_enabled,
+    primary_title,
+    register_self_archive_post,
 )
 from subscription import (
     get_extra_channels,
@@ -123,6 +127,8 @@ class AdminFlow(StatesGroup):
     waiting_force_sub = State()     # انتظار قناة اشتراك إجباري
     waiting_archive_text = State()  # تعديل نص منشور مسودة الأرشيف
     waiting_archive_search = State()  # تغيير نتيجة TMDB لمسودة الأرشيف
+    waiting_series_search = State()   # انتظار اسم المسلسل الجديد (بحث TMDB)
+    waiting_series_episodes = State()  # رفع حلقات المسلسل بالترتيب
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +422,19 @@ async def cmd_admin(message: Message, db: Database, settings: Any, lang: str) ->
 
 
 @router.callback_query(F.data == "adm:menu")
-async def cb_admin_menu(callback: CallbackQuery, db: Database, settings: Any, lang: str) -> None:
-    """العودة إلى قائمة الأدمن."""
+async def cb_admin_menu(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """العودة إلى قائمة الأدمن (وتصفير أي تدفّق جارٍ)."""
     if not is_admin(callback, settings):
         await callback.answer()
         return
+    # تصفير التدفّق: يلغي الرفع المتتالي وأي بحث معلّق
+    await state.clear()
     await callback.message.answer(
         text=tr("admin_menu_title", lang, channel=channel_name(lang)),
         parse_mode="HTML",
@@ -614,6 +628,465 @@ async def cb_admin_pick(
         text=text,
         parse_mode="HTML",
         reply_markup=keyboard,
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 2c) إضافة مسلسل جديد: بحث TMDB ثم رفع الحلقات بالترتيب
+# ===========================================================================
+@router.callback_query(F.data == "adm:add_series")
+async def cb_admin_add_series(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """بدء إضافة مسلسل جديد: يطلب من الأدمن كتابة اسم المسلسل."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_series_search)
+    await state.update_data(series_results=[])
+
+    await callback.message.answer(
+        text=tr("admin_series_search_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_series_search)
+async def on_admin_series_search(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """البحث عن المسلسل في TMDB وعرض النتائج كأزرار للاختيار."""
+    if not is_admin(message, settings):
+        return
+
+    query = (message.text or "").strip()
+    if not query:
+        return
+
+    try:
+        results = await tmdb.lookup(query, limit=8)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل البحث عن المسلسل في TMDB: %s", exc)
+        results = []
+
+    # المسلسلات فقط (تُستبعد الأفلام من نتائج هذا المسار)
+    series = [
+        item for item in results
+        if str(item.get("media_type") or "tv") == "tv"
+    ]
+
+    if not series:
+        await message.answer(
+            text=tr("admin_series_search_empty", lang),
+            parse_mode="HTML",
+            reply_markup=build_keyboard(
+                [[styled_button(tr("btn_cancel", lang), callback_data="adm:menu")]]
+            ),
+        )
+        return
+
+    await state.update_data(series_results=series)
+    await message.answer(
+        text=tr("admin_series_search_results", lang, count=len(series)),
+        parse_mode="HTML",
+        reply_markup=admin_series_results_keyboard(series, lang),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:spick:"))
+async def cb_admin_series_pick(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    tmdb: Any,
+) -> None:
+    """
+    اختيار المسلسل الصحيح من نتائج TMDB.
+
+    يُنشأ العمل في القاعدة بحالة «غير منشور» (نوع tv)، ثم ينتقل
+    الأدمن إلى وضع «الرفع المتتالي» يبدأ من الموسم الأول.
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        index = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    results = data.get("series_results") or []
+    if index < 0 or index >= len(results):
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    chosen = results[index]
+    try:
+        tmdb_id = int(chosen.get("tmdb_id") or 0)
+    except (TypeError, ValueError):
+        tmdb_id = 0
+    if not tmdb_id:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    try:
+        details = await tmdb.get_details("tv", tmdb_id)
+    except Exception as exc:  # pragma: no cover - خدمة خارجية
+        logger.error("فشل جلب تفاصيل المسلسل: %s", exc)
+        details = None
+
+    if not isinstance(details, dict) or not details:
+        details = chosen
+    details["media_type"] = "tv"
+
+    code = await generate_code(db)
+    title_en = (
+        details.get("title_en")
+        or details.get("title")
+        or details.get("original_title")
+        or "—"
+    )
+    title_ar = details.get("title_ar") or details.get("original_title") or title_en
+
+    movie_id = await db.create_movie(
+        code=code,
+        media_type="tv",
+        title_ar=title_ar,
+        title_en=title_en,
+        year=details.get("year"),
+        overview=details.get("overview") or "",
+        overview_en=details.get("overview_en") or "",
+        poster_path=details.get("poster_path"),
+        backdrop_path=details.get("backdrop_path"),
+        rating=float(details.get("rating") or 0),
+        genres=details.get("genres") or [],
+        runtime=details.get("runtime"),
+        total_seasons=int(details.get("total_seasons") or 0),
+        total_episodes=int(details.get("total_episodes") or 0),
+        tmdb_id=details.get("tmdb_id"),
+    )
+
+    # الدخول في وضع «الرفع المتتالي» — يبدأ من الموسم الأول
+    await state.set_state(AdminFlow.waiting_series_episodes)
+    await state.update_data(
+        series_movie_id=movie_id,
+        series_season=1,
+        series_results=[],
+    )
+
+    await callback.message.answer(
+        text=tr(
+            "admin_series_picked",
+            lang,
+            title=title_en,
+            year=details.get("year") or "—",
+            season=1,
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_series_upload_keyboard(1, 0, lang),
+    )
+    await callback.answer()
+
+
+async def ensure_series_archive_copy(
+    bot: Any,
+    settings: Any,
+    message: Message,
+) -> tuple[int | None, int | None]:
+    """
+    ضمان وجود نسخة من الحلقة داخل قناة الأرشيف ARCHIVE_CHANNEL_ID.
+
+    لا بد من وضع كل حلقة في قناة الأرشيف لأن file_id مرتبط بالبوت
+    الذي رفع الملف وحده، أما نسخ رسالة الأرشيف فيعمل مع البوتات
+    الثلاثة جميعاً (الأساسي والاحتياطيين).
+
+    إن كانت الرسالة معاد توجيهها من قناة الأرشيف نفسها فيُستعمل
+    مرجعها مباشرةً تفادياً لتكرار النسخة.
+    """
+    archive_chat = int(getattr(settings, "archive_channel_id", 0) or 0)
+    if not archive_chat:
+        return None, None
+
+    origin_chat, origin_message = extract_forward_origin(message)
+    if origin_chat == archive_chat and origin_message:
+        return origin_chat, origin_message
+
+    try:
+        copied = await bot.copy_message(
+            chat_id=archive_chat,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر نسخ الحلقة إلى الأرشيف (%s): %s", archive_chat, exc)
+        if origin_chat and origin_message:
+            return origin_chat, origin_message
+        return None, None
+
+    # النسخة التي يضعها البوت لا تُفهرس تلقائياً (تفادياً للتكرار)
+    register_self_archive_post(archive_chat, int(copied.message_id))
+    return archive_chat, int(copied.message_id)
+
+
+@router.message(AdminFlow.waiting_series_episodes)
+async def on_admin_series_episode(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    استقبال حلقة ضمن الرفع المتتالي للمسلسل.
+
+    كل فيديو (مرفوع مباشرةً أو معاد توجيهه) يُنسخ تلقائياً إلى قناة
+    الأرشيف ARCHIVE_CHANNEL_ID حتى يعمل التسليم من البوتات الثلاثة،
+    ثم يُحفظ كحلقة جديدة بالترتيب داخل الموسم الحالي.
+    """
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("series_movie_id")
+    if not movie_id:
+        await state.clear()
+        return
+
+    movie_id = int(movie_id)
+    season = int(data.get("series_season") or 1)
+
+    # كلمات إنهاء الرفع تُعادل ضغط زر النشر
+    text = (message.text or "").strip().lower()
+    if text in {"تم", "done", "finished", "تم الاستلام", "/done", "نشر"}:
+        await publish_series(
+            bot=message.bot,
+            db=db,
+            settings=settings,
+            lang=lang,
+            state=state,
+            chat_id=message.chat.id,
+        )
+        return
+
+    payload = media_payload(message)
+    if not payload["file_id"]:
+        await message.answer(
+            text=tr("admin_series_media_only", lang),
+            reply_markup=admin_series_upload_keyboard(
+                season, await db.count_episodes(movie_id), lang
+            ),
+        )
+        return
+
+    # نسخة داخل قناة الأرشيف (تعمل مع البوتات الثلاثة)
+    archive_chat, archive_message = await ensure_series_archive_copy(
+        bot=message.bot,
+        settings=settings,
+        message=message,
+    )
+
+    episode_number = await db.next_episode_number(movie_id, season)
+    quality = detect_quality(payload["name"] or message.caption or "")
+
+    await db.add_episode(
+        movie_id,
+        season=season,
+        episode=episode_number,
+        title=episode_title(message),
+        quality=quality,
+        file_id=payload["file_id"],
+        file_unique_id=payload["file_unique_id"],
+        archive_chat_id=archive_chat,
+        archive_message_id=archive_message,
+        size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
+        duration=message.video.duration if message.video else None,
+    )
+
+    # إن كانت الرسالة مفهرسة مسبقاً فهي ليست جديدة (تُوسم «مرتبطة»)
+    if archive_chat and archive_message:
+        await db.link_archive_draft(archive_chat, archive_message)
+
+    total = await db.count_episodes(movie_id)
+    await state.update_data(series_season=season)
+    await message.answer(
+        text=tr(
+            "admin_series_episode_saved",
+            lang,
+            season=season,
+            episode=episode_number,
+        ),
+        reply_markup=admin_series_upload_keyboard(season, total, lang),
+    )
+
+
+@router.callback_query(F.data == "adm:snext")
+async def cb_admin_series_next_season(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """الانتقال إلى الموسم التالي أثناء رفع الحلقات."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("series_movie_id")
+    if not movie_id:
+        await callback.answer()
+        return
+
+    movie_id = int(movie_id)
+    season = int(data.get("series_season") or 1) + 1
+    await state.update_data(series_season=season)
+
+    await callback.message.answer(
+        text=tr("admin_series_season_now", lang, season=season),
+        reply_markup=admin_series_upload_keyboard(
+            season, await db.count_episodes(movie_id), lang
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:sprev")
+async def cb_admin_series_prev_season(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """العودة إلى الموسم السابق أثناء رفع الحلقات."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("series_movie_id")
+    if not movie_id:
+        await callback.answer()
+        return
+
+    movie_id = int(movie_id)
+    season = max(1, int(data.get("series_season") or 1) - 1)
+    await state.update_data(series_season=season)
+
+    await callback.message.answer(
+        text=tr("admin_series_season_now", lang, season=season),
+        reply_markup=admin_series_upload_keyboard(
+            season, await db.count_episodes(movie_id), lang
+        ),
+    )
+    await callback.answer()
+
+
+async def publish_series(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    chat_id: int,
+) -> bool:
+    """
+    إنهاء الرفع ونشر بطاقة المسلسل في القناة العامة.
+
+    تُنشر البطاقة بأزرار المشاهدة الثلاثة:
+    «📺 مشاهدة المسلسل» و«📥 السيرفر الرئيسي» و«🔄 سيرفر احتياطي».
+    """
+    data = await state.get_data()
+    movie_id = data.get("series_movie_id")
+    await state.clear()
+
+    if not movie_id:
+        return False
+
+    movie_id = int(movie_id)
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        return False
+
+    total = await db.count_episodes(movie_id)
+    if total <= 0:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=tr("admin_series_no_episodes", lang),
+            parse_mode="HTML",
+            reply_markup=admin_series_upload_keyboard(1, 0, lang),
+        )
+        return False
+
+    if not settings.is_primary:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        return False
+
+    ok, error = await publish_movie(bot, settings, db, movie, lang)
+    if not ok:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=tr("admin_publish_failed", lang, error=error),
+            parse_mode="HTML",
+        )
+        return False
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=tr("admin_series_published", lang, title=primary_title(movie)),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(
+            lang, await db.count_archive_drafts(status="pending")
+        ),
+    )
+    return True
+
+
+@router.callback_query(F.data == "adm:spublish")
+async def cb_admin_series_publish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """زر «✅ إنهاء ونشر المسلسل في القناة»."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await publish_series(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        lang=lang,
+        state=state,
+        chat_id=callback.message.chat.id,
     )
     await callback.answer()
 

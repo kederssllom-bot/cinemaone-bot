@@ -49,7 +49,29 @@ REPLY_BUTTONS: dict[str, tuple[str, str]] = {
     "home": ("🏠 الرئيسية", "🏠 Home"),
     "help": ("❓ المساعدة", "❓ Help"),
     "lang": ("🌐 اللغة", "🌐 Language"),
+    # أزرار الرجوع الذكية (الكيبورد السفلي الديناميكي أثناء تصفّح المسلسل)
+    "back": ("🔙 رجوع", "🔙 Back"),
+    "back_seasons": ("🔙 رجوع للمواسم", "🔙 Back to seasons"),
+    "home_full": ("🏠 القائمة الرئيسية", "🏠 Main menu"),
 }
+
+# نمط نص زر الموسم في الكيبورد السفلي الديناميكي (عربي/إنجليزي)
+SEASON_REPLY_RE = re.compile(r"^(?:🗂\s*)?(?:الموسم|Season)\s*(\d+)\s*$", re.IGNORECASE)
+
+
+def season_reply_number(text: str) -> int | None:
+    """
+    رقم الموسم من نص زر الكيبورد السفلي.
+
+    يعيد None إن لم يكن النص زر موسم (مثل «🗂 الموسم 2» أو «Season 2»).
+    """
+    match = SEASON_REPLY_RE.match((text or "").strip())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except (TypeError, ValueError):
+        return None
 
 
 def reply_text(action: str, lang: str = DEFAULT_LANGUAGE) -> str:
@@ -1403,6 +1425,112 @@ TEXT: dict[str, dict[str, str]] = {
         "en": "🚫 Your account has been restricted. Please contact the management.",
     },
 
+    # =======================================================================
+    # تصفّح المسلسلات: المواسم والتنقل بين الحلقات
+    # =======================================================================
+    "season_reply_title": {
+        "ar": "🗂 الموسم {season}",
+        "en": "🗂 Season {season}",
+    },
+    "btn_prev_episode": {
+        "ar": "⬅️ الحلقة السابقة",
+        "en": "⬅️ Previous episode",
+    },
+    "btn_next_episode": {
+        "ar": "الحلقة التالية ➡️",
+        "en": "Next episode ➡️",
+    },
+    "series_seasons_header": {
+        "ar": "🗂 <b>مواسم «{title}»</b>\nاختر الموسم لبدء المشاهدة.",
+        "en": "🗂 <b>Seasons of “{title}”</b>\nChoose a season to start watching.",
+    },
+    "series_seasons_empty": {
+        "ar": "لا توجد مواسم متاحة لهذا المسلسل حتى الآن.",
+        "en": "No seasons are available for this series yet.",
+    },
+    "series_episode_now": {
+        "ar": "🗂 {season} · ▶️ الحلقة {episode}",
+        "en": "🗂 {season} · ▶️ Episode {episode}",
+    },
+    "series_episode_unavailable": {
+        "ar": "⚠️ هذه الحلقة غير متاحة حالياً.",
+        "en": "⚠️ This episode is not available right now.",
+    },
+
+    # =======================================================================
+    # لوحة الأدمن: إضافة مسلسل جديد ورفع حلقاته بالترتيب
+    # =======================================================================
+    "admin_btn_add_series": {
+        "ar": "📺 إضافة مسلسل جديد",
+        "en": "📺 Add a new series",
+    },
+    "admin_series_search_prompt": {
+        "ar": (
+            "📺 <b>إضافة مسلسل جديد</b>\n"
+            "اكتب اسم المسلسل (عربي أو إنجليزي أو IMDb) وسيُبحث عنه في TMDB، "
+            "ثم اختر النتيجة الصحيحة لتبدأ برفع الحلقات بالترتيب."
+        ),
+        "en": (
+            "📺 <b>Add a new series</b>\n"
+            "Write the series name (Arabic, English, or IMDb) and it will be "
+            "searched on TMDB, then pick the right result to start uploading "
+            "episodes in order."
+        ),
+    },
+    "admin_series_search_empty": {
+        "ar": "🔍 لم يُعثر على مسلسل بهذا الاسم. جرّب اسماً آخر أو معرّف IMDb.",
+        "en": "🔍 No series matched this name. Try another title or an IMDb id.",
+    },
+    "admin_series_search_results": {
+        "ar": "🔍 <b>النتائج ({count})</b>\nاختر المسلسل الصحيح:",
+        "en": "🔍 <b>Results ({count})</b>\nChoose the right series:",
+    },
+    "admin_series_picked": {
+        "ar": (
+            "📺 <b>{title}</b> ({year})\n"
+            "🗂 الموسم الحالي: {season}\n"
+            "أرسل حلقات المسلسل بالترتيب (فيديو أو إعادة توجيه)، "
+            "وستُحفظ في قناة الأرشيف تلقائياً."
+        ),
+        "en": (
+            "📺 <b>{title}</b> ({year})\n"
+            "🗂 Current season: {season}\n"
+            "Send the episodes in order (video or forward); they are copied "
+            "to the archive channel automatically."
+        ),
+    },
+    "admin_series_episode_saved": {
+        "ar": "✅ تم حفظ الموسم {season} - الحلقة {episode} (أرسل التالية أو اضغط نشر)",
+        "en": "✅ Season {season} - Episode {episode} saved (send the next one or press publish)",
+    },
+    "admin_series_season_now": {
+        "ar": "🗂 الموسم الحالي: {season} — أرسل الحلقات بالترتيب.",
+        "en": "🗂 Current season: {season} — send the episodes in order.",
+    },
+    "admin_series_next_season": {
+        "ar": "➕ الانتقال للموسم التالي",
+        "en": "➕ Next season",
+    },
+    "admin_series_prev_season": {
+        "ar": "➖ العودة للموسم السابق",
+        "en": "➖ Previous season",
+    },
+    "admin_series_finish_publish": {
+        "ar": "✅ إنهاء ونشر المسلسل في القناة",
+        "en": "✅ Finish and publish the series",
+    },
+    "admin_series_published": {
+        "ar": "✅ تم نشر المسلسل «{title}» في القناة.",
+        "en": "✅ The series “{title}” was published to the channel.",
+    },
+    "admin_series_no_episodes": {
+        "ar": "⚠️ لم تُرفع أي حلقة بعد، فلا يمكن نشر المسلسل.",
+        "en": "⚠️ No episode was uploaded yet, so the series cannot be published.",
+    },
+    "admin_series_media_only": {
+        "ar": "⚠️ أرسل ملف فيديو (أو أعد توجيهه) لحفظه كحلقة.",
+        "en": "⚠️ Send a video file (or forward one) to store it as an episode.",
+    },
 }
 
 

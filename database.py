@@ -769,11 +769,28 @@ class Database:
         )
         return self._hydrate_movie(row) if row else None
 
-    async def count_movies(self, published_only: bool = False) -> int:
+    async def count_movies(
+        self,
+        published_only: bool = False,
+        media_type: str | None = None,
+    ) -> int:
+        """
+        عدد الأعمال.
+
+        media_type يتيح تصفية النتائج (movie / tv) — يُستعمل في قائمة
+        «📺 المسلسلات» التي كان 호출ها يرمي خطأ TypeError.
+        """
         query = "SELECT COUNT(*) AS total FROM movies"
+        conditions: list[str] = []
+        params: list[Any] = []
         if published_only:
-            query += " WHERE is_published = 1"
-        row = await self._fetch_one(query)
+            conditions.append("is_published = 1")
+        if media_type:
+            conditions.append("media_type = ?")
+            params.append(media_type)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        row = await self._fetch_one(query, params)
         return int(row["total"]) if row else 0
 
     async def delete_movie(self, movie_id: int) -> None:

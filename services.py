@@ -546,11 +546,15 @@ async def _try_copy(
     message_id: int,
     caption: str | None,
     protect_content: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> int | None:
     """
     محاولة نسخ رسالة واحدة من قناة الأرشيف إلى المستخدم.
 
     تعيد رقم الرسالة المُرسلة، أو None عند الفشل (مع تسجيل السبب).
+
+    reply_markup يسمح بإلحاق أزرار مضمّنة بالنسخة المُرسلة — يُستعمل
+    لأزرار التنقل بين الحلقات تحت فيديو الحلقة.
     """
     try:
         copied = await bot.copy_message(
@@ -560,6 +564,7 @@ async def _try_copy(
             caption=caption,
             parse_mode="HTML",
             protect_content=protect_content,
+            reply_markup=reply_markup,
         )
         return int(copied.message_id)
     except TelegramAPIError as exc:
@@ -615,6 +620,7 @@ async def copy_from_archive(
     user_id: int,
     caption: str | None = None,
     protect_content: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> int | None:
     """
     تسليم الملف إلى المستخدم عبر نسخه من قناة الأرشيف (copy_message).
@@ -650,7 +656,7 @@ async def copy_from_archive(
 
     for chat_id, message_id in candidates:
         sent = await _try_copy(
-            bot, user_id, chat_id, message_id, caption, protect_content
+            bot, user_id, chat_id, message_id, caption, protect_content, reply_markup
         )
         if sent is not None:
             return sent
@@ -659,7 +665,7 @@ async def copy_from_archive(
     located = await find_archive_message(bot, settings, episode)
     if located is not None:
         return await _try_copy(
-            bot, user_id, located[0], located[1], caption, protect_content
+            bot, user_id, located[0], located[1], caption, protect_content, reply_markup
         )
 
     return None
@@ -675,6 +681,7 @@ async def deliver_episode(
     caption: str | None = None,
     db: Any | None = None,
     movie: dict[str, Any] | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> bool | None:
     """
     إرسال حلقة إلى المستخدم.
@@ -727,6 +734,7 @@ async def deliver_episode(
         user_id=user_id,
         caption=caption,
         protect_content=protection,
+        reply_markup=reply_markup,
     )
 
     if sent_id is None:
@@ -746,6 +754,7 @@ async def deliver_episode(
                 caption=caption,
                 parse_mode="HTML",
                 protect_content=protection,
+                reply_markup=reply_markup,
             )
             sent_id = sent.message_id
         except TelegramAPIError as exc:

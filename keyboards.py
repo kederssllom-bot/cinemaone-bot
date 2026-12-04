@@ -323,6 +323,117 @@ def episodes_keyboard(
     return build_keyboard(rows)
 
 
+def seasons_reply_keyboard(
+    seasons: Sequence[int],
+    lang: str,
+) -> ReplyKeyboardMarkup:
+    """
+    الكيبورد السفلي الديناميكي لشاشة المواسم.
+
+    يعرض أزرار المواسم المتاحة («🗂 الموسم 1» …) وفي الأسفل زرّا
+    «🔙 رجوع» و«🏠 القائمة الرئيسية».
+
+    زر الموسم يُنشأ نصاً متغيّراً، لذلك يُقرأ رقمه عبر
+    locales.season_reply_number (يدعم العربية والإنجليزية).
+    """
+    buttons = [
+        KeyboardButton(text=tr("season_reply_title", lang, season=season))
+        for season in seasons
+    ]
+    rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+    rows.append(
+        [
+            KeyboardButton(text=reply_text("back", lang)),
+            KeyboardButton(text=reply_text("home_full", lang)),
+        ]
+    )
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        input_field_placeholder=tr("reply_placeholder", lang),
+    )
+
+
+def episodes_reply_keyboard(lang: str) -> ReplyKeyboardMarkup:
+    """
+    الكيبورد السفلي أثناء مشاهدة حلقات موسم معيّن.
+
+    زرا «🔙 رجوع للمواسم» (يعيد قائمة مواسم المسلسل) و
+    «🏠 القائمة الرئيسية» (يعيد القائمة الكاملة).
+    """
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=reply_text("back_seasons", lang))],
+            [KeyboardButton(text=reply_text("home_full", lang))],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder=tr("reply_placeholder", lang),
+    )
+
+
+def episode_nav_keyboard(
+    movie_id: int,
+    prev_episode_id: int | None,
+    next_episode_id: int | None,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    أزرار التنقل الذكي بين الحلقات (تحت فيديو الحلقة).
+
+        * أول حلقة  -> «الحلقة التالية ➡️» فقط (بلا زر السابق).
+        * حلقة وسطى -> «⬅️ الحلقة السابقة» و«الحلقة التالية ➡️».
+        * آخر حلقة  -> «⬅️ الحلقة السابقة» فقط (بلا زر التالي).
+    """
+    row: list[InlineKeyboardButton] = []
+    if prev_episode_id:
+        row.append(
+            styled_button(
+                tr("btn_prev_episode", lang),
+                callback_data=f"snav:{movie_id}:{prev_episode_id}",
+                style=STYLE_PRIMARY,
+            )
+        )
+    if next_episode_id:
+        row.append(
+            styled_button(
+                tr("btn_next_episode", lang),
+                callback_data=f"snav:{movie_id}:{next_episode_id}",
+                style=STYLE_DANGER,
+            )
+        )
+    if not row:
+        row.append(styled_button(tr("btn_home", lang), callback_data="menu:home"))
+    return build_keyboard([row])
+
+
+def series_seasons_card_keyboard(
+    movie_id: int,
+    seasons: Sequence[int],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """بطاقة المسلسل: أزرار المواسم مضمّنة + التقييم + العودة."""
+    buttons = [
+        styled_button(
+            tr("season_title", lang, season=season),
+            callback_data=f"mv:{movie_id}:season:{season}",
+            style=STYLE_PRIMARY,
+        )
+        for season in seasons
+    ]
+    rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+    rows.append(
+        [
+            styled_button(
+                tr("btn_rate", lang),
+                callback_data=f"mv:{movie_id}:rate",
+                style=STYLE_SUCCESS,
+            )
+        ]
+    )
+    rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
+    return build_keyboard(rows)
+
+
 def qualities_keyboard(
     movie_id: int,
     episode_id: int,
@@ -419,6 +530,13 @@ def admin_menu_keyboard(lang: str, drafts_count: int = 0) -> InlineKeyboardMarku
         [
             [
                 styled_button(tr("admin_btn_add", lang), callback_data="adm:add", style=STYLE_PRIMARY),
+            ],
+            [
+                styled_button(
+                    tr("admin_btn_add_series", lang),
+                    callback_data="adm:add_series",
+                    style=STYLE_PRIMARY,
+                ),
             ],
             [
                 styled_button(
@@ -988,6 +1106,68 @@ def admin_episodes_staging_keyboard(count: int, lang: str) -> InlineKeyboardMark
             ],
         ]
     )
+
+
+def admin_series_upload_keyboard(season: int, count: int, lang: str) -> InlineKeyboardMarkup:
+    """
+    أزرار رفع حلقات المسلسل بالترتيب.
+
+        * «➕ الانتقال للموسم التالي» و«➖ العودة للموسم السابق»
+          لتغيير رقم الموسم أثناء الرفع.
+        * «✅ إنهاء ونشر المسلسل في القناة» لإنهاء الرفع والنشر.
+    """
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_series_next_season", lang),
+                    callback_data="adm:snext",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_series_prev_season", lang),
+                    callback_data="adm:sprev",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    f"{tr('admin_series_finish_publish', lang)} ({int(count)})",
+                    callback_data="adm:spublish",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [styled_button(tr("btn_cancel", lang), callback_data="adm:menu")],
+        ]
+    )
+
+
+def admin_series_results_keyboard(
+    results: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    نتائج TMDB للمسلسل الجديد: زر لكل نتيجة باسمها وسنة الإنتاج.
+
+    البيانات مختلفة عن مسار الأفلام (adm:spick بدل adm:pick) لأن
+    المسار ينتهي برفع الحلقات بالترتيب بدل مسودة عامة.
+    """
+    buttons: list[InlineKeyboardButton] = []
+    for index, result in enumerate(results):
+        title = result.get("title") or result.get("original_title") or "—"
+        year = result.get("year") or "—"
+        buttons.append(
+            styled_button(
+                f"📺 {title} ({year})",
+                callback_data=f"adm:spick:{index}",
+                style=STYLE_PRIMARY,
+            )
+        )
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_cancel", lang), callback_data="adm:menu")])
+    return build_keyboard(rows)
 
 
 def profile_keyboard(lang: str) -> InlineKeyboardMarkup:
