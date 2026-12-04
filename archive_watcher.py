@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 from aiogram import Router
@@ -30,6 +31,32 @@ from services import is_self_archive_post
 logger = logging.getLogger(__name__)
 
 router = Router(name="archive")
+
+
+# ---------------------------------------------------------------------------
+# كتم إشعارات المسودات أثناء الفهرسة الجماعية
+# ---------------------------------------------------------------------------
+# عند رفع دفعة ملفات إلى قناة الأرشيف يتولّد عدد كبير من المسودات دفعةً
+# واحدة، فإذا رنّ جرس إشعار لكل مسودة امتلأ طابور تيليجرام وأُلقيت
+# بقية الرسائل بخطأ «Rate Limit».
+#
+# الحل: إشعار صامت (disable_notification=True) ورسالة مختصرة، مع نافذة
+# زمنية واحدة فقط: أثناء الفهرسة الجماعية يُكتم الإشعار ويُحسب عدد
+# المسودات المعلّقة، ثم يُذكر العدد في الإشعار التالي — فلا تضيع معلومة
+# ولا يتكدّس الطابور.
+NOTIFY_INTERVAL_SECONDS = 60
+_last_notify_at: float = 0.0
+_pending_drafts: int = 0
+
+
+def notify_interval_seconds(settings: Any) -> int:
+    """نافذة كتم الإشعارات (بالثواني) — قابلة للضبط من الإعدادات."""
+    raw = getattr(settings, "archive_notify_interval", NOTIFY_INTERVAL_SECONDS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = NOTIFY_INTERVAL_SECONDS
+    return max(0, value)
 
 
 @router.channel_post()
@@ -261,7 +288,17 @@ async def _notify_admin(
     db: Database,
     draft_id: int,
 ) -> None:
-    """إشعار المالك بوجود مسودة جديدة جاهزة."""
+    """
+    إشعار المالك بوجود مسودة جديدة جاهزة — صامت ومختصر.
+
+    * ``disable_notification=True``: لا صوت تنبيه ولا إشعار في الواجهة
+      (يمنع ازدحام طابور تيليجرام أثناء الفهرسة الجماعية).
+    * الرسالة مختصرة: سطر العنوان فقط بلا اسم الملف الطويل.
+    * نافذة كتم: لا إشعار جديد قبل انقضاء المدة، ويُذكر عدد المسودات
+      المعلّقة في الإشعار التالي حتى لا تضيع.
+    """
+    global _last_notify_at, _pending_drafts
+
     admin_id = int(getattr(settings, "admin_id", 0) or 0)
     if not admin_id or bot is None:
         return
@@ -276,15 +313,33 @@ async def _notify_admin(
     except Exception:  # pragma: no cover - قاعدة البيانات
         pass
 
+    # المسودة تُحسب ضمن المعلّق ما لم يُرسل إشعار بها الآن
+    _pending_drafts += 1
+
+    interval = notify_interval_seconds(settings)
+    now = time.monotonic()
+    if interval and (now - _last_notify_at) < interval:
+        logger.info(
+            "كُتم إشعار المسودة %s (فهرسة جماعية — %s مسودة معلّقة)",
+            draft_id, _pending_drafts,
+        )
+        return
+    _last_notify_at = now
+
     title = draft.get("title") or "—"
     year = draft.get("year")
     suffix = f" ({year})" if year else ""
     matched = "✅" if draft.get("tmdb_id") else "⚠️"
+
+    pending = max(0, _pending_drafts - 1)
     text = (
         f"{matched} <b>مسودة أرشيف جديدة</b>\n"
-        f"🎬 {title}{suffix}\n"
-        f"📦 {draft.get('file_name') or ''}"
+        f"🎬 {title}{suffix}"
     )
+    if pending:
+        text += f"\n➕ <i>+{pending} مسودة أخرى في الانتظار</i>"
+
+    _pending_drafts = 0
 
     try:
         await bot.send_message(
@@ -292,6 +347,7 @@ async def _notify_admin(
             text=text,
             parse_mode="HTML",
             reply_markup=admin_archive_drafts_button(lang),
+            disable_notification=True,
         )
     except Exception as exc:  # pragma: no cover - شبكة فقط
         logger.warning("تعذّر إشعار الأدمن بمسودة الأرشيف: %s", exc)

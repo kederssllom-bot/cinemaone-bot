@@ -1335,6 +1335,18 @@ TEXT: dict[str, dict[str, str]] = {
             "watch it whenever you like 🎬"
         ),
     },
+    "media_delete_warning": {
+        "ar": (
+            "⏳ تنبيه: سيُحذف هذا الفيديو تلقائياً من البوت بعد {duration} "
+            "لحماية القناة من الحظر! قم بتحويله الآن إلى رسائلك المحفوظة "
+            "(Saved Messages) لتتمكن من مشاهدته في أي وقت 🎬"
+        ),
+        "en": (
+            "⏳ Notice: this video will be deleted automatically from the bot "
+            "after {duration} to protect the channel from being banned! Please "
+            "forward it now to your Saved Messages so you can watch it anytime 🎬"
+        ),
+    },
     "admin_btn_tgl_protection": {
         "ar": "🔒 الحماية والحذف التلقائي (تشغيل/إيقاف)",
         "en": "🔒 Protection & auto-delete (on/off)",
@@ -1342,6 +1354,41 @@ TEXT: dict[str, dict[str, str]] = {
     "admin_protection_state": {
         "ar": "🔒 الحماية والحذف التلقائي: {state}",
         "en": "🔒 Protection & auto-delete: {state}",
+    },
+    "admin_btn_delete_after": {
+        "ar": "⏱ مدة حذف الفيديو بعد الإرسال",
+        "en": "⏱ Video auto-delete duration",
+    },
+    "admin_delete_after_state": {
+        "ar": "⏱ الحذف التلقائي للفيديو ورسالة التنبيه بعد: {duration}",
+        "en": "⏱ Auto-delete of video & notice after: {duration}",
+    },
+    "admin_delete_after_title": {
+        "ar": "⏱ <b>مدة حذف الفيديو بعد الإرسال</b>\n\n{lines}",
+        "en": "⏱ <b>Video auto-delete duration</b>\n\n{lines}",
+    },
+    "admin_delete_after_option": {
+        "ar": "{minutes} دقيقة",
+        "en": "{minutes} min",
+    },
+    "admin_delete_after_current": {
+        "ar": "• المدة الحالية: <b>{duration}</b>",
+        "en": "• Current: <b>{duration}</b>",
+    },
+    "admin_delete_after_note": {
+        "ar": (
+            "تُحذف رسالة الفيديو ورسالة التنبيه من محادثة المستخدم بعد "
+            "المدة المحدَّدة، مع بقاء التحويل إلى «رسائلك المحفوظة» متاحاً."
+        ),
+        "en": (
+            "The video message and the notice message are deleted from the "
+            "user's chat after the selected duration, while forwarding to "
+            "Saved Messages stays available."
+        ),
+    },
+    "admin_delete_after_saved": {
+        "ar": "✅ تم ضبط مدة الحذف التلقائي على {duration}",
+        "en": "✅ Auto-delete duration set to {duration}",
     },
     "reply_placeholder": {
         "ar": "اكتب رسالتك أو اختر من الأزرار…",
@@ -1357,6 +1404,62 @@ TEXT: dict[str, dict[str, str]] = {
     },
 
 }
+
+
+# ---------------------------------------------------------------------------
+# صياغة المدد (تُستعمل في رسالة تنبيه الحذف ولوحة الأدمن)
+# ---------------------------------------------------------------------------
+def _arabic_count(count: int, one: str, two: str, few: str, many: str) -> str:
+    """
+    صياغة العدد العربي الصحيح (تثنية/جمع/تمييز مفرد منصوب).
+
+        1      -> «واحدة»      (دقيقة واحدة)
+        2      -> «اثنتان»     (دقيقتان)
+        3 - 10 -> جمع          (3 دقائق)
+        11+    -> مفرد منصوب   (15 دقيقة)
+    """
+    if count == 1:
+        return one
+    if count == 2:
+        return two
+    if 3 <= count <= 10:
+        return f"{count} {few}"
+    return f"{count} {many}"
+
+
+def format_delete_duration(seconds: int, lang: str = DEFAULT_LANGUAGE) -> str:
+    """
+    صياغة مدة الحذف بصيغة سليمة («دقيقة واحدة»، «دقيقتان»، «5 دقائق»…).
+
+    تُستعمل في رسالة التنبيه التي تُرسل للمستخدم بعد استلام الفيديو،
+    وفي لوحة إعدادات النظام.
+    """
+    seconds = max(0, int(seconds or 0))
+    if seconds == 0:
+        return "فوراً" if normalize_language(lang) == "ar" else "immediately"
+
+    minutes, remainder = divmod(seconds, 60)
+
+    if minutes == 0 or remainder:
+        # أقل من دقيقة، أو مدة غير منتهية بالدقيقة -> تُعرض بالثواني
+        if normalize_language(lang) == "ar":
+            return _arabic_count(seconds, "ثانية واحدة", "ثانيتان", "ثوانٍ", "ثانية")
+        return "1 second" if seconds == 1 else f"{seconds} seconds"
+
+    if minutes < 60:
+        if normalize_language(lang) == "ar":
+            return _arabic_count(minutes, "دقيقة واحدة", "دقيقتان", "دقائق", "دقيقة")
+        return "1 minute" if minutes == 1 else f"{minutes} minutes"
+
+    hours, rest = divmod(minutes, 60)
+    if rest == 0:
+        if normalize_language(lang) == "ar":
+            return _arabic_count(hours, "ساعة واحدة", "ساعتان", "ساعات", "ساعة")
+        return "1 hour" if hours == 1 else f"{hours} hours"
+
+    if normalize_language(lang) == "ar":
+        return _arabic_count(minutes, "دقيقة واحدة", "دقيقتان", "دقائق", "دقيقة")
+    return "1 minute" if minutes == 1 else f"{minutes} minutes"
 
 
 # ---------------------------------------------------------------------------

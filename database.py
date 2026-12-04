@@ -473,8 +473,22 @@ class PostgresBackend:
     غلاف مبسّط حول asyncpg يوحّد الواجهة مع aiosqlite.
 
     كل الاستعلامات تمر عبر محوّل SQL أولاً، وتُنفَّذ على اتصال من مجمّع
-    (Pool) بصلاحية الكتابة الفورية (autocommit) تماماً مثل SQLite.
+    (Pool) دائم مفتوح بصلاحية الكتابة الفورية (autocommit) تماماً مثل SQLite.
+
+    المجمّع (Connection Pool):
+        * يُنشأ **مرة واحدة** عند الإقلاع في «connect()»، ويفتح اتصالين
+          فوراً (min_size=2) فيبقى جاهزاً للاستخدام.
+        * كل استعلام يستعير اتصالاً جاهزاً من المجمّع ويعيده بعد الانتهاء
+          — بلا فتح اتصال جديد في كل مرة (وهو ما كان يُبطئ ردّ البوت).
+        * statement_cache_size=0 يعطّل تخزين العبارات المُجهَّزة، وهو
+          الإعداد الآمن مع PgBouncer / Supabase (transaction pooling).
+        * max_size=10 يحدّ من عدد الاتصالات المفتوحة على الخادم.
     """
+
+    # إعدادات المجمّع: اتصالات دائمة + حدّ أقصى + تعطيل ذاكرة العبارات
+    POOL_MIN_SIZE = 2
+    POOL_MAX_SIZE = 10
+    POOL_STATEMENT_CACHE_SIZE = 0
 
     def __init__(self, url: str) -> None:
         self.url = url
@@ -487,16 +501,25 @@ class PostgresBackend:
         return self._pool
 
     async def connect(self) -> None:
-        """فتح مجمّع اتصالات PostgreSQL."""
+        """فتح مجمّع اتصالات PostgreSQL دائم (مرة واحدة عند الإقلاع)."""
         if asyncpg is None:
             raise RuntimeError(
                 "مكتبة asyncpg غير مثبتة. ثبّتها قبل التشغيل: pip install asyncpg"
             )
+        if self._pool is not None:
+            # المجمّع مفتوح بالفعل — لا يُنشأ مرتين (يمنع تضخّم الاتصالات)
+            return
         self._pool = await asyncpg.create_pool(
             dsn=self.url,
-            min_size=1,
-            max_size=5,
+            min_size=self.POOL_MIN_SIZE,
+            max_size=self.POOL_MAX_SIZE,
+            statement_cache_size=self.POOL_STATEMENT_CACHE_SIZE,
             command_timeout=30,
+        )
+        logger.info(
+            "تم فتح مجمّع اتصالات PostgreSQL (min=%s, max=%s)",
+            self.POOL_MIN_SIZE,
+            self.POOL_MAX_SIZE,
         )
 
     async def close(self) -> None:
@@ -509,22 +532,19 @@ class PostgresBackend:
         self, query: str, params: Sequence[Any] = ()
     ) -> list[dict[str, Any]]:
         """تنفيذ استعلام قراءة وإرجاع كل الصفوف."""
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(query, *tuple(params))
+        rows = await self.pool.fetch(query, *tuple(params))
         return [dict(row) for row in rows]
 
     async def fetchrow(
         self, query: str, params: Sequence[Any] = ()
     ) -> dict[str, Any] | None:
         """تنفيذ استعلام قراءة وإرجاع أول صف (أو None)."""
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(query, *tuple(params))
+        row = await self.pool.fetchrow(query, *tuple(params))
         return dict(row) if row is not None else None
 
     async def execute(self, query: str, params: Sequence[Any] = ()) -> int:
         """تنفيذ أمر كتابة وإرجاع عدد الصفوف المتأثرة."""
-        async with self.pool.acquire() as conn:
-            status = await conn.execute(query, *tuple(params))
+        status = await self.pool.execute(query, *tuple(params))
         # مثال: «UPDATE 3» أو «INSERT 0 1»
         parts = str(status).split()
         try:
@@ -653,48 +673,53 @@ class Database:
         return self._conn
 
     async def _fetch_one(self, query: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
+        # PostgreSQL: بلا قفل — المجمّع يوزّع الاستعلامات على اتصالاته
+        # المفتوحة بالتوازي، فالقفل هنا كان يُبطئ الرد بلا داعٍ.
+        if self._pg is not None:
+            return await self._pg.fetchrow(
+                _translate_query(query), tuple(params)
+            )
         async with self._lock:
-            if self._pg is not None:
-                return await self._pg.fetchrow(
-                    _translate_query(query), tuple(params)
-                )
             async with self.conn.execute(query, tuple(params)) as cursor:
                 row = await cursor.fetchone()
         return dict(row) if row is not None else None
 
     async def _fetch_all(self, query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        # PostgreSQL: بلا قفل (انظر _fetch_one)
+        if self._pg is not None:
+            return await self._pg.fetch(
+                _translate_query(query), tuple(params)
+            )
         async with self._lock:
-            if self._pg is not None:
-                return await self._pg.fetch(
-                    _translate_query(query), tuple(params)
-                )
             async with self.conn.execute(query, tuple(params)) as cursor:
                 rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
     async def _execute(self, query: str, params: Sequence[Any] = ()) -> int:
         """تنفيذ أمر كتابة وإرجاع عدد الصفوف المتأثرة."""
+        # PostgreSQL: بلا قفل (انظر _fetch_one)
+        if self._pg is not None:
+            return await self._pg.execute(
+                _translate_query(query), tuple(params)
+            )
         async with self._lock:
-            if self._pg is not None:
-                return await self._pg.execute(
-                    _translate_query(query), tuple(params)
-                )
             cursor = await self.conn.execute(query, tuple(params))
             await self.conn.commit()
             return cursor.rowcount
 
     async def _insert(self, query: str, params: Sequence[Any] = ()) -> int:
         """تنفيذ أمر إدراج وإرجاع المعرّف الجديد."""
+        # PostgreSQL: بلا قفل (انظر _fetch_one)
+        if self._pg is not None:
+            sql = _translate_query(query)
+            if _insert_table(sql) in _PG_TABLES_WITH_ID:
+                row = await self._pg.fetchrow(
+                    f"{sql} RETURNING id", tuple(params)
+                )
+                return int((row or {}).get("id") or 0)
+            await self._pg.execute(sql, tuple(params))
+            return 0
         async with self._lock:
-            if self._pg is not None:
-                sql = _translate_query(query)
-                if _insert_table(sql) in _PG_TABLES_WITH_ID:
-                    row = await self._pg.fetchrow(
-                        f"{sql} RETURNING id", tuple(params)
-                    )
-                    return int((row or {}).get("id") or 0)
-                await self._pg.execute(sql, tuple(params))
-                return 0
             cursor = await self.conn.execute(query, tuple(params))
             await self.conn.commit()
             return int(cursor.lastrowid or 0)

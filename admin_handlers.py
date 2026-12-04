@@ -51,6 +51,7 @@ from keyboards import (
     admin_archive_drafts_keyboard,
     admin_archive_publish_all_keyboard,
     admin_custom_buttons_keyboard,
+    admin_delete_after_keyboard,
     admin_episodes_staging_keyboard,
     admin_menu_keyboard,
     admin_movie_actions_keyboard,
@@ -67,15 +68,17 @@ from keyboards import (
     resolve_servers,
     styled_button,
 )
-from locales import channel_name, tr
+from locales import channel_name, format_delete_duration, tr
 from middlewares import is_admin, resolve_bot_username
 from services import (
+    DELETE_AFTER_SETTING_KEY,
     PROTECTION_SETTING_KEY,
     build_channel_caption,
     count_available_seasons,
     ensure_archive_reference,
     ensure_arabic_overview,
     format_number,
+    get_delete_after,
     is_protection_enabled,
 )
 from subscription import (
@@ -1514,6 +1517,37 @@ async def cb_admin_stats(
 # ===========================================================================
 # 7) الإعدادات ونظام التصاريح
 # ===========================================================================
+async def _settings_body(
+    db: Database,
+    settings: Any,
+    lang: str,
+    protection: bool | None = None,
+) -> tuple[str, int]:
+    """
+    نص لوحة إعدادات النظام + مدة الحذف التلقائي الحالية (بالثواني).
+
+    `protection` يُمرَّر عند معرفته مسبقاً (بعد التبديل) لتفادي قراءة
+    إضافية من قاعدة البيانات.
+    """
+    if protection is None:
+        protection = await is_protection_enabled(db, settings)
+    delete_after = await get_delete_after(db, settings)
+
+    lines = "\n".join(
+        [
+            tr("admin_settings_line_reports", lang,
+               state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
+            tr("admin_settings_line_backup", lang,
+               state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
+            tr("admin_protection_state", lang,
+               state=tr("admin_state_on" if protection else "admin_state_off", lang)),
+            tr("admin_delete_after_state", lang,
+               duration=format_delete_duration(delete_after, lang)),
+        ]
+    )
+    return lines, delete_after
+
+
 @router.callback_query(F.data == "adm:settings")
 async def cb_admin_settings(
     callback: CallbackQuery,
@@ -1526,22 +1560,15 @@ async def cb_admin_settings(
         await callback.answer()
         return
 
-    protection = await is_protection_enabled(db, settings)
-
-    lines = "\n".join(
-        [
-            tr("admin_settings_line_reports", lang,
-               state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
-            tr("admin_settings_line_backup", lang,
-               state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
-            tr("admin_protection_state", lang,
-               state=tr("admin_state_on" if protection else "admin_state_off", lang)),
-        ]
-    )
+    lines, delete_after = await _settings_body(db, settings, lang)
     await callback.message.answer(
         text=tr("admin_settings_title", lang, lines=lines),
         parse_mode="HTML",
-        reply_markup=admin_settings_keyboard(lang, protection),
+        reply_markup=admin_settings_keyboard(
+            lang,
+            await is_protection_enabled(db, settings),
+            format_delete_duration(delete_after, lang),
+        ),
     )
     await callback.answer()
 
@@ -1557,7 +1584,7 @@ async def cb_admin_toggle_protection(
     تشغيل/إيقاف «الحماية والحذف التلقائي».
 
     مفعّل  : منع التحويل (protect_content) + حذف الملف تلقائياً.
-    معطّل  : التحويل مسموح + بلا حذف تلقائي (الوضع الحالي).
+    معطّل  : التحويل مسموح + الحذف التلقائي بعد المدة المضبوطة.
     """
     if not is_admin(callback, settings):
         await callback.answer()
@@ -1568,23 +1595,90 @@ async def cb_admin_toggle_protection(
         bool(getattr(settings, "media_protection_enabled", False)),
     )
 
-    lines = "\n".join(
-        [
-            tr("admin_settings_line_reports", lang,
-               state=tr("admin_state_on" if settings.allow_reports else "admin_state_off", lang)),
-            tr("admin_settings_line_backup", lang,
-               state=tr("admin_state_on" if settings.backup_enabled else "admin_state_off", lang)),
-            tr("admin_protection_state", lang,
-               state=tr("admin_state_on" if new_state else "admin_state_off", lang)),
-        ]
-    )
+    lines, delete_after = await _settings_body(db, settings, lang, protection=new_state)
     await callback.message.answer(
         text=tr("admin_settings_title", lang, lines=lines),
         parse_mode="HTML",
-        reply_markup=admin_settings_keyboard(lang, new_state),
+        reply_markup=admin_settings_keyboard(
+            lang,
+            new_state,
+            format_delete_duration(delete_after, lang),
+        ),
     )
     await callback.answer(
         tr("admin_state_on" if new_state else "admin_state_off", lang)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7.0.1) مدة الحذف التلقائي للفيديو بعد الإرسال
+# ---------------------------------------------------------------------------
+@router.callback_query(F.data == "adm:delete_after")
+async def cb_admin_delete_after(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """لوحة اختيار مدة الحذف التلقائي للفيديو (بالدقائق)."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    delete_after = await get_delete_after(db, settings)
+    lines = "\n".join(
+        [
+            tr("admin_delete_after_current", lang,
+               duration=format_delete_duration(delete_after, lang)),
+            tr("admin_delete_after_note", lang),
+        ]
+    )
+    await callback.message.answer(
+        text=tr("admin_delete_after_title", lang, lines=lines),
+        parse_mode="HTML",
+        reply_markup=admin_delete_after_keyboard(lang, delete_after),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:set_delete_after:"))
+async def cb_admin_set_delete_after(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """حفظ مدة الحذف التلقائي المختارة وإظهار لوحة الإعدادات."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    raw = (callback.data or "").rsplit(":", 1)[-1]
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        await callback.answer()
+        return
+    if seconds <= 0:
+        await callback.answer()
+        return
+
+    await db.set_setting(DELETE_AFTER_SETTING_KEY, str(seconds))
+
+    lines, delete_after = await _settings_body(db, settings, lang)
+    await callback.message.answer(
+        text=tr("admin_settings_title", lang, lines=lines),
+        parse_mode="HTML",
+        reply_markup=admin_settings_keyboard(
+            lang,
+            await is_protection_enabled(db, settings),
+            format_delete_duration(delete_after, lang),
+        ),
+    )
+    await callback.answer(
+        tr("admin_delete_after_saved", lang,
+           duration=format_delete_duration(delete_after, lang)),
+        show_alert=True,
     )
 
 

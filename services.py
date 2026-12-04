@@ -30,7 +30,7 @@ from aiogram.types import (
 )
 
 from config import Settings
-from locales import escape_html, tr
+from locales import escape_html, format_delete_duration, tr
 from tmdb_api import OverviewTranslator, overview_needs_translation
 
 logger = logging.getLogger(__name__)
@@ -188,6 +188,38 @@ async def is_protection_enabled(db: Any | None, settings: Settings) -> bool:
         logger.warning("تعذّر قراءة إعداد الحماية: %s", exc)
         return default
 
+
+# ---------------------------------------------------------------------------
+# مدة الحذف التلقائي بعد التسليم
+# ---------------------------------------------------------------------------
+# القيمة الافتراضية: دقيقة واحدة (60 ثانية). يمكن للأدمن تعديلها من
+# /admin ← ⚙️ إعدادات النظام ← ⏱ مدة حذف الفيديو.
+DELETE_AFTER_SETTING_KEY = "media_delete_after"
+DEFAULT_DELETE_AFTER_SECONDS = 60
+
+
+async def get_delete_after(db: Any | None, settings: Settings) -> int:
+    """
+    مدة حذف الفيديو ورسالة التنبيه بعد التسليم (بالثواني).
+
+    تُقرأ من جدول الإعدادات (ما يضبطه الأدمن من اللوحة)، فإن لم توجد
+    تُؤخذ من متغير البيئة MEDIA_DELETE_AFTER (افتراضياً دقيقة واحدة).
+    """
+    default = int(getattr(settings, "media_delete_after", DEFAULT_DELETE_AFTER_SECONDS) or DEFAULT_DELETE_AFTER_SECONDS)
+    if db is None:
+        return default
+    try:
+        raw = await db.get_setting(DELETE_AFTER_SETTING_KEY)
+    except Exception as exc:  # pragma: no cover - قاعدة البيانات
+        logger.warning("تعذّر قراءة مدة الحذف التلقائي: %s", exc)
+        return default
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 
 # -------------------------------------------------------------------
@@ -476,7 +508,8 @@ async def delete_messages_later(
     """
     حذف الرسائل بعد المدة المحدَّدة (المهمة تعمل في الخلفية).
 
-    تُستدعى عبر asyncio.create_task عند إرسال الملف.
+    تُستدعى عبر asyncio.create_task عند إرسال الملف. تُحذف كل الرسائل
+    باستدعاء واحد إلى تيليجرام (بلا ضغط إضافي على الطابور).
     """
     if delay <= 0:
         return
@@ -484,13 +517,13 @@ async def delete_messages_later(
         await asyncio.sleep(delay)
     except asyncio.CancelledError:
         raise
-    for message_id in message_ids:
-        if not message_id:
-            continue
-        try:
-            await bot.delete_messages(chat_id=chat_id, message_ids=[message_id])
-        except TelegramAPIError as exc:
-            logger.info("تعذّر حذف الرسالة %s: %s", message_id, exc)
+    ids = [int(message_id) for message_id in message_ids if message_id]
+    if not ids:
+        return
+    try:
+        await bot.delete_messages(chat_id=chat_id, message_ids=ids)
+    except TelegramAPIError as exc:
+        logger.info("تعذّر حذف الرسائل %s: %s", ids, exc)
 
 
 async def _try_copy(
@@ -598,8 +631,11 @@ async def deliver_episode(
         2. إن تعذّر النسخ، يُرسل file_id مباشرةً (يعمل للبوت الناشر فقط).
         3. حسب إعداد «الحماية والحذف التلقائي»:
            * **مفعّل**: protect_content=True + تنبيه الحذف + حذف بعد المهلة.
-           * **معطّل** (الوضع الحالي): protect_content=False + ملاحظة
-             «التحويل مسموح حالياً» بلا حذف تلقائي.
+           * **معطّل** (الوضع الافتراضي): protect_content=False — أي أن
+             التحويل يبقى متاحاً للمستخدم — مع رسالة تنبيه، ثم حذف
+             تلقائي لرسالة الفيديو ورسالة التنبيه من محادثة المستخدم
+             بعد المدة المضبوطة (دقيقة واحدة افتراضياً) لحماية القناة
+             من الحظر. المدة يضبطها الأدمن من /admin ← ⚙️ إعدادات النظام.
 
     تعيد True عند النجاح، False عند الفشل، وNone عند الحجب بسبب
     عدم الاشتراك (وفي هذه الحالة أُرسلت رسالة الطلب مسبقاً).
@@ -655,6 +691,9 @@ async def deliver_episode(
             )
             return False
 
+    # مدة الحذف التلقائي — من إعدادات الأدمن (افتراضياً دقيقة واحدة)
+    delete_after = await get_delete_after(db, settings)
+
     if protection:
         # --- وضع الحماية: منع التحويل + الحذف التلقائي ---
         warning_id: int | None = None
@@ -662,7 +701,7 @@ async def deliver_episode(
             try:
                 warning = await bot.send_message(
                     chat_id=user_id,
-                    text=tr("delete_warning", lang, seconds=settings.media_delete_after),
+                    text=tr("delete_warning", lang, seconds=delete_after),
                     parse_mode="HTML",
                 )
                 warning_id = warning.message_id
@@ -676,20 +715,45 @@ async def deliver_episode(
                     bot=bot,
                     chat_id=user_id,
                     message_ids=to_delete,
-                    delay=settings.media_delete_after,
+                    delay=delete_after,
                 )
             )
         return True
 
-    # --- الوضع الحالي: التحويل مسموح، بلا حذف تلقائي ---
-    try:
-        await bot.send_message(
-            chat_id=user_id,
-            text=tr("media_forward_note", lang),
-            parse_mode="HTML",
+    # --- الوضع الافتراضي: التحويل مسموح (protect_content=False) ---
+    # لكن الفيديو ورسالة التنبيه يُحذفان تلقائياً بعد المدة المضبوطة
+    # (دقيقة واحدة افتراضياً) لحماية القناة من الحظر. المستخدم يبقى
+    # حراً في تحويل الفيديو إلى «رسائلك المحفوظة» قبل انتهاء المهلة.
+    warning_id: int | None = None
+    if settings.delete_warning_enabled:
+        try:
+            warning = await bot.send_message(
+                chat_id=user_id,
+                text=tr(
+                    "media_delete_warning",
+                    lang,
+                    duration=format_delete_duration(delete_after, lang),
+                ),
+                parse_mode="HTML",
+            )
+            warning_id = warning.message_id
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال رسالة تنبيه الحذف: %s", exc)
+
+    to_delete = [mid for mid in (sent_id, warning_id) if mid]
+    if to_delete and delete_after > 0:
+        asyncio.create_task(
+            delete_messages_later(
+                bot=bot,
+                chat_id=user_id,
+                message_ids=to_delete,
+                delay=delete_after,
+            )
         )
-    except TelegramAPIError as exc:
-        logger.warning("تعذّر إرسال ملاحظة التحويل: %s", exc)
+        logger.info(
+            "سُلّم الملف للمستخدم %s وسيُحذف بعد %s ثانية",
+            user_id, delete_after,
+        )
 
     return True
 

@@ -142,9 +142,12 @@ class Settings:
 
     # --- الحماية والحذف ---
     media_delete_after: int = 60                  # ثوانٍ لحذف الملف بعد الإرسال
-    # الحماية والحذف التلقائي (معطّل الحالية: تحويل مسموح وبلا حذف تلقائي)
+    # الحماية (منع التحويل) — معطّلة: التحويل مسموح، والحذف التلقائي
+    # يعمل بمفرده بعد المدة أعلاه (دقيقة واحدة افتراضياً).
     media_protection_enabled: bool = False
     delete_warning_enabled: bool = True
+    # نافذة كتم إشعارات مسودات الأرشيف أثناء الفهرسة الجماعية (ثوانٍ)
+    archive_notify_interval: int = 60
 
     # --- الاشتراك الإجباري ---
     force_subscribe_enabled: bool = True
@@ -272,6 +275,7 @@ def load_settings() -> Settings:
         media_delete_after=_get_int("MEDIA_DELETE_AFTER", 60),
         media_protection_enabled=_get_bool("PROTECTION_ENABLED", False),
         delete_warning_enabled=_get_bool("DELETE_WARNING_ENABLED", True),
+        archive_notify_interval=_get_int("ARCHIVE_NOTIFY_INTERVAL", 60),
         force_subscribe_enabled=_get_bool("FORCE_SUBSCRIBE_ENABLED", True),
         force_subscribe_channels=_get_list("FORCE_SUBSCRIBE_CHANNELS"),
         points_per_referral=_get_int("POINTS_PER_REFERRAL", 10),

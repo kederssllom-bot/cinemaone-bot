@@ -26,7 +26,7 @@ from aiogram.types import (
 )
 
 from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
-from locales import reply_text, tr
+from locales import format_delete_duration, reply_text, tr
 from services import primary_title
 
 # ---------------------------------------------------------------------------
@@ -810,8 +810,17 @@ def admin_custom_buttons_keyboard(
 def admin_settings_keyboard(
     lang: str,
     protection_on: bool = False,
+    delete_after_label: str = "",
 ) -> InlineKeyboardMarkup:
-    """أزرار إعدادات النظام."""
+    """
+    أزرار إعدادات النظام.
+
+    `delete_after_label` نص المدة الحالية (مثال: «دقيقة واحدة») فيُعرض
+    بجوار زر التحكم بمدة الحذف التلقائي.
+    """
+    delete_text = tr("admin_btn_delete_after", lang)
+    if delete_after_label:
+        delete_text = f"{delete_text}: {delete_after_label}"
     return build_keyboard(
         [
             [
@@ -830,10 +839,53 @@ def admin_settings_keyboard(
                 )
             ],
             [
+                styled_button(
+                    delete_text,
+                    callback_data="adm:delete_after",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
                 styled_button(tr("btn_back", lang), callback_data="adm:menu"),
             ],
         ]
     )
+
+
+def admin_delete_after_keyboard(
+    lang: str,
+    current_seconds: int = 60,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة اختيار مدة الحذف التلقائي للفيديو (بالدقائق).
+
+    الخيار المُفعَّل حالياً يحمل علامة ✅.
+    """
+    options = (1, 2, 5, 10, 30, 60)
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for minutes in options:
+        seconds = minutes * 60
+        active = int(current_seconds) == seconds
+        label = format_delete_duration(seconds, lang)
+        if active:
+            label = "✅ " + label
+        row.append(
+            styled_button(
+                label,
+                callback_data=f"adm:set_delete_after:{seconds}",
+                style=STYLE_SUCCESS if active else STYLE_PRIMARY,
+            )
+        )
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [styled_button(tr("btn_back", lang), callback_data="adm:settings")]
+    )
+    return build_keyboard(rows)
 def admin_force_sub_keyboard(
     lang: str,
     extra_channels: Sequence[str],
