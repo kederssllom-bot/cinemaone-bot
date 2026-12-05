@@ -73,7 +73,6 @@ from locales import (
 )
 from ai_assistant import match_catalog_titles
 from services import (
-    build_file_caption,
     build_movie_caption,
     deliver_episode,
     deliver_movie_file,
@@ -455,20 +454,20 @@ async def play_series_episode(
         * حلقة وسطى -> «⬅️ الحلقة السابقة» و«الحلقة التالية ➡️».
         * آخر حلقة  -> «⬅️ الحلقة السابقة» فقط.
     """
-    season = int(episode.get("season") or 1)
-    number = int(episode.get("episode") or 0)
-
     delivered = await deliver_episode(
         bot=bot,
         settings=settings,
         episode=episode,
         user_id=user_id,
         lang=lang,
-        caption=build_file_caption(movie, episode, lang),
         db=db,
+        movie=movie,
+        # أزرار التنقل المضمّنة تحت الفيديو…
         reply_markup=episode_nav_keyboard(
             movie["id"], prev_episode_id, next_episode_id, lang
         ),
+        # …والكيبورد السفلي الذي يتبدّل أثناء المشاهدة
+        reply_keyboard=episodes_reply_keyboard(lang),
     )
     if delivered is None:
         # تم الحجب بسبب عدم الاشتراك (أُرسلت رسالة الطلب مسبقاً)
@@ -485,12 +484,8 @@ async def play_series_episode(
     await db.increment_watch_count(user_id)
     await db.set_last_watched(user_id, movie["id"], int(episode["id"]))
 
-    # الكيبورد السفلي أثناء المشاهدة: رجوع للمواسم + القائمة الرئيسية
-    await bot.send_message(
-        chat_id=user_id,
-        text=tr("series_episode_now", lang, season=season, episode=number),
-        reply_markup=episodes_reply_keyboard(lang),
-    )
+    # لا رسالة صغيرة مكرّرة ولا رسالة تنبيه منفصلة: كل شيء في كابشن
+    # الفيديو الواحد (العنوان + الموسم + الحلقة + الجودة + التنبيه).
     return True
 
 
@@ -1683,8 +1678,8 @@ async def cb_play_movie(
         episode=episode,
         user_id=user_id,
         lang=lang,
-        caption=build_file_caption(movie, episode, lang),
         db=db,
+        movie=movie,
     )
     if delivered is None:
         # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً
@@ -1791,9 +1786,6 @@ async def send_episode_file(
     user_id = callback.from_user.id
     movie = await db.get_movie(movie_id)
 
-    # تعليق موحّد: الأفلام بلا ذكر للمواسم/الحلقات
-    caption = build_file_caption(movie or {}, episode, lang)
-
     await callback.answer(tr("sending_file", lang))
 
     delivered = await deliver_episode(
@@ -1802,8 +1794,8 @@ async def send_episode_file(
         episode=episode,
         user_id=user_id,
         lang=lang,
-        caption=caption,
         db=db,
+        movie=movie,
     )
     if delivered is None:
         # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً

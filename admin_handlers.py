@@ -147,6 +147,65 @@ def detect_quality(text: str | None) -> str:
     return "720p"
 
 
+# ---------------------------------------------------------------------------
+# استخراج رقم الموسم ورقم الحلقة من نص الحلقة
+# ---------------------------------------------------------------------------
+# الأنماط المدعومة: S01E03 / S1 E3 / s01.e03 / الحلقة 3 / حلقة 3 /
+# Episode 3 / Ep 3 / E03 / الموسم 2 / Season 2.
+SEASON_EPISODE_COMBINED_RE = re.compile(
+    r"(?i)\bs\s*[.\-_]?\s*(?P<season>\d{1,2})\s*[.\-_]?\s*e\s*[.\-_]?\s*(?P<episode>\d{1,3})\b"
+)
+SEASON_ONLY_RE = re.compile(
+    r"(?i)(?:\bseason\b|\bse\b|موسم)\s*[.\-_:]*\s*(?P<season>\d{1,2})\b"
+)
+SEASON_SHORT_RE = re.compile(r"(?i)\bs\s*[.\-_]?\s*(?P<season>\d{1,2})\b")
+EPISODE_ONLY_RE = re.compile(
+    r"(?i)(?:\bepisode\b|\bep\b|\be|حلقة)\s*[.\-_:]*\s*(?P<episode>\d{1,3})\b"
+)
+
+
+def extract_season_episode(text: str | None) -> tuple[int | None, int | None]:
+    """
+    استخراج (رقم الموسم، رقم الحلقة) من نص — كابشن أو اسم ملف.
+
+    أمثلة مدعومة:
+        S01E03  ·  S1 E3  ·  s01.e03  ·  الحلقة 3  ·  Episode 3  ·  Ep 3  ·  E03
+
+    تعيد (None, None) إن لم يُعثر على أي رقم في النص.
+    """
+    value = (text or "").strip()
+    if not value:
+        return None, None
+
+    # 1) الصيغة المدمجة: الموسم والحلقة معاً (S01E03)
+    combined = SEASON_EPISODE_COMBINED_RE.search(value)
+    if combined:
+        try:
+            return int(combined.group("season")), int(combined.group("episode"))
+        except (TypeError, ValueError):
+            return None, None
+
+    # 2) كل رقم على حدة: «الموسم 2» و«الحلقة 3»
+    episode: int | None = None
+    season: int | None = None
+
+    episode_match = EPISODE_ONLY_RE.search(value)
+    if episode_match:
+        try:
+            episode = int(episode_match.group("episode"))
+        except (TypeError, ValueError):
+            episode = None
+
+    season_match = SEASON_ONLY_RE.search(value) or SEASON_SHORT_RE.search(value)
+    if season_match:
+        try:
+            season = int(season_match.group("season"))
+        except (TypeError, ValueError):
+            season = None
+
+    return season, episode
+
+
 def extract_forward_origin(message: Message) -> tuple[int | None, int | None]:
     """
     استخراج (معرّف القناة، معرّف الرسالة) لمصدر إعادة التوجيه.
@@ -909,7 +968,25 @@ async def on_admin_series_episode(
         message=message,
     )
 
-    episode_number = await db.next_episode_number(movie_id, season)
+    # --- رقم الموسم والحلقة: من الكابشن أولاً ثم من اسم الملف ---
+    detected_season, detected_episode = extract_season_episode(message.caption)
+    if detected_episode is None:
+        # الكابشن فارغ أو بلا أرقام ⇒ يُفحص اسم الملف
+        detected_season, detected_episode = extract_season_episode(payload["name"])
+
+    if detected_season:
+        season = int(detected_season)
+
+    if detected_episode is None:
+        # لا رقم حلقة في النص ولا في اسم الملف ⇒ ترقيم تلقائي متسلسل
+        episode_number = await db.next_episode_number(movie_id, season)
+    else:
+        episode_number = int(detected_episode)
+        # لا تكرار لرقم الحلقة نفسه داخل الموسم (إعادة رفع نفس الحلقة)
+        existing = await db.get_episode_by_number(movie_id, season, episode_number)
+        if existing is not None:
+            episode_number = await db.next_episode_number(movie_id, season)
+
     quality = detect_quality(payload["name"] or message.caption or "")
 
     await db.add_episode(

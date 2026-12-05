@@ -27,10 +27,11 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardMarkup,
     Message,
+    ReplyKeyboardMarkup,
 )
 
 from config import Settings
-from locales import escape_html, format_delete_duration, tr
+from locales import escape_html, format_delete_duration, normalize_language, tr
 from tmdb_api import OverviewTranslator, overview_needs_translation
 
 logger = logging.getLogger(__name__)
@@ -682,9 +683,10 @@ async def deliver_episode(
     db: Any | None = None,
     movie: dict[str, Any] | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    reply_keyboard: ReplyKeyboardMarkup | None = None,
 ) -> bool | None:
     """
-    إرسال حلقة إلى المستخدم.
+    إرسال حلقة إلى المستخدم — رسالة واحدة فقط.
 
     تسلسل العمل:
         0. **حارس الاشتراك الإجباري**: لا يُسلَّم أي ملف قبل أن يؤكد
@@ -695,16 +697,17 @@ async def deliver_episode(
            الأرشيف العامة ARCHIVE_CHANNEL_ID مع رقم الرسالة المحفوظ
            (archive_message_id)، فهو صالح لكل البوتات المشرفة فيها.
         2. إن تعذّر النسخ، يُرسل file_id مباشرةً (يعمل للبوت الناشر فقط).
-        3. حسب إعداد «الحماية والحذف التلقائي»:
-           * **مفعّل**: protect_content=True + تنبيه الحذف + حذف بعد المهلة.
-           * **معطّل** (الوضع الافتراضي): protect_content=False — أي أن
-             التحويل يبقى متاحاً للمستخدم — مع رسالة تنبيه، ثم حذف
-             تلقائي لرسالة الفيديو ورسالة التنبيه من محادثة المستخدم
-             بعد المدة المضبوطة (دقيقة واحدة افتراضياً) لحماية القناة
-             من الحظر. المدة يضبطها الأدمن من /admin ← ⚙️ إعدادات النظام.
+        3. **رسالة واحدة أنيقة**: الكابشن يجمع العنوان والموسم والحلقة
+           والجودة وتنبيه الحذف في نص واحد تحت الفيديو — بلا رسالة
+           تنبيه منفصلة وبلا رسالة صغيرة مكرّرة. وتُحذف رسالة الفيديو
+           تلقائياً بعد المدة المضبوطة (دقيقة واحدة افتراضياً).
 
     تعيد True عند النجاح، False عند الفشل، وNone عند الحجب بسبب
-    عدم الاشتراك (وفي هذه الحالة أُرسلت رسالة الطلب مسبقاً).
+    عدم الاشتراك (وفي هذه الحالة أُرسلت رسالة الطلب سابقاً).
+
+    reply_markup : أزرار مضمّنة تُلحق تحت الفيديو (التنقل بين الحلقات).
+    reply_keyboard: الكيبورد السفلي المُرسَل مع النسخة (ليتبدّل عند
+                    المشاهد)، ثم تُستبدل أزرار الرسالة بأزرار التنقل.
     """
     if db is not None:
         from subscription import enforce_subscription
@@ -721,12 +724,23 @@ async def deliver_episode(
 
     protection = await is_protection_enabled(db, settings)
 
-    # --- كابشن نظيف: عنوان العمل + الموسم/الحلقة + الجودة ---
-    # (يُستبدل تعليق رسالة الأرشيف الأصلي بهذا التعليق الموحّد)
+    # مدة الحذف التلقائي — من إعدادات الأدمن (دقيقة واحدة افتراضياً)
+    delete_after = await get_delete_after(db, settings)
+
+    # --- كابشن موحّد وأنيق: العنوان + الموسم/الحلقة + الجودة + تنبيه الحذف ---
     if not caption:
-        caption = build_file_caption(movie or {}, episode, lang)
+        caption = build_file_caption(
+            movie or {},
+            episode,
+            lang,
+            delete_after=delete_after,
+            include_warning=settings.delete_warning_enabled,
+        )
 
     # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
+    # تُنسخ النسخة بالكيبورد السفلي أولاً (ليتبدّل الكيبورد عند المشاهد)،
+    # ثم تُستبدل أزرار الرسالة بأزرار التنقل المضمّنة.
+    copy_markup = reply_keyboard if reply_keyboard is not None else reply_markup
     sent_id: int | None = await copy_from_archive(
         bot=bot,
         settings=settings,
@@ -734,7 +748,7 @@ async def deliver_episode(
         user_id=user_id,
         caption=caption,
         protect_content=protection,
-        reply_markup=reply_markup,
+        reply_markup=copy_markup,
     )
 
     if sent_id is None:
@@ -754,7 +768,7 @@ async def deliver_episode(
                 caption=caption,
                 parse_mode="HTML",
                 protect_content=protection,
-                reply_markup=reply_markup,
+                reply_markup=copy_markup,
             )
             sent_id = sent.message_id
         except TelegramAPIError as exc:
@@ -764,46 +778,28 @@ async def deliver_episode(
             )
             return False
 
-    # مدة الحذف التلقائي — من إعدادات الأدمن (دقيقة واحدة افتراضياً)
-    delete_after = await get_delete_after(db, settings)
-
-    # --- تنبيه الحذف: يُرسل للمستخدم في الحالتين (حماية أو تحويل مسموح) ---
-    warning_id: int | None = None
-    if settings.delete_warning_enabled:
+    # --- أزرار التنقل المضمّنة تحت الفيديو (⬅️ السابقة / ➡️ التالية) ---
+    if sent_id is not None and reply_markup is not None:
         try:
-            if protection:
-                warning_text = tr("delete_warning", lang, seconds=delete_after)
-            else:
-                warning_text = tr(
-                    "media_delete_warning",
-                    lang,
-                    duration=format_delete_duration(delete_after, lang),
-                )
-            warning = await bot.send_message(
+            await bot.edit_message_reply_markup(
                 chat_id=user_id,
-                text=warning_text,
-                parse_mode="HTML",
+                message_id=sent_id,
+                reply_markup=reply_markup,
             )
-            warning_id = warning.message_id
         except TelegramAPIError as exc:
-            logger.warning("تعذّر إرسال رسالة تنبيه الحذف: %s", exc)
+            logger.warning("تعذّر إرفاق أزرار التنقل بالفيديو: %s", exc)
 
-    # --- الحذف التلقائي: الفيديو + رسالة التنبيه بعد المدة ---
+    # --- الحذف التلقائي: رسالة الفيديو بعد المدة ---
     # (يحذف الملف من محادثة المستخدم بعد دقيقة افتراضياً، فتبقى القناة
     #  محمية من الحظر ويبقى المستخدم حراً في التحويل قبل انتهاء المهلة)
-    to_delete = [mid for mid in (sent_id, warning_id) if mid]
-    if to_delete and delete_after > 0:
+    if sent_id and delete_after > 0:
         _spawn_background(
             delete_messages_later(
                 bot=bot,
                 chat_id=user_id,
-                message_ids=to_delete,
+                message_ids=[sent_id],
                 delay=delete_after,
             )
-        )
-        logger.info(
-            "سُلّم الملف للمستخدم %s من قناة الأرشيف وسيُحذف بعد %s ثانية",
-            user_id, delete_after,
         )
 
     return True
@@ -959,29 +955,77 @@ def pick_best_episode(episodes: Sequence[dict[str, Any]]) -> dict[str, Any] | No
     )[0]
 
 
+# ---------------------------------------------------------------------------
+# كابشن الملف الموحّد (مُدمج في رسالة واحدة)
+# ---------------------------------------------------------------------------
+# ملاحظة: نصوص التنبيه هنا ثابتة داخل services.py لأن التعديل كان مقصوراً
+# على (admin_handlers.py / services.py / user_handlers.py) دون المساس بملف
+# النصوص locales.py.
+CAPTION_DELETE_WARNING_AR: str = (
+    "⏳ <i>تنبيه: سيُحذف هذا الفيديو تلقائياً بعد {duration} لحماية القناة؛ "
+    "قم بتحويله الآن إلى رسائلك المحفوظة (Saved Messages) لمشاهدته في أي وقت 🎬</i>"
+)
+CAPTION_DELETE_WARNING_EN: str = (
+    "⏳ <i>Notice: this video will be deleted automatically after {duration} to "
+    "protect the channel; please forward it to your Saved Messages now so you "
+    "can watch it anytime 🎬</i>"
+)
+
+
 def build_file_caption(
     movie: dict[str, Any],
     episode: dict[str, Any],
     lang: str,
+    *,
+    delete_after: int | None = None,
+    include_warning: bool = True,
 ) -> str:
-    """تعليق الملف المُسلَّم إلى المستخدم."""
+    """
+    كابشن الملف المُسلَّم إلى المستخدم — رسالة واحدة أنيقة تحت الفيديو.
+
+    form المسلسلات:
+        📺 <b>{title}</b>
+        📂 الموسم {season} | 🎬 الحلقة {episode}
+        🎞️ الجودة: {quality}
+
+        ⏳ <i>تنبيه الحذف…</i>
+
+    والأفلام بنفس الشكل بلا سطر الموسم والحلقة.
+
+    include_warning يضيف فقرة تنبيه الحذف داخل الكابشن نفسه (بلا رسالة
+    منفصلة) — وهي نفس المعلومة التي كانت تُرسل في رسالة مستقلة.
+    """
     # تُهرَّب رموز HTML حتى لا يفشل نسخ الرسالة (copy_message) بسبب عنوان غريب
     title = escape_html(primary_title(movie))
     quality = escape_html(episode.get("quality") or "720p")
+    season = int(episode.get("season") or 1)
+    number = int(episode.get("episode") or 0)
     is_series = movie.get("media_type") == "tv"
 
     if is_series:
         lines = [
             f"📺 <b>{title}</b>",
-            f"🗂 {tr('season_title', lang, season=episode.get('season') or 1)} · "
-            f"{tr('episode_button', lang, episode=episode.get('episode') or 0)}",
-            f"🎥 {quality}",
+            f"📂 الموسم {season} | 🎬 الحلقة {number}",
+            f"🎞️ الجودة: {quality}",
         ]
     else:
         lines = [
             f"🎬 <b>{title}</b>",
-            f"🎥 {quality}",
+            f"🎞️ الجودة: {quality}",
         ]
+
+    if include_warning:
+        if delete_after is None:
+            delete_after = 60
+        duration = format_delete_duration(int(delete_after), lang)
+        template = (
+            CAPTION_DELETE_WARNING_AR
+            if normalize_language(lang) == "ar"
+            else CAPTION_DELETE_WARNING_EN
+        )
+        lines.append("")
+        lines.append(template.format(duration=duration))
+
     return "\n".join(lines)
 
 
@@ -1027,7 +1071,6 @@ async def deliver_movie_file(
         episode=episode,
         user_id=user_id,
         lang=lang,
-        caption=build_file_caption(movie, episode, lang),
         db=db,
         movie=movie,
     )
