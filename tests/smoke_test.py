@@ -640,6 +640,9 @@ async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
             episode_message, db=db, settings=settings, lang="ar", state=state
         )
 
+    # الدفعة تُعالَج عبر الطابور بالترتيب ⇒ ننتظر انتهاءها
+    await admin_handlers.drain_episode_queue()
+
     episodes = await db.get_episodes(draft_id)
     check(len(episodes) == 3, "استلام ثلاث حلقات")
     check([e["episode"] for e in episodes] == [1, 2, 3], "الترقيم التلقimab стрتيب")
