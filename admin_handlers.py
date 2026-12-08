@@ -44,7 +44,12 @@ from aiogram.types import (
 from archive_parser import parse_media_name
 from archive_watcher import lookup_tmdb_media
 from bulk_import import import_rows, parse_csv
-from database import Database
+from database import (
+    WORK_TYPE_ANIME,
+    WORK_TYPE_MOVIE,
+    WORK_TYPE_SERIES,
+    Database,
+)
 from db_backup import create_snapshot
 from keyboards import (
     ADMIN_PUBLISHED_PAGE_SIZE,
@@ -52,6 +57,7 @@ from keyboards import (
     admin_archive_draft_search_keyboard,
     admin_archive_drafts_keyboard,
     admin_archive_publish_all_keyboard,
+    admin_channels_keyboard,
     admin_custom_buttons_keyboard,
     admin_delete_after_keyboard,
     admin_delete_confirm_keyboard,
@@ -61,6 +67,7 @@ from keyboards import (
     admin_movie_actions_keyboard,
     admin_movies_picker_keyboard,
     admin_preview_full_keyboard,
+    admin_publish_target_keyboard,
     admin_publish_preview_keyboard,
     admin_published_works_keyboard,
     admin_reports_keyboard,
@@ -130,6 +137,7 @@ class AdminFlow(StatesGroup):
     waiting_custom_buttons = State()  # أزرار المنشور المخصص
     waiting_import = State()        # انتظار ملف CSV للاستيراد
     waiting_force_sub = State()     # انتظار قناة اشتراك إجباري
+    waiting_publish_channel = State()  # انتظار معرّف قناة النشر (أفلام/مسلسلات/أنمي)
     waiting_archive_text = State()  # تعديل نص منشور مسودة الأرشيف
     waiting_archive_search = State()  # تغيير نتيجة TMDB لمسودة الأرشيف
     waiting_series_search = State()   # انتظار اسم المسلسل الجديد (بحث TMDB)
@@ -301,6 +309,57 @@ async def generate_code(db: Database) -> str:
     return f"{secrets.token_hex(4).upper()}"
 
 
+# ===========================================================================
+# 0.5) قنوات النشر (أفلام / مسلسلات / أنمي) ونوع العمل
+# ===========================================================================
+# معرّفات القنوات تُحفظ في جدول الإعدادات (settings) داخل قاعدة البيانات،
+# فتنتقل مع البوتات الثلاثة وتُ backup مع بقية البيانات.
+PUBLISH_CHANNEL_KEYS: dict[str, str] = {
+    "movie": "publish_channel_movie",
+    "series": "publish_channel_series",
+    "anime": "publish_channel_anime",
+}
+
+# نوع العمل المحفوظ مع كل عمل — يُختار مع زر قناة النشر.
+PUBLISH_WORK_TYPES: dict[str, str] = {
+    "movie": WORK_TYPE_MOVIE,
+    "series": WORK_TYPE_SERIES,
+    "anime": WORK_TYPE_ANIME,
+}
+
+
+async def get_publish_channels(db: Database) -> dict[str, str]:
+    """قنوات النشر الثلاث المحفوظة في قاعدة البيانات."""
+    channels: dict[str, str] = {}
+    for target, key in PUBLISH_CHANNEL_KEYS.items():
+        try:
+            raw = await db.get_setting(key)
+        except Exception as exc:  # pragma: no cover - قاعدة البيانات
+            logger.warning("تعذّرت قراءة قناة النشر %s: %s", target, exc)
+            raw = None
+        channels[target] = normalize_channel(str(raw or "")) if raw else ""
+    return channels
+
+
+async def resolve_publish_channel(
+    db: Database,
+    settings: Any,
+    target: str,
+) -> tuple[str, bool]:
+    """
+    قناة النشر المختارة بعد ضغط زرها.
+
+    تُعيد (القناة، هل هي القناة الرئيسية كبديل). فإذا لم تكن القناة
+    مضبوطة في قاعدة البيانات تُستعمل القناة الرئيسية مع تنبيه للأدمن.
+    """
+    channels = await get_publish_channels(db)
+    channel = (channels.get(target) or "").strip()
+    if channel:
+        return channel, False
+    main = str(getattr(settings, "main_channel_id", "") or "").strip()
+    return main, bool(main)
+
+
 async def send_preview(
     bot: Any,
     chat_id: int,
@@ -356,9 +415,16 @@ async def publish_movie(
     db: Database,
     movie: dict[str, Any],
     lang: str,
+    *,
+    channel: str | None = None,
+    work_type: str | None = None,
 ) -> tuple[bool, str]:
     """
-    نشر العمل في القناة الرئيسية مع أزرار المشاهدة الحمراء الثلاثة.
+    نشر العمل في القناة المطلوبة مع أزرار المشاهدة الحمراء الثلاثة.
+
+    `channel` القناة المختارة من الأدمن (معرّف رقمي أو @username)،
+    وتُستخدم القناة الرئيسية عند غيابها. و`work_type` نوع العمل
+    المحفوظ (فيلم/مسلسل/أنمي).
 
     تعيد (نجاح, رسالة الخطأ).
     """
@@ -376,12 +442,15 @@ async def publish_movie(
     servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
     keyboard = channel_post_keyboard(movie["code"], servers, lang, is_series)
     poster = movie.get("poster_path")
+    chat_id = str(channel or getattr(settings, "main_channel_id", "") or "")
+    if not chat_id:
+        return False, "لا توجد قناة نشر."
 
     try:
         if poster:
             try:
                 message = await bot.send_photo(
-                    chat_id=settings.main_channel_id,
+                    chat_id=chat_id,
                     photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
                     caption=caption,
                     parse_mode="HTML",
@@ -389,7 +458,7 @@ async def publish_movie(
                 )
             except TelegramAPIError:
                 message = await bot.send_message(
-                    chat_id=settings.main_channel_id,
+                    chat_id=chat_id,
                     text=caption,
                     parse_mode="HTML",
                     reply_markup=keyboard,
@@ -397,7 +466,7 @@ async def publish_movie(
                 )
         else:
             message = await bot.send_message(
-                chat_id=settings.main_channel_id,
+                chat_id=chat_id,
                 text=caption,
                 parse_mode="HTML",
                 reply_markup=keyboard,
@@ -410,7 +479,10 @@ async def publish_movie(
     await db.set_movie_main_message(
         movie["id"], message.chat.id, message.message_id
     )
-    await db.update_movie(movie["id"], servers=list(servers), is_published=1)
+    updates: dict[str, Any] = {"servers": list(servers), "is_published": 1}
+    if work_type:
+        updates["work_type"] = work_type
+    await db.update_movie(movie["id"], **updates)
     return True, ""
 
 
@@ -1281,6 +1353,11 @@ async def publish_series(
     lang: str,
     state: FSMContext,
     chat_id: int,
+    *,
+    channel: str | None = None,
+    work_type: str | None = None,
+    movie_id: int | None = None,
+    channel_note: str = "",
 ) -> bool:
     """
     إنهاء الرفع ونشر بطاقة المسلسل في القناة العامة.
@@ -1290,10 +1367,14 @@ async def publish_series(
 
     تُنتظر أولاً الحلقات المحفوظة في الطابور (لو أُرسلت دفعةً واحدة)
     حتى لا يُنشر المسلسل وحلقاته ناقصة.
+
+    `channel`/`work_type` coming من اختيار الأدمن لقناة النشر، و`movie_id`
+    يُمرَّر صراحةً عند النشر من شاشة اختيار القناة (بلا اعتماد على FSM).
     """
     await drain_episode_queue()
-    data = await state.get_data()
-    movie_id = data.get("series_movie_id")
+    if movie_id is None:
+        data = await state.get_data()
+        movie_id = data.get("series_movie_id")
     await state.clear()
 
     if not movie_id:
@@ -1322,7 +1403,11 @@ async def publish_series(
         )
         return False
 
-    ok, error = await publish_movie(bot, settings, db, movie, lang)
+    ok, error = await publish_movie(
+        bot, settings, db, movie, lang,
+        channel=channel,
+        work_type=work_type,
+    )
     if not ok:
         await bot.send_message(
             chat_id=chat_id,
@@ -1331,9 +1416,12 @@ async def publish_series(
         )
         return False
 
+    published_text = tr("admin_series_published", lang, title=primary_title(movie))
+    if channel_note:
+        published_text += "\n" + channel_note
     await bot.send_message(
         chat_id=chat_id,
-        text=tr("admin_series_published", lang, title=primary_title(movie)),
+        text=published_text,
         parse_mode="HTML",
         reply_markup=admin_menu_keyboard(
             lang, await db.count_archive_drafts(status="pending")
@@ -1350,18 +1438,38 @@ async def cb_admin_series_publish(
     lang: str,
     state: FSMContext,
 ) -> None:
-    """زر «✅ إنهاء ونشر المسلسل في القناة»."""
+    """زر «✅ إنهاء ونشر المسلسل» — يعرض قنوات النشر أولاً."""
     if not is_admin(callback, settings):
         await callback.answer()
         return
 
-    await publish_series(
-        bot=callback.bot,
-        db=db,
-        settings=settings,
-        lang=lang,
-        state=state,
-        chat_id=callback.message.chat.id,
+    if not settings.is_primary:
+        await callback.message.answer(
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    movie_id = data.get("series_movie_id")
+    if not movie_id:
+        await callback.answer(tr("admin_series_no_episodes", lang), show_alert=True)
+        return
+
+    movie = await db.get_movie(int(movie_id))
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    await callback.message.answer(
+        text=tr(
+            "admin_publish_choose_channel",
+            lang,
+            title=primary_title(movie),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_publish_target_keyboard(lang, "sr", int(movie_id)),
     )
     await callback.answer()
 
@@ -1881,7 +1989,7 @@ async def cb_admin_publish(
     settings: Any,
     lang: str,
 ) -> None:
-    """تأكيد النشر في القناة الرئيسية."""
+    """اختيار قناة النشر قبل نشر العمل."""
     if not is_admin(callback, settings):
         await callback.answer()
         return
@@ -1906,26 +2014,15 @@ async def cb_admin_publish(
         await callback.answer(tr("error_not_found", lang))
         return
 
-    ok, error = await publish_movie(callback.bot, settings, db, movie, lang)
-    if not ok:
-        await callback.message.answer(
-            text=tr("admin_publish_failed", lang, error=error),
-            parse_mode="HTML",
-        )
-        await callback.answer()
-        return
-
-    try:
-        await callback.message.edit_reply_markup(
-            reply_markup=admin_publish_preview_keyboard(movie_id, lang)
-        )
-    except TelegramAPIError:
-        pass
-
+    # قبل النشر: اختيار القناة (أفلام / مسلسلات / أنمي) ونوع العمل معها
     await callback.message.answer(
-        text=tr("admin_published", lang),
+        text=tr(
+            "admin_publish_choose_channel",
+            lang,
+            title=primary_title(movie),
+        ),
         parse_mode="HTML",
-        reply_markup=admin_menu_keyboard(lang),
+        reply_markup=admin_publish_target_keyboard(lang, "mv", movie_id),
     )
     await callback.answer()
 
@@ -1937,7 +2034,7 @@ async def cb_admin_publish_direct(
     settings: Any,
     lang: str,
 ) -> None:
-    """نشر مباشر من شاشة تفاصيل العمل (بدون حلقات)."""
+    """نشر مباشر من شاشة تفاصيل العمل (بدون حلقات) — مع اختيار القناة."""
     if not is_admin(callback, settings):
         await callback.answer()
         return
@@ -1959,17 +2056,197 @@ async def cb_admin_publish_direct(
         await callback.answer(tr("error_not_found", lang))
         return
 
-    ok, error = await publish_movie(callback.bot, settings, db, movie, lang)
-    if not ok:
+    await callback.message.answer(
+        text=tr(
+            "admin_publish_choose_channel",
+            lang,
+            title=primary_title(movie),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_publish_target_keyboard(lang, "mv", movie_id),
+    )
+    await callback.answer()
+
+
+# ===========================================================================
+# 4.5) اختيار قناة النشر وتنفيذ النشر (فيلم / مسلسل / أنمي)
+# ===========================================================================
+@router.callback_query(F.data.startswith("adm:pt:"))
+async def cb_admin_publish_target(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    نشر العمل في القناة التي اختارها الأدمن.
+
+    الزر يحدّد قناة النشر ونوع العمل المحفوظ مع العمل:
+        🎬 قناة الأفلام   -> فيلم
+        📺 قناة المسلسلات -> مسلسل
+        🎌 قناة الأنمي    -> أنمي
+
+   _actions_: mv (عمل) / sr (مسلسل) / ad (مسودة أرشيف) / all (نشر جماعي).
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
         await callback.message.answer(
-            text=tr("admin_publish_failed", lang, error=error), parse_mode="HTML"
-        )
-    else:
-        await callback.message.answer(
-            text=tr("admin_published", lang),
+            text=tr("admin_backup_role", lang),
             parse_mode="HTML",
-            reply_markup=admin_menu_keyboard(lang),
         )
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) < 5:
+        await callback.answer()
+        return
+    action = parts[2]
+    try:
+        action_id = int(parts[3])
+    except (TypeError, ValueError):
+        await callback.answer()
+        return
+    target = parts[4]
+    if target not in PUBLISH_CHANNEL_KEYS:
+        await callback.answer()
+        return
+
+    channel, is_fallback = await resolve_publish_channel(db, settings, target)
+    if not channel:
+        await callback.message.answer(
+            text=tr("admin_channel_missing", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    work_type = PUBLISH_WORK_TYPES[target]
+    label = tr(f"admin_publish_target_{target}", lang)
+
+    # --- النشر الجماعي: طلب التأكيد ثم نشر الكل في القناة المختارة ---
+    if action == "all":
+        drafts = await db.list_archive_drafts(status="pending", limit=50)
+        if not drafts:
+            await callback.message.answer(
+                text=tr("admin_archive_drafts_empty", lang),
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
+        ready = [draft for draft in drafts if _draft_is_publishable(draft)]
+        skipped = len(drafts) - len(ready)
+        confirm_text = tr("admin_archive_publish_all_confirm", lang, count=len(ready))
+        if skipped:
+            confirm_text += "\n" + tr(
+                "admin_archive_publish_all_confirm_skipped", lang, count=skipped
+            )
+        confirm_text += "\n" + tr(
+            "admin_published_to", lang, title=label, channel=channel
+        )
+        await callback.message.answer(
+            text=confirm_text,
+            parse_mode="HTML",
+            reply_markup=admin_archive_publish_all_keyboard(lang, target),
+        )
+        await callback.answer()
+        return
+
+    # --- نشر عمل واحد ---
+    title = ""
+    if action == "mv":
+        movie = await db.get_movie(action_id)
+        if movie is None:
+            await callback.answer(tr("error_not_found", lang), show_alert=True)
+            return
+        ok, error = await publish_movie(
+            callback.bot, settings, db, movie, lang,
+            channel=channel,
+            work_type=work_type,
+        )
+        if not ok:
+            await callback.message.answer(
+                text=tr("admin_publish_failed", lang, error=error),
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
+        title = primary_title(movie)
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=admin_publish_preview_keyboard(action_id, lang)
+            )
+        except TelegramAPIError:
+            pass
+
+    elif action == "sr":
+        movie = await db.get_movie(action_id)
+        if movie is None:
+            await callback.answer(tr("error_not_found", lang), show_alert=True)
+            return
+        title = primary_title(movie)
+        note = tr("admin_published_to", lang, title=title, channel=channel)
+        if is_fallback:
+            note += "\n\n" + tr("admin_publish_channel_fallback", lang, label=label)
+        ok = await publish_series(
+            bot=callback.bot,
+            db=db,
+            settings=settings,
+            lang=lang,
+            state=state,
+            chat_id=callback.message.chat.id,
+            channel=channel,
+            work_type=work_type,
+            movie_id=action_id,
+            channel_note=note,
+        )
+        if not ok:
+            await callback.answer()
+            return
+        await callback.answer()
+        return
+
+    elif action == "ad":
+        draft = await db.get_archive_draft(action_id)
+        if draft is None:
+            await callback.answer(tr("error_not_found", lang), show_alert=True)
+            return
+        ok, error = await publish_archive_draft(
+            callback.bot, settings, db, draft, lang,
+            channel=channel,
+            work_type=work_type,
+        )
+        if not ok:
+            await callback.message.answer(
+                text=tr("admin_publish_failed", lang, error=error),
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
+        title = draft.get("title_ar") or draft.get("title") or ""
+
+    else:
+        await callback.answer()
+        return
+
+    # رسالة النجاح مع اسم القناة ونوع العمل
+    text = tr("admin_published_to", lang, title=title, channel=channel)
+    if is_fallback:
+        text += "\n\n" + tr("admin_publish_channel_fallback", lang, label=label)
+    reply_markup = admin_menu_keyboard(lang)
+    if action == "ad":
+        reply_markup = admin_archive_drafts_keyboard(
+            await db.list_archive_drafts(status="pending", limit=50), lang
+        )
+    await callback.message.answer(
+        text=text,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+    )
     await callback.answer()
 
 
@@ -2323,6 +2600,8 @@ async def _settings_body(
     if protection is None:
         protection = await is_protection_enabled(db, settings)
     delete_after = await get_delete_after(db, settings)
+    channels = await get_publish_channels(db)
+    channels_count = sum(1 for value in channels.values() if value)
 
     lines = "\n".join(
         [
@@ -2334,6 +2613,7 @@ async def _settings_body(
                state=tr("admin_state_on" if protection else "admin_state_off", lang)),
             tr("admin_delete_after_state", lang,
                duration=format_delete_duration(delete_after, lang)),
+            tr("admin_settings_line_channels", lang, count=channels_count),
         ]
     )
     return lines, delete_after
@@ -2362,6 +2642,142 @@ async def cb_admin_settings(
         ),
     )
     await callback.answer()
+
+
+# ---------------------------------------------------------------------------
+# 7.0) قنوات النشر: الأفلام / المسلسلات / الأنمي (محفوظة في قاعدة البيانات)
+# ---------------------------------------------------------------------------
+@router.callback_query(F.data == "adm:channels")
+async def cb_admin_channels(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """لوحة قنوات النشر الثلاث مع قيمها المحفوظة."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    channels = await get_publish_channels(db)
+    lines = "\n".join(
+        tr(
+            "admin_channel_line",
+            lang,
+            label=tr(f"admin_publish_target_{target}", lang),
+            value=channels.get(target) or tr("admin_channel_not_set", lang),
+        )
+        for target in ("movie", "series", "anime")
+    )
+
+    await callback.message.answer(
+        text=tr(
+            "admin_channels_title",
+            lang,
+            lines=lines,
+            note=tr("admin_channels_note", lang),
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_channels_keyboard(lang, channels),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ch:"))
+async def cb_admin_set_channel(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب معرّف قناة النشر (أفلام / مسلسلات / أنمي)."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    target = (callback.data or "").split(":")[-1]
+    if target not in PUBLISH_CHANNEL_KEYS:
+        await callback.answer()
+        return
+
+    await state.set_state(AdminFlow.waiting_publish_channel)
+    await state.update_data(publish_channel_target=target)
+    await callback.message.answer(
+        text=tr(
+            "admin_channel_prompt",
+            lang,
+            label=tr(f"admin_publish_target_{target}", lang),
+        ),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [[styled_button(tr("btn_cancel", lang), callback_data="adm:channels")]]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_publish_channel)
+async def on_admin_publish_channel_input(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+    bot: Any,
+) -> None:
+    """حفظ معرّف قناة النشر بعد التحقق الفعلي من القناة."""
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    target = str(data.get("publish_channel_target") or "")
+    if target not in PUBLISH_CHANNEL_KEYS:
+        await state.clear()
+        return
+
+    raw = (message.text or "").strip()
+    if raw.lower() in {"إلغاء", "الغاء", "cancel", "/cancel"}:
+        await state.clear()
+        await message.answer(tr("btn_cancel", lang))
+        return
+
+    channel = normalize_channel(raw)
+    if not channel:
+        await message.answer(tr("admin_channel_invalid", lang))
+        return
+
+    # التحقق الفعلي: القناة موجودة (والتحقق من إدارة البوت لها أدناه)
+    try:
+        await bot.get_chat(channel)
+    except Exception:
+        await message.answer(tr("admin_channel_invalid", lang))
+        return
+
+    # تحذير غير قاطع: البوت ليس مشرفاً في القناة
+    warning = ""
+    try:
+        me = await bot.me()
+        member = await bot.get_chat_member(channel, me.id)
+        if str(getattr(member, "status", "")) not in {"administrator", "creator"}:
+            warning = "\n\n" + tr("admin_channel_not_admin", lang)
+    except Exception:
+        pass
+
+    await db.set_setting(PUBLISH_CHANNEL_KEYS[target], channel)
+    await state.clear()
+
+    channels = await get_publish_channels(db)
+    await message.answer(
+        text=tr(
+            "admin_channel_saved",
+            lang,
+            label=tr(f"admin_publish_target_{target}", lang),
+            channel=channel,
+        ) + warning,
+        parse_mode="HTML",
+        reply_markup=admin_channels_keyboard(lang, channels),
+    )
 
 
 @router.callback_query(F.data == "adm:tgl_protection")
@@ -2822,6 +3238,9 @@ async def publish_archive_draft(
     db: Database,
     draft: dict[str, Any],
     lang: str,
+    *,
+    channel: str | None = None,
+    work_type: str | None = None,
 ) -> tuple[bool, str]:
     """
     نشر مسودة الأرشيف في القناة الرئيسية.
@@ -2882,7 +3301,11 @@ async def publish_archive_draft(
     if movie is None:
         return False, "تعذّر إنشاء سجل العمل."
 
-    ok, error = await publish_movie(bot, settings, db, movie, lang)
+    ok, error = await publish_movie(
+        bot, settings, db, movie, lang,
+        channel=channel,
+        work_type=work_type,
+    )
     if ok:
         await db.update_archive_draft(
             int(draft["id"]), status="published", movie_id=movie_id
@@ -3057,7 +3480,7 @@ async def cb_admin_archive_draft_publish(
     settings: Any,
     lang: str,
 ) -> None:
-    """تأكيد نشر مسودة الأرشيف في القناة الرئيسية."""
+    """اختيار قناة النشر قبل نشر مسودة الأرشيف."""
     if not is_admin(callback, settings):
         await callback.answer()
         return
@@ -3076,22 +3499,16 @@ async def cb_admin_archive_draft_publish(
         await callback.answer(tr("error_not_found", lang))
         return
 
-    ok, error = await publish_archive_draft(
-        callback.message.bot, settings, db, draft, lang
+    title = draft.get("title_ar") or draft.get("title") or ""
+    await callback.message.answer(
+        text=tr(
+            "admin_publish_choose_channel",
+            lang,
+            title=title,
+        ),
+        parse_mode="HTML",
+        reply_markup=admin_publish_target_keyboard(lang, "ad", int(draft_id)),
     )
-    if ok:
-        await callback.message.answer(
-            text=tr("admin_archive_draft_published", lang),
-            parse_mode="HTML",
-            reply_markup=admin_archive_drafts_keyboard(
-                await db.list_archive_drafts(status="pending", limit=50), lang
-            ),
-        )
-    else:
-        await callback.message.answer(
-            text=f"⚠️ {error or 'unknown error'}",
-            parse_mode="HTML",
-        )
     await callback.answer()
 
 
@@ -3350,23 +3767,17 @@ async def cb_admin_archive_publish_all(
         return
 
     ready = [draft for draft in drafts if _draft_is_publishable(draft)]
-    skipped = len(drafts) - len(ready)
 
-    confirm_text = tr("admin_archive_publish_all_confirm", lang, count=len(ready))
-    if skipped:
-        confirm_text += "\n" + tr(
-            "admin_archive_publish_all_confirm_skipped", lang, count=skipped
-        )
-
+    # قبل النشر الجماعي: اختيار القناة (ونوع العمل معها)
     await callback.message.answer(
-        text=confirm_text,
+        text=tr("admin_publish_choose_channel_all", lang, count=len(ready)),
         parse_mode="HTML",
-        reply_markup=admin_archive_publish_all_keyboard(lang),
+        reply_markup=admin_publish_target_keyboard(lang, "all", 0),
     )
     await callback.answer()
 
 
-@router.callback_query(F.data == "adm:adr:allyes")
+@router.callback_query(F.data.startswith("adm:adr:allyes"))
 async def cb_admin_archive_publish_all_confirm(
     callback: CallbackQuery,
     db: Database,
@@ -3374,7 +3785,7 @@ async def cb_admin_archive_publish_all_confirm(
     lang: str,
 ) -> None:
     """
-    نشر كل المسودات الجاهزة تباعاً.
+    نشر كل المسودات الجاهزة تباعاً في القناة المختارة.
 
     يُفصل 3 ثوانٍ بين كل منشور لتفادي حدود تيلجرام (FloodWait).
     """
@@ -3389,6 +3800,21 @@ async def cb_admin_archive_publish_all_confirm(
         )
         await callback.answer()
         return
+
+    # القناة المختارة (afilm/movies/series/anime) في نهاية callback_data
+    parts = (callback.data or "").split(":")
+    target = parts[4] if len(parts) > 4 else "movie"
+    if target not in PUBLISH_CHANNEL_KEYS:
+        target = "movie"
+    channel, is_fallback = await resolve_publish_channel(db, settings, target)
+    if not channel:
+        await callback.message.answer(
+            text=tr("admin_channel_missing", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+    work_type = PUBLISH_WORK_TYPES[target]
 
     drafts = await db.list_archive_drafts(status="pending", limit=50)
     if not drafts:
@@ -3421,7 +3847,9 @@ async def cb_admin_archive_publish_all_confirm(
     failed = 0
     for index, draft in enumerate(ready):
         ok, _ = await publish_archive_draft(
-            callback.message.bot, settings, db, draft, lang
+            callback.message.bot, settings, db, draft, lang,
+            channel=channel,
+            work_type=work_type,
         )
         if ok:
             published += 1
@@ -3443,6 +3871,16 @@ async def cb_admin_archive_publish_all_confirm(
         )
     except Exception as exc:  # pragma: no cover - تحديث الرسالة اختياري
         logger.warning("تعذّر تحديث رسالة حالة النشر: %s", exc)
+
+    if is_fallback:
+        await callback.message.answer(
+            text=tr(
+                "admin_publish_channel_fallback",
+                lang,
+                label=tr(f"admin_publish_target_{target}", lang),
+            ),
+            parse_mode="HTML",
+        )
 
     await callback.answer()
 
