@@ -692,7 +692,13 @@ class Database:
         return int(row["watch_count"]) if row else 0
 
     async def set_last_watched(self, user_id: int, movie_id: int, episode_id: int | None) -> None:
-        """حفظ آخر حلقة شاهدها المستخدم (خاصية «أكمل المشاهدة»)."""
+        """
+        حفظ آخر حلقة شاهدها المستخدم (خاصية «متابعة المشاهدة»).
+
+        يُنشأ سجل المستخدم إن لم يكن موجوداً، فلا تضيع آخر مشاهدة
+        لمستخدم لم يضغط /start بعد. لا تُحذف أي بيانات.
+        """
+        await self.ensure_user(user_id)
         await self._execute(
             "UPDATE users SET last_movie_id = ?, last_episode_id = ?, updated_at = ? WHERE user_id = ?",
             (movie_id, episode_id, to_iso(utcnow()), user_id),
