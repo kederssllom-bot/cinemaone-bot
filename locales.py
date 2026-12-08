@@ -10,7 +10,7 @@ locales.py — طبقة النصوص والترجمة (Localization Layer)
 طريقة الاستخدام:
 
     from locales import tr
-    tr("btn_random", lang)          # -> "🎲 ماذا أشاهد اليوم؟"
+    tr("btn_random", lang)          # -> "🎲 اقترح لي عملاً"
     tr("points_balance", lang, points=12)
 """
 
@@ -37,16 +37,19 @@ CHANNEL_NAME_EN: str = "Cinema One | Films & Series 🎬"
 # ---------------------------------------------------------------------------
 # كل زر: الإجراء -> (النص بالعربية، النص بالإنجليزية)
 REPLY_BUTTONS: dict[str, tuple[str, str]] = {
-    "catalog": ("🎬 تصفح الأفلام", "🎬 Browse movies"),
-    "series": ("📺 المسلسلات", "📺 TV series"),
-    "search": ("🔍 البحث", "🔍 Search"),
-    "random": ("🎲 عشوائي", "🎲 Random"),
-    "continue": ("⏯️ متابعة المشاهدة", "⏯️ Continue watching"),
+    # أزرار القائمة الرئيسية (تسعة أزرار فقط — بلا تصفح لكل الأفلام
+    # أو المسلسلات، فحُذفت نهائياً).
+    "search": ("🔍 بحث", "🔍 Search"),
+    "latest": ("🆕 أحدث الإضافات", "🆕 Latest additions"),
+    "top": ("🔥 الأعلى تقييماً", "🔥 Top rated"),
+    "random": ("🎲 اقترح لي عملاً", "🎲 Suggest me a title"),
     "my_list": ("⭐ قائمتي", "⭐ My list"),
+    "continue": ("⏯ متابعة المشاهدة", "⏯ Continue watching"),
     "request": ("📝 اطلب عملاً", "📝 Request a title"),
-    "invite": ("👥 ادعُ أصدقاءك", "👥 Invite friends"),
     "profile": ("👤 حسابي", "👤 My account"),
-    "home": ("🏠 الرئيسية", "🏠 Home"),
+    "home": ("🏠 القائمة الرئيسية", "🏠 Main menu"),
+    # إجراءات إضافية (تصل عبر صفحة «👤 حسابي» وبلا زر في القائمة الرئيسية)
+    "invite": ("👥 ادعُ أصدقاءك", "👥 Invite friends"),
     "help": ("❓ المساعدة", "❓ Help"),
     "lang": ("🌐 اللغة", "🌐 Language"),
     # أزرار الرجوع الذكية (الكيبورد السفلي الديناميكي أثناء تصفّح المسلسل)
@@ -180,32 +183,48 @@ TEXT: dict[str, dict[str, str]] = {
         "en": "👋 Welcome back to {channel}.",
     },
     "btn_random": {
-        "ar": "🎲 ماذا أشاهد اليوم؟",
-        "en": "🎲 What should I watch today?",
+        "ar": "🎲 اقترح لي عملاً",
+        "en": "🎲 Suggest me a title",
     },
     "btn_continue": {
-        "ar": "▶️ أكمل المشاهدة",
-        "en": "▶️ Continue watching",
+        "ar": "⏯ متابعة المشاهدة",
+        "en": "⏯ Continue watching",
     },
     "btn_catalog": {
         "ar": "🎬 تصفح الأعمال",
         "en": "🎬 Browse catalog",
     },
     "btn_search": {
-        "ar": "🔍 بحث فوري",
-        "en": "🔍 Instant search",
+        "ar": "🔍 بحث",
+        "en": "🔍 Search",
+    },
+    "btn_latest": {
+        "ar": "🆕 أحدث الإضافات",
+        "en": "🆕 Latest additions",
+    },
+    "btn_top": {
+        "ar": "🔥 الأعلى تقييماً",
+        "en": "🔥 Top rated",
     },
     "btn_my_list": {
-        "ar": "🔖 قائمتي",
-        "en": "🔖 My list",
+        "ar": "⭐ قائمتي",
+        "en": "⭐ My list",
     },
     "btn_request": {
-        "ar": "📩 اطلب فيلم أو مسلسل",
-        "en": "📩 Request a movie or series",
+        "ar": "📝 اطلب عملاً",
+        "en": "📝 Request a title",
     },
     "btn_profile": {
         "ar": "👤 حسابي",
         "en": "👤 My account",
+    },
+    "btn_main_menu": {
+        "ar": "🏠 القائمة الرئيسية",
+        "en": "🏠 Main menu",
+    },
+    "btn_work_info": {
+        "ar": "ℹ️ معلومات العمل",
+        "en": "ℹ️ Work info",
     },
     "btn_share": {
         "ar": "📤 ادعُ أصدقاءك",
@@ -373,8 +392,8 @@ TEXT: dict[str, dict[str, str]] = {
     "btn_episodes": {"ar": "🎞 الحلقات", "en": "🎞 Episodes"},
     "btn_qualities": {"ar": "🎥 الجودات", "en": "🎥 Qualities"},
     "btn_rate": {"ar": "⭐ تقييم العمل", "en": "⭐ Rate this title"},
-    "btn_add_list": {"ar": "🔖 أضف لقائمتي", "en": "🔖 Add to my list"},
-    "btn_remove_list": {"ar": "✅ في قائمتك", "en": "✅ In your list"},
+    "btn_add_list": {"ar": "⭐ إضافة لقائمتي", "en": "⭐ Add to my list"},
+    "btn_remove_list": {"ar": "➖ إزالة من قائمتي", "en": "➖ Remove from my list"},
     "btn_report": {"ar": "⚠️ أبلغ عن عطل", "en": "⚠️ Report an issue"},
     "btn_play": {"ar": "▶️ مشاهدة", "en": "▶️ Watch"},
     "btn_ask_ai": {"ar": "🤖 اسأل المساعد", "en": "🤖 Ask the assistant"},
@@ -396,6 +415,14 @@ TEXT: dict[str, dict[str, str]] = {
     "catalog_header": {
         "ar": "🎬 <b>الأعمال المنشورة ({count})</b>\nاختر عملاً لعرض تفاصيله.",
         "en": "🎬 <b>Published titles ({count})</b>\nChoose a title to see details.",
+    },
+    "latest_header": {
+        "ar": "🆕 <b>أحدث الإضافات</b>\nآخر {count} أعمال أُضيفت للمكتبة.",
+        "en": "🆕 <b>Latest additions</b>\nThe last {count} titles added to the library.",
+    },
+    "top_header": {
+        "ar": "🔥 <b>الأعلى تقييماً</b>\nأفضل {count} أعمال حسب تقييم الجمهور.",
+        "en": "🔥 <b>Top rated</b>\nThe best {count} titles by audience rating.",
     },
 
     # =======================================================================
@@ -1598,6 +1625,18 @@ TEXT: dict[str, dict[str, str]] = {
     "series_seasons_empty": {
         "ar": "لا توجد مواسم متاحة لهذا المسلسل حتى الآن.",
         "en": "No seasons are available for this series yet.",
+    },
+    "series_episodes_header": {
+        "ar": "🗂 <b>«{title}» — الموسم {season}</b>\nاختر الحلقة لبدء المشاهدة.",
+        "en": "🗂 <b>“{title}” — Season {season}</b>\nChoose an episode to start watching.",
+    },
+    "series_info_header": {
+        "ar": "ℹ️ <b>معلومات العمل</b>",
+        "en": "ℹ️ <b>Work information</b>",
+    },
+    "admin_primary_only": {
+        "ar": "🔒 لوحة الأدمن متاحة على البوت الرسمي فقط.",
+        "en": "🔒 The admin panel is available on the primary bot only.",
     },
     "series_episode_now": {
         "ar": "🗂 {season} · ▶️ الحلقة {episode}",
