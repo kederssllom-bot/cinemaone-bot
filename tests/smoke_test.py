@@ -660,7 +660,7 @@ async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     check(len(bot.deletions) >= 3, "حذف الحلقات من محادثة الأدمن")
     check(bot.photos and bot.photos[-1].get("reply_markup") is not None, "المعاينة بأزرار")
 
-    # النشر
+    # النشر: أولاً اختيار قناة النشر (أفلام / مسلسلات / أنمي)
     publish_before = len(bot.messages)
     callback = FakeCallbackQuery(
         f"adm:publish:{draft_id}", FakeMessage(chat_id=111, user_id=111), user_id=111
@@ -669,10 +669,38 @@ async def test_admin_flow(db: Database, bot: FakeBot, tmdb: FakeTMDB) -> None:
     await admin_handlers.cb_admin_publish(
         callback, db=db, settings=settings, lang="ar"
     )
+    picker = bot.messages[-1].get("reply_markup") if bot.messages else None
+    picker_rows = picker.inline_keyboard if picker else []
+    picker_labels = [b.text for row in picker_rows for b in row]
+    picker_data = [b.callback_data for row in picker_rows for b in row]
+    check(
+        any("قناة الأفلام" in label for label in picker_labels)
+        and any("قناة المسلسلات" in label for label in picker_labels)
+        and any("قناة الأنمي" in label for label in picker_labels),
+        "أزرار اختيار قناة النشر (أفلام/مسلسلات/أنمي) قبل النشر",
+    )
+    check(
+        any(str(data or "").startswith("adm:pt:") for data in picker_data),
+        "أزرار اختيار القناة تحمل عملية النشر",
+    )
+    check(
+        not (await db.get_movie(draft_id))["is_published"],
+        "لا يُنشر العمل قبل اختيار القناة",
+    )
+
+    # اختيار قناة المسلسلات ثم النشر
+    target_callback = FakeCallbackQuery(
+        f"adm:pt:mv:{draft_id}:series", FakeMessage(chat_id=111, user_id=111), user_id=111
+    )
+    target_callback.bot = bot
+    await admin_handlers.cb_admin_publish_target(
+        target_callback, db=db, settings=settings, lang="ar", state=state
+    )
     published = await db.get_movie(draft_id)
     check(published["is_published"] == 1, "حالة المنشور بعد النشر")
     check(published["main_message_id"] is not None, "حفظ معرّف منشور القناة")
     check(len(published["servers"]) == 3, "حفظ أزرار المشاهدة الثلاثة")
+    check(published["work_type"] == "series", "حفظ نوع العمل (مسلسل) مع النشر")
 
     # إضافة حلقة جديدة -> تحديث المنشور الأصلي
     edits_before = len(bot.edits)
