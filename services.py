@@ -459,6 +459,7 @@ async def send_movie_card(
     *,
     views: int | None = None,
     episodes_count: int | None = None,
+    seasons_count: int | None = None,
     rating_summary: dict[str, int] | None = None,
 ) -> Message:
     """
@@ -466,6 +467,8 @@ async def send_movie_card(
 
     يرسل الصورة مع النص كتعليق، وإن تعذّر إرسال الصورة (حجم أو نوع غير
     مدعوم) يُرسل النص وحده — فلا يفشل العرض أبداً.
+
+    seasons_count هو عدد المواسم المتاحة فعلاً (يظهر في بطاقة المسلسل).
     """
     await ensure_arabic_overview(movie)
     caption = build_movie_caption(
@@ -473,6 +476,7 @@ async def send_movie_card(
         lang,
         views=views,
         episodes_count=episodes_count,
+        seasons_count=seasons_count,
         rating_summary=rating_summary,
     )
     poster = build_poster_url(movie, "w500")
