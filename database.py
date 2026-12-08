@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     movie_id          INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
     season            INTEGER NOT NULL DEFAULT 1,
     episode           INTEGER NOT NULL DEFAULT 0,
+    episode_number    INTEGER NOT NULL DEFAULT 0,
     title             TEXT,
     quality           TEXT    NOT NULL DEFAULT '720p',
     file_id           TEXT,
@@ -275,7 +276,45 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
         "pending_movie_id": "BIGINT",
         "pending_episode_id": "BIGINT",
     },
+    # عمود رقم الحلقة الحقيقي — يُضاف بلا حذف أي بيانات قائمة.
+    "episodes": {"episode_number": "INTEGER NOT NULL DEFAULT 0"},
 }
+
+
+# ---------------------------------------------------------------------------
+# رقم الحلقة الحقيقي
+# ---------------------------------------------------------------------------
+# العمود `episode` هو العمود التاريخي، و`episode_number` هو العمود الرسمي
+# الجديد. العمودان متطابقان دائماً (يكتبهما add_episode معاً)، لكن القراءة
+# تفضّل `episode_number` وترجع إلى `episode` للصفوف القديمة التي لم تُرقَّم
+# بعد — فلا تظهر أبداً أرقام ثابتة مثل «الحلقة 1» لكل الحلقات.
+EPISODE_NUMBER_SQL = "COALESCE(NULLIF(episode_number, 0), episode)"
+
+
+def episode_number_of(episode: Any) -> int:
+    """
+    رقم الحلقة الحقيقي من صف حلقة (dict أو Row).
+
+    يقرأ `episode_number` أولاً، ثم `episode` القديمة. يعيد 0 إذا لم يكن
+    هناك رقم محفوظ — وصفر لا يُعرض أبداً كرقم حلقة.
+    """
+    if episode is None:
+        return 0
+    getter = episode.get if hasattr(episode, "get") else lambda key: None
+    for key in ("episode_number", "episode"):
+        try:
+            value = getter(key)
+        except TypeError:  # pragma: no cover - صف غير متوقع
+            value = None
+        if value is None:
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return 0
 
 
 class Database:
@@ -336,6 +375,43 @@ class Database:
         """إنشاء الجداول والفهارس إن لم تكن موجودة، ثم ترقية الأعمدة الناقصة."""
         await self._conn.executescript(SCHEMA)
         await self._migrate()
+        await self._sync_episode_numbers()
+        await self._ensure_episode_number_index()
+
+    async def _ensure_episode_number_index(self) -> None:
+        """
+        فهرس رقم الحلقة الرسمي — يُنشأ بعد الترقية فقط.
+
+        (لو أُنشئ ضمن SCHEMA لفشل على قواعد البيانات القديمة التي لا
+        تملك العمود بعد، لأن executescript يسبق الترقية.)
+        """
+        async with self._lock:
+            await self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_episodes_number
+                    ON episodes(movie_id, season, episode_number)
+                """
+            )
+            await self._conn.commit()
+
+    async def _sync_episode_numbers(self) -> None:
+        """
+        مزامنة عمود `episode_number` مع العمود التاريخي `episode`.
+
+        تُنفَّذ بعد كل ترقية: تنسخ أرقام الحلقات المحفوظة إلى العمود الجديد
+        فقط حين يكون فارغاً — بلا حذف أو تعديل لأي رقم قائم، فتبقى البيانات
+        القديمة كما هي تماماً وتقرأ الطبقات العليا الرقم الصحيح مباشرةً.
+        """
+        async with self._lock:
+            await self._conn.execute(
+                """
+                UPDATE episodes
+                   SET episode_number = episode
+                 WHERE COALESCE(episode_number, 0) = 0
+                   AND COALESCE(episode, 0) > 0
+                """
+            )
+            await self._conn.commit()
 
     async def _migrate(self) -> None:
         """
@@ -590,7 +666,8 @@ class Database:
             """
             SELECT u.last_movie_id, u.last_episode_id,
                    m.title_ar, m.title_en, m.code, m.poster_path, m.media_type,
-                   e.season, e.episode, e.quality, e.title AS episode_title
+                   e.season, e.episode, e.episode_number, e.quality,
+                   e.title AS episode_title
               FROM users u
               LEFT JOIN movies   m ON m.id = u.last_movie_id
               LEFT JOIN episodes e ON e.id = u.last_episode_id
@@ -886,6 +963,7 @@ class Database:
         *,
         season: int = 1,
         episode: int = 0,
+        episode_number: int | None = None,
         title: str | None = None,
         quality: str = "720p",
         file_id: str | None = None,
@@ -895,16 +973,23 @@ class Database:
         size_mb: float = 0.0,
         duration: int | None = None,
     ) -> int:
-        """إضافة حلقة جديدة وإرجاع معرّفها."""
+        """
+        إضافة حلقة جديدة وإرجاع معرّفها.
+
+        رقم الحلقة يُكتب في العمودين `episode_number` (العمود الرسمي الجديد)
+        و`episode` (العمود التاريخي) معاً — فلا تختلف القيمتان أبداً،
+        وتبقى الاستعلامات القديمة على `episode` صحيحة.
+        """
+        number = int(episode_number) if episode_number is not None else int(episode)
         episode_id = await self._insert(
             """
-            INSERT INTO episodes (movie_id, season, episode, title, quality, file_id,
-                                  file_unique_id, archive_chat_id, archive_message_id,
+            INSERT INTO episodes (movie_id, season, episode, episode_number, title, quality,
+                                  file_id, file_unique_id, archive_chat_id, archive_message_id,
                                   size_mb, duration, views, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
-                movie_id, int(season), int(episode), title, quality, file_id,
+                movie_id, int(season), number, number, title, quality, file_id,
                 file_unique_id, archive_chat_id, archive_message_id,
                 float(size_mb), duration, to_iso(utcnow()),
             ),
@@ -915,10 +1000,10 @@ class Database:
 
     async def get_episodes(self, movie_id: int) -> list[dict[str, Any]]:
         return await self._fetch_all(
-            """
+            f"""
             SELECT * FROM episodes
              WHERE movie_id = ?
-             ORDER BY season ASC, episode ASC, id ASC
+             ORDER BY season ASC, {EPISODE_NUMBER_SQL} ASC, id ASC
             """,
             (movie_id,),
         )
@@ -930,7 +1015,11 @@ class Database:
         self, movie_id: int, season: int, episode: int
     ) -> dict[str, Any] | None:
         return await self._fetch_one(
-            "SELECT * FROM episodes WHERE movie_id = ? AND season = ? AND episode = ? ORDER BY id LIMIT 1",
+            f"""
+            SELECT * FROM episodes
+             WHERE movie_id = ? AND season = ? AND {EPISODE_NUMBER_SQL} = ?
+             ORDER BY id LIMIT 1
+            """,
             (movie_id, int(season), int(episode)),
         )
 
@@ -943,9 +1032,9 @@ class Database:
         تُستخدم لعرض قائمة الجودات للمستخدم قبل التشغيل.
         """
         return await self._fetch_all(
-            """
+            f"""
             SELECT * FROM episodes
-             WHERE movie_id = ? AND season = ? AND episode = ?
+             WHERE movie_id = ? AND season = ? AND {EPISODE_NUMBER_SQL} = ?
              ORDER BY id ASC
             """,
             (movie_id, int(season), int(episode)),
@@ -953,21 +1042,38 @@ class Database:
 
     async def get_last_episode(self, movie_id: int) -> dict[str, Any] | None:
         return await self._fetch_one(
-            """
+            f"""
             SELECT * FROM episodes WHERE movie_id = ?
-             ORDER BY season DESC, episode DESC, id DESC LIMIT 1
+             ORDER BY season DESC, {EPISODE_NUMBER_SQL} DESC, id DESC LIMIT 1
             """,
             (movie_id,),
         )
 
-    async def next_episode_number(self, movie_id: int, season: int = 1) -> int:
-        """ترقيم تلقائي: أكبر رقم حلقة موجود في الموسم + واحد."""
+    async def last_episode_number(self, movie_id: int, season: int) -> int:
+        """
+        رقم آخر حلقة محفوظة في الموسم المعيّن (0 إن لم توجد حلقات).
+
+        هذا هو المصدر الوحيد لترقيم الحلقات التلقائي: الرقم التالي =
+        آخر حلقة محفوظة في نفس الموسم + واحد — بلا أي رقم ثابت مسبق.
+        """
         row = await self._fetch_one(
-            "SELECT MAX(episode) AS max_ep FROM episodes WHERE movie_id = ? AND season = ?",
+            f"""
+            SELECT MAX({EPISODE_NUMBER_SQL}) AS max_ep
+              FROM episodes WHERE movie_id = ? AND season = ?
+            """,
             (movie_id, int(season)),
         )
         current = int(row["max_ep"]) if row and row.get("max_ep") is not None else 0
-        return current + 1
+        return current if current > 0 else 0
+
+    async def next_episode_number(self, movie_id: int, season: int) -> int:
+        """
+        ترقيم تلقائي: آخر حلقة محفوظة في الموسم + واحد.
+
+        لا يوجد أي رقم ثابت هنا — الرقم يُشتق من آخر حلقة محفوظة فعلاً
+        في نفس الموسم، فترقيم الحلقات يتبع ما هو محفوظ في القاعدة.
+        """
+        return await self.last_episode_number(movie_id, season) + 1
 
     async def get_seasons(self, movie_id: int) -> list[int]:
         rows = await self._fetch_all(
