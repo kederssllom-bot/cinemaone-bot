@@ -2059,18 +2059,20 @@ async def publish_series(
     session = prep_session(data)
     if movie_id is None:
         movie_id = session["movie_id"] or data.get("series_movie_id")
-    await state.clear()
 
     if not movie_id:
+        await state.clear()
         return False
 
     movie_id = int(movie_id)
     movie = await db.get_movie(movie_id)
     if movie is None:
+        await state.clear()
         return False
 
     total = await db.count_episodes(movie_id)
     if total <= 0:
+        # لا حلقات بعد ⇒ تبقى جلسة التجهيز مفتوحة ليستقبلها البوت
         await bot.send_message(
             chat_id=chat_id,
             text=tr("admin_series_no_episodes", lang),
@@ -2078,6 +2080,8 @@ async def publish_series(
             reply_markup=admin_prep_keyboard(session["season"], lang),
         )
         return False
+
+    await state.clear()
 
     if not settings.is_primary:
         await bot.send_message(
