@@ -428,6 +428,21 @@ async def main() -> int:
                 len(series_bot.messages) == 1 and len(series_bot.edits) >= 3,
                 "معاينة واحدة تتحدّث مع كل حلقة في مسار المسلسل",
             )
+            # كلمة «تم» تفتح اختيار القناة ولا تنشر مباشرةً
+            done_message = FakeMessage(text="تم", chat_id=111, user_id=111)
+            done_message.bot = series_bot
+            await admin_handlers.on_admin_series_episode(
+                done_message, db=db, settings=settings, lang="ar", state=series_state
+            )
+            picker_data = keyboard_data(series_bot.messages[-1].get("reply_markup"))
+            check(
+                any(str(item).startswith("adm:pt:sr:") for item in picker_data),
+                "كلمة «تم» تعرض قنوات النشر (لا نشر بلا اختيار قناة)",
+            )
+            check(
+                not [p for p in series_bot.photos if int(p.get("chat_id") or 0) != 111],
+                "لا نشر قبل اختيار القناة",
+            )
             callback = make_callback(series_bot, f"adm:pt:sr:{series_id}:series")
             await admin_handlers.cb_admin_publish_target(
                 callback, db=db, settings=settings, lang="ar", state=series_state
