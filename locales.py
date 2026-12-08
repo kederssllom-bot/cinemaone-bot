@@ -1704,6 +1704,10 @@ TEXT: dict[str, dict[str, str]] = {
             "numbers are numbered automatically by send order."
         ),
     },
+    "admin_prep_current_season_line": {
+        "ar": "📂 الموسم الحالي: {season}",
+        "en": "📂 Current season: {season}",
+    },
     "admin_prep_empty": {
         "ar": "لم تُضف أي حلقة بعد.",
         "en": "No episode added yet.",
