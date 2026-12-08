@@ -1904,10 +1904,6 @@ async def _process_series_episode(job: EpisodeJob) -> None:
         archive_message_id=archive_message,
         size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
         duration=message.video.duration if message.video else None,
-        # رقم محدّد يدوياً (من نص الحلقة) ⇒ يظهر بعلامة ✏️ في المعاينة
-        manual_number=1
-        if detected_episode is not None and int(detected_episode) == int(episode_number)
-        else 0,
     )
 
     # إن كانت الرسالة مفهرسة مسبقاً فهي ليست جديدة (تُوسم «مرتبطة»)
@@ -2527,10 +2523,6 @@ async def _process_staging_episode(job: EpisodeJob) -> None:
         archive_message_id=archive_message,
         size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
         duration=message.video.duration if message.video else None,
-        # رقم محدّد يدوياً (من نص الحلقة) ⇒ يظهر بعلامة ✏️ في المعاينة
-        manual_number=1
-        if detected_episode is not None and int(detected_episode) == int(episode_number)
-        else 0,
     )
 
     # إن كان لهذه الرسالة مسودة مفهرسة مسبقاً فهي ليست جديدة:
