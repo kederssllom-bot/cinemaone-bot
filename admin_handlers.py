@@ -1361,15 +1361,15 @@ async def start_prep_session(
     )
 
 
-async def show_publish_target(
-    callback: CallbackQuery,
+async def send_publish_target(
+    bot: Any,
+    chat_id: int,
     db: Database,
-    settings: Any,
     lang: str,
     state: FSMContext,
-) -> None:
+) -> bool:
     """
-    عرض أزرار اختيار قناة النشر (نفس منطق الاختيار القائم).
+    إرسال أزرار اختيار قناة النشر (نفس منطق الاختيار القائم).
 
     لا تُنشر هنا ولا تُختار قناة هنا — الاختيار يتم بالضغط على الزر
     نفسه، تماماً كما في المسارات الأخرى.
@@ -1378,19 +1378,35 @@ async def show_publish_target(
     session = prep_session(data)
     movie_id = session["movie_id"] or data.get("series_movie_id")
     if not movie_id:
-        await callback.answer(tr("error_not_found", lang), show_alert=True)
-        return
+        return False
 
     movie = await db.get_movie(int(movie_id))
     if movie is None:
-        await callback.answer(tr("error_not_found", lang), show_alert=True)
-        return
+        return False
 
-    await callback.message.answer(
+    await bot.send_message(
+        chat_id=chat_id,
         text=tr("admin_publish_choose_channel", lang, title=primary_title(movie)),
         parse_mode="HTML",
         reply_markup=admin_publish_target_keyboard(lang, "sr", int(movie_id)),
     )
+    return True
+
+
+async def show_publish_target(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """عرض أزرار اختيار قناة النشر (نفس منطق الاختيار القائم)."""
+    ok = await send_publish_target(
+        callback.bot, callback.message.chat.id, db, lang, state
+    )
+    if not ok:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
     await callback.answer()
 
 
@@ -1812,17 +1828,21 @@ async def on_admin_series_episode(
     movie_id = int(movie_id)
     season = int(session["season"] or 1)
 
-    # كلمات إنهاء الرفع تُعادل ضغط زر النشر
+    # كلمات إنهاء الرفع تُعادل ضغط زر «✅ إنهاء ونشر» —
+    # فتعرض قنوات النشر نفسها (الاختيار يتم بالضغط على القناة).
     text = (message.text or "").strip().lower()
     if text in {"تم", "done", "finished", "تم الاستلام", "/done", "نشر"}:
-        await publish_series(
-            bot=message.bot,
-            db=db,
-            settings=settings,
-            lang=lang,
-            state=state,
-            chat_id=message.chat.id,
+        if not settings.is_primary:
+            await message.answer(
+                text=tr("admin_backup_role", lang),
+                parse_mode="HTML",
+            )
+            return
+        ok = await send_publish_target(
+            message.bot, message.chat.id, db, lang, state
         )
+        if not ok:
+            await message.answer(tr("error_not_found", lang))
         return
 
     payload = media_payload(message)
