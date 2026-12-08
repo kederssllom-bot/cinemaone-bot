@@ -174,28 +174,36 @@ def language_inline_keyboard() -> InlineKeyboardMarkup:
 # القائمة الرئيسية للمستخدم
 # ---------------------------------------------------------------------------
 def main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """القائمة الرئيسية التي تظهر بعد /start."""
+    """
+    القائمة الرئيسية التي تظهر بعد /start.
+
+    تسعة أزرار فقط: بحث، أحدث الإضافات، الأعلى تقييماً، اقتراح،
+    قائمتي، متابعة المشاهدة، اطلب عملاً، حسابي، القائمة الرئيسية.
+
+    أزرار «عرض كل الأفلام/المسلسلات» حُذفت نهائياً — والوصول إلى
+    المكتبة كاملةً يتم عبر «🆕 أحدث الإضافات» و«🔥 الأعلى تقييماً»
+    والبحث.
+    """
     return build_keyboard(
         [
             [
-                styled_button(tr("btn_random", lang), callback_data="menu:random", style=STYLE_PRIMARY),
-                styled_button(tr("btn_continue", lang), callback_data="menu:continue", style=STYLE_PRIMARY),
+                styled_button(tr("btn_search", lang), callback_data="menu:search", style=STYLE_PRIMARY),
+                styled_button(tr("btn_latest", lang), callback_data="menu:latest", style=STYLE_PRIMARY),
             ],
             [
-                styled_button(tr("btn_catalog", lang), callback_data="menu:catalog", style=STYLE_PRIMARY),
-                styled_button(tr("btn_search", lang), callback_data="menu:search", style=STYLE_PRIMARY),
+                styled_button(tr("btn_top", lang), callback_data="menu:top", style=STYLE_PRIMARY),
+                styled_button(tr("btn_random", lang), callback_data="menu:random", style=STYLE_PRIMARY),
             ],
             [
                 styled_button(tr("btn_my_list", lang), callback_data="menu:list", style=STYLE_SUCCESS),
+                styled_button(tr("btn_continue", lang), callback_data="menu:continue", style=STYLE_SUCCESS),
+            ],
+            [
                 styled_button(tr("btn_request", lang), callback_data="menu:request", style=STYLE_SUCCESS),
-            ],
-            [
                 styled_button(tr("btn_profile", lang), callback_data="menu:profile", style=STYLE_DANGER),
-                styled_button(tr("btn_share", lang), callback_data="menu:share", style=STYLE_DANGER),
             ],
             [
-                styled_button(tr("btn_help", lang), callback_data="menu:help"),
-                styled_button(tr("btn_change_lang", lang), callback_data="menu:lang"),
+                styled_button(tr("btn_main_menu", lang), callback_data="menu:home", style=STYLE_PRIMARY),
             ],
         ]
     )
@@ -404,6 +412,14 @@ def episode_nav_keyboard(
                 style=STYLE_DANGER,
             )
         )
+    # زر «ℹ️ معلومات العمل» بجانب أزرار التنقل — يفتح بطاقة المسلسل
+    row.append(
+        styled_button(
+            tr("btn_work_info", lang),
+            callback_data=f"mv:{movie_id}:info",
+            style=STYLE_SUCCESS,
+        )
+    )
     if not row:
         row.append(styled_button(tr("btn_home", lang), callback_data="menu:home"))
     return build_keyboard([row])
@@ -413,8 +429,15 @@ def series_seasons_card_keyboard(
     movie_id: int,
     seasons: Sequence[int],
     lang: str,
+    *,
+    in_watchlist: bool = False,
 ) -> InlineKeyboardMarkup:
-    """بطاقة المسلسل: أزرار المواسم مضمّنة + التقييم + العودة."""
+    """
+    بطاقة المسلسل/الأنمي: أزرار المواسم + الإضافة للقائمة + الرجوع.
+
+    بطاقة المعلومات نفسها (البوستر والقصة والتقييم وعدد المواسم) تظهر
+    فوق هذه الأزرار في نص الرسالة، ومعها زر «⭐ إضافة لقائمتي».
+    """
     buttons = [
         styled_button(
             tr("season_title", lang, season=season),
@@ -427,13 +450,27 @@ def series_seasons_card_keyboard(
     rows.append(
         [
             styled_button(
+                tr("btn_remove_list" if in_watchlist else "btn_add_list", lang),
+                callback_data=f"lst:{movie_id}",
+                style=STYLE_SUCCESS if in_watchlist else STYLE_PRIMARY,
+            )
+        ]
+    )
+    rows.append(
+        [
+            styled_button(
                 tr("btn_rate", lang),
                 callback_data=f"mv:{movie_id}:rate",
                 style=STYLE_SUCCESS,
             )
         ]
     )
-    rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
+    rows.append(
+        [
+            styled_button(tr("btn_back", lang), callback_data=f"mv:{movie_id}"),
+            styled_button(tr("btn_main_menu", lang), callback_data="menu:home"),
+        ]
+    )
     return build_keyboard(rows)
 
 
@@ -496,6 +533,33 @@ def catalog_keyboard(
     if nav:
         rows.append(nav)
     rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
+    return build_keyboard(rows)
+
+
+def movies_list_keyboard(
+    movies: Sequence[dict[str, Any]],
+    lang: str,
+    *,
+    icon: str = "🎬",
+    show_rating: bool = False,
+) -> InlineKeyboardMarkup:
+    """
+    قائمة أعمال مختصرة بلا تصفّح صفحات.
+
+    تُستعمل في «🆕 أحدث الإضافات» و«🔥 الأعلى تقييماً» — كل زر يفتح
+    بطاقة العمل مباشرةً.
+    """
+    buttons: list[InlineKeyboardButton] = []
+    for movie in movies:
+        title = movie.get("title_en") or movie.get("title_ar") or ""
+        label = f"{icon} {title} ({movie.get('year') or '—'})"
+        if show_rating:
+            label += f" · ⭐ {float(movie.get('rating') or 0):.1f}"
+        buttons.append(
+            styled_button(label, callback_data=f"mv:{movie['id']}", style=STYLE_PRIMARY)
+        )
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append([styled_button(tr("btn_main_menu", lang), callback_data="menu:home")])
     return build_keyboard(rows)
 
 
@@ -1470,10 +1534,26 @@ def admin_series_results_keyboard(
 
 
 def profile_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """أزرار بطاقة الحساب."""
+    """
+    أزرار بطاقة الحساب.
+
+    منها اللغة والمساعدة ودعوة الأصدقاء — فلم تعد في القائمة الرئيسية
+    (تسعة أزرار فقط) فبقيت تصل منها.
+    """
     rows: list[list[InlineKeyboardButton]] = []
     rows.append(
-        [styled_button(tr("btn_home", lang), callback_data="menu:home", style=STYLE_PRIMARY)]
+        [
+            styled_button(tr("btn_change_lang", lang), callback_data="menu:lang", style=STYLE_PRIMARY),
+            styled_button(tr("btn_help", lang), callback_data="menu:help", style=STYLE_PRIMARY),
+        ]
+    )
+    rows.append(
+        [
+            styled_button(tr("btn_share", lang), callback_data="menu:share", style=STYLE_SUCCESS),
+        ]
+    )
+    rows.append(
+        [styled_button(tr("btn_main_menu", lang), callback_data="menu:home", style=STYLE_PRIMARY)]
     )
     return build_keyboard(rows)
 
@@ -1484,18 +1564,21 @@ def main_menu_reply_keyboard(lang: str) -> ReplyKeyboardMarkup:
 
     يبقى ظاهراً أسفل الشاشة في كل الأوقات (لا يصعد مع الرسائل)،
     فيكون في متناول يد المستخدم دائماً.
+
+    أزرار «عرض كل الأفلام/المسلسلات» حُذفت نهائياً، فبقي تسعة أزرار:
+    بحث، أحدث الإضافات، الأعلى تقييماً، اقتراح، قائمتي، متابعة
+    المشاهدة، اطلب عملاً، حسابي، القائمة الرئيسية.
     """
     def btn(action: str) -> KeyboardButton:
         return KeyboardButton(text=reply_text(action, lang))
 
     return ReplyKeyboardMarkup(
         keyboard=[
-            [btn("catalog"), btn("series")],
-            [btn("search"), btn("random")],
-            [btn("continue"), btn("my_list")],
-            [btn("request"), btn("invite")],
-            [btn("profile"), btn("home")],
-            [btn("help"), btn("lang")],
+            [btn("search"), btn("latest")],
+            [btn("top"), btn("random")],
+            [btn("my_list"), btn("continue")],
+            [btn("request"), btn("profile")],
+            [btn("home")],
         ],
         resize_keyboard=True,
         input_field_placeholder=tr("reply_placeholder", lang),
