@@ -38,7 +38,7 @@ from aiogram.types import (
     Message,
 )
 
-from database import Database
+from database import Database, episode_number_of
 from keyboards import (
     build_keyboard,
     catalog_keyboard,
@@ -349,12 +349,13 @@ def season_episodes(
     episodes: Sequence[dict[str, Any]],
     season: int,
 ) -> list[dict[str, Any]]:
-    """حلقات موسم معيّن مرتّبة بأرقامها."""
+    """حلقات موسم معيّن مرتّبة بأرقامها الحقيقية."""
     selected = [
         episode for episode in episodes
         if int(episode.get("season") or 1) == int(season)
     ]
-    return sorted(selected, key=lambda ep: int(ep.get("episode") or 0))
+    # الترتيب بالرقم الحقيقي المحفوظ (عمود episode_number)
+    return sorted(selected, key=lambda ep: episode_number_of(ep))
 
 
 async def open_series_seasons(
@@ -1311,15 +1312,25 @@ async def cb_continue(callback: CallbackQuery, db: Database, lang: str) -> None:
         return
 
     episode_id = last.get("last_episode_id")
-    episode_number = last.get("episode") or 1
-    season = last.get("season") or 1
+    season = int(last.get("season") or 1)
+    # الرقم الحقيقي للحلقة من عمود episode_number (وليس رقماً ثابتاً)
+    episode_number = episode_number_of(last)
+    if episode_number <= 0:
+        # الصف بلا رقم ⇒ نأخذ آخر حلقة محفوظة في نفس الموسم
+        episode_number = await db.last_episode_number(int(movie["id"]), season)
+
+    episode_label = (
+        f"{tr('season_title', lang, season=season)} · "
+        f"{tr('episode_button', lang, episode=episode_number)}"
+        if episode_number > 0
+        else tr("season_title", lang, season=season)
+    )
 
     keyboard = build_keyboard(
         [
             [
                 styled_button(
-                    f"▶️ {tr('season_title', lang, season=season)} · "
-                    f"{tr('episode_button', lang, episode=episode_number)}",
+                    f"▶️ {episode_label}",
                     callback_data=f"mv:{movie['id']}:ep:{episode_id}",
                     style="success",
                 )
@@ -1336,7 +1347,8 @@ async def cb_continue(callback: CallbackQuery, db: Database, lang: str) -> None:
         "continue_body",
         lang,
         title=primary_title(movie),
-        episode=f"{season}.{episode_number}",
+        # «الموسم.الحلقة» — بلا رقم مُختلق إن لم يوجد رقم محفوظ
+        episode=f"{season}.{episode_number}" if episode_number > 0 else "—",
     )
     await callback.message.answer(
         text=text,
@@ -1756,7 +1768,8 @@ async def cb_play_quality(
         return
 
     variants = await db.get_episode_variants(
-        movie_id, int(episode.get("season") or 1), int(episode.get("episode") or 0)
+        # البحث بالجودات يتم بالرقم الحقيقي للحلقة (عمود episode_number)
+        movie_id, int(episode.get("season") or 1), episode_number_of(episode)
     )
     if index < 0 or index >= len(variants):
         await callback.answer(tr("episode_unavailable", lang))
