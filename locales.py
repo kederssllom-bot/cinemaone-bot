@@ -792,8 +792,8 @@ TEXT: dict[str, dict[str, str]] = {
         "en": "➕ Add a movie/series",
     },
     "admin_btn_add_episodes": {
-        "ar": "📥 إضافة حلقات لعمل منشور",
-        "en": "📥 Add episodes to a published title",
+        "ar": "➕ إضافة حلقات لعمل منشور",
+        "en": "➕ Add episodes to a published title",
     },
     "admin_btn_archive_drafts": {
         "ar": "📥 مسودات الأرشيف الجاهزة",
@@ -1681,6 +1681,137 @@ TEXT: dict[str, dict[str, str]] = {
     "admin_series_media_only": {
         "ar": "⚠️ أرسل ملف فيديو (أو أعد توجيهه) لحفظه كحلقة.",
         "en": "⚠️ Send a video file (or forward one) to store it as an episode.",
+    },
+
+    # =======================================================================
+    # وضع تجهيز الحلقات (معاينة واحدة تتحدّث + أزرار التحكّم)
+    # =======================================================================
+    "admin_prep_header": {
+        "ar": "🎬 <b>{title}</b>",
+        "en": "🎬 <b>{title}</b>",
+    },
+    "admin_prep_hint": {
+        "ar": (
+            "📂 الموسم الحالي: {season}\n"
+            "أرسل الحلقات بالترتيب (فيديو أو إعادة توجيه) — كل حلقة تُضاف "
+            "إلى هذه المعاينة فوراً، والحلقات بلا أرقام تُرقَّم تلقائياً "
+            "حسب ترتيب الإرسال."
+        ),
+        "en": (
+            "📂 Current season: {season}\n"
+            "Send the episodes in order (video or forward) — every episode "
+            "shows up in this preview right away, and episodes without "
+            "numbers are numbered automatically by send order."
+        ),
+    },
+    "admin_prep_empty": {
+        "ar": "لم تُضف أي حلقة بعد.",
+        "en": "No episode added yet.",
+    },
+    "admin_prep_season_line": {
+        "ar": "🗂 الموسم {season}: {episodes}",
+        "en": "🗂 Season {season}: {episodes}",
+    },
+    "admin_prep_episode_auto": {
+        "ar": "✅ {number}",
+        "en": "✅ {number}",
+    },
+    "admin_prep_episode_manual": {
+        "ar": "✏️ {number}",
+        "en": "✏️ {number}",
+    },
+    "admin_prep_total": {
+        "ar": "📊 الإجمالي: {count} حلقة",
+        "en": "📊 Total: {count} episodes",
+    },
+    "admin_prep_current_season_btn": {
+        "ar": "📂 الموسم الحالي: {season} (تغيير)",
+        "en": "📂 Current season: {season} (change)",
+    },
+    "admin_prep_season_btn": {
+        "ar": "🗂 الموسم {season}",
+        "en": "🗂 Season {season}",
+    },
+    "admin_prep_season_picker_title": {
+        "ar": "🗂 <b>اختر الموسم</b> — الحلقات الجديدة ستُحفظ فيه.",
+        "en": "🗂 <b>Pick a season</b> — new episodes will be saved in it.",
+    },
+    "admin_prep_delete_last_btn": {
+        "ar": "🗑️ حذف آخر حلقة",
+        "en": "🗑️ Delete the last episode",
+    },
+    "admin_prep_edit_number_btn": {
+        "ar": "✏️ تعديل رقم حلقة",
+        "en": "✏️ Edit an episode number",
+    },
+    "admin_prep_finish_publish_btn": {
+        "ar": "✅ إنهاء ونشر",
+        "en": "✅ Finish and publish",
+    },
+    "admin_prep_finish_save_btn": {
+        "ar": "✅ حفظ الحلقات",
+        "en": "✅ Save episodes",
+    },
+    "admin_prep_pick_episode_title": {
+        "ar": "✏️ <b>اختر الحلقة</b> التي تريد تعديل رقمها:",
+        "en": "✏️ <b>Pick the episode</b> whose number you want to change:",
+    },
+    "admin_prep_edit_prompt": {
+        "ar": "✏️ أرسل رقم الحلقة الجديد (رقم أكبر من صفر).",
+        "en": "✏️ Send the new episode number (a number greater than zero).",
+    },
+    "admin_prep_edit_done": {
+        "ar": "✅ تم تعديل رقم الحلقة إلى {number}.",
+        "en": "✅ The episode number was changed to {number}.",
+    },
+    "admin_prep_edit_conflict": {
+        "ar": "⚠️ الحلقة {number} موجودة في هذا الموسم — اختر رقماً آخر.",
+        "en": "⚠️ Episode {number} already exists in this season — pick another number.",
+    },
+    "admin_prep_edit_invalid": {
+        "ar": "⚠️ أرسل رقماً صحيحاً (1 أو أكثر).",
+        "en": "⚠️ Send a valid number (1 or more).",
+    },
+    "admin_prep_deleted": {
+        "ar": "🗑️ تم حذف {title}.",
+        "en": "🗑️ {title} was deleted.",
+    },
+    "admin_prep_delete_none": {
+        "ar": "ℹ️ لا توجد حلقة لحذفها.",
+        "en": "ℹ️ There is no episode to delete.",
+    },
+    "admin_prep_published": {
+        "ar": (
+            "✅ <b>تم نشر البوستر في القناة</b> — الحلقات مرتبطة بالمنشور.\n"
+            "لن يُنشر بوستر جديد لهذا العمل إلا بطلب صريح."
+        ),
+        "en": (
+            "✅ <b>The poster was published to the channel</b> — the episodes "
+            "are linked to that post.\nNo new poster will be published for "
+            "this title unless you ask for it."
+        ),
+    },
+    "admin_prep_already_published": {
+        "ar": (
+            "ℹ️ هذا العمل منشور بالفعل — تم تحديث المنشور الأصلي بدل "
+            "نشر بوستر جديد."
+        ),
+        "en": (
+            "ℹ️ This title is already published — the original post was "
+            "updated instead of publishing a new poster."
+        ),
+    },
+    "admin_prep_saved": {
+        "ar": "✅ تم حفظ {count} حلقة وتحديث المنشور الأصلي في القناة.",
+        "en": "✅ {count} episode(s) saved and the original channel post updated.",
+    },
+    "admin_prep_cancel_btn": {
+        "ar": "❌ إلغاء",
+        "en": "❌ Cancel",
+    },
+    "admin_prep_back_btn": {
+        "ar": "🔙 رجوع",
+        "en": "🔙 Back",
     },
 }
 
