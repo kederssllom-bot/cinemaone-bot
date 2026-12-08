@@ -310,7 +310,7 @@ def _extract_season_episode(text: str) -> tuple[int | None, int | None]:
     if match:
         season = int(match.group(1))
         episode = int(match.group(2))
-        return season, episode
+        return _valid_number(season), _valid_number(episode)
 
     match = re.search(r"(?i)\bseason\s*(\d{1,2})\b", text)
     if match:
@@ -320,7 +320,17 @@ def _extract_season_episode(text: str) -> tuple[int | None, int | None]:
     if match:
         episode = int(match.group(1))
 
-    return season, episode
+    return _valid_number(season), _valid_number(episode)
+
+
+def _valid_number(value: int | None) -> int | None:
+    """
+    رقم صالح للترقيم (أكبر من صفر) — وNone لغير الصالح.
+    """
+    if value is None:
+        return None
+    number = int(value)
+    return number if number > 0 else None
 
 
 def _unwrap_brackets(text: str) -> str:
