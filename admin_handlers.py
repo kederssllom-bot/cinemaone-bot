@@ -571,8 +571,10 @@ def parse_custom_buttons(raw: str) -> list[tuple[str, str, str]]:
 # ===========================================================================
 @router.message(Command("admin"))
 async def cmd_admin(message: Message, db: Database, settings: Any, lang: str) -> None:
-    """فتح لوحة الأدمن."""
+    """فتح لوحة الأدمن — على البوت الرسمي فقط."""
     if not is_admin(message, settings):
+        if not getattr(settings, "is_primary", True):
+            await message.answer(text=tr("admin_primary_only", lang))
         return
     await message.answer(
         text=tr("admin_menu_title", lang, channel=channel_name(lang)),
