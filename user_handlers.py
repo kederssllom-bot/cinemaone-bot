@@ -41,7 +41,6 @@ from aiogram.types import (
 from database import Database, episode_number_of
 from keyboards import (
     build_keyboard,
-    catalog_keyboard,
     channel_post_keyboard,
     collect_qualities,
     episodes_keyboard,
@@ -52,6 +51,7 @@ from keyboards import (
     language_keyboard,
     ai_suggestions_keyboard,
     main_menu_reply_keyboard,
+    movies_list_keyboard,
     movie_keyboard,
     profile_keyboard,
     qualities_keyboard,
@@ -101,7 +101,6 @@ RATE_LABEL_KEY: dict[str, str] = {
     "d": "rate_dislike_text",
 }
 
-CATALOG_PAGE_SIZE = 10
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 
 
@@ -279,6 +278,7 @@ async def render_movie(
     views = await db.get_movie_views(movie["id"])
     summary = await db.get_movie_rating_summary(movie["id"])
     in_list = await db.is_in_watchlist(user_id, movie["id"])
+    seasons = await db.get_seasons(movie["id"]) if movie.get("media_type") == "tv" else []
 
     keyboard = movie_keyboard(
         movie["id"],
@@ -294,6 +294,7 @@ async def render_movie(
         lang,
         views=views,
         episodes_count=len(episodes),
+        seasons_count=len(seasons),
         rating_summary=summary,
     )
 
@@ -320,6 +321,7 @@ async def render_movie(
             keyboard=keyboard,
             views=views,
             episodes_count=len(episodes),
+            seasons_count=len(seasons),
             rating_summary=summary,
         )
         try:
@@ -338,6 +340,7 @@ async def render_movie(
         keyboard=keyboard,
         views=views,
         episodes_count=len(episodes),
+        seasons_count=len(seasons),
         rating_summary=summary,
     )
 
@@ -449,7 +452,10 @@ async def open_series_seasons(
 
     views = await db.get_movie_views(movie["id"])
     summary = await db.get_movie_rating_summary(movie["id"])
-    keyboard = series_seasons_card_keyboard(movie["id"], seasons, lang)
+    in_list = await db.is_in_watchlist(user_id, movie["id"])
+    keyboard = series_seasons_card_keyboard(
+        movie["id"], seasons, lang, in_watchlist=in_list
+    )
 
     if card_message is not None:
         try:
@@ -469,6 +475,7 @@ async def open_series_seasons(
             keyboard=keyboard,
             views=views,
             episodes_count=len(episodes),
+            seasons_count=len(seasons),
             rating_summary=summary,
         )
 
@@ -478,6 +485,59 @@ async def open_series_seasons(
         text=tr("series_seasons_header", lang, title=primary_title(movie)),
         parse_mode="HTML",
         reply_markup=seasons_reply_keyboard(seasons, lang),
+    )
+
+
+async def show_season_episodes(
+    bot: Any,
+    db: Database,
+    settings: Any,
+    movie: dict[str, Any],
+    season: int,
+    user_id: int,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    عرض حلقات موسم معيّن.
+
+    كل حلقة برقمها الحقيقي المحفوظ (عمود episode_number) في زر مستقل،
+    والضغط عليها يشغّل الحلقة مع أزرار التنقل (السابقة/التالية)
+    وزر «ℹ️ معلومات العمل».
+    """
+    episodes = await db.get_episodes(movie["id"])
+    selected = season_episodes(episodes, season)
+
+    await state.update_data(
+        series_movie_id=int(movie["id"]), series_season=int(season)
+    )
+
+    if not selected:
+        await bot.send_message(
+            chat_id=user_id,
+            text=tr("no_episodes_yet", lang),
+            reply_markup=episodes_reply_keyboard(lang),
+        )
+        return
+
+    await bot.send_message(
+        chat_id=user_id,
+        text=tr(
+            "series_episodes_header",
+            lang,
+            title=primary_title(movie),
+            season=int(season),
+        ),
+        parse_mode="HTML",
+        reply_markup=episodes_keyboard(movie["id"], season, selected, lang),
+    )
+
+    # الكيبورد السفلي: رجوع للمواسم + القائمة الرئيسية
+    await bot.send_message(
+        chat_id=user_id,
+        text=tr("series_seasons_header", lang, title=primary_title(movie)),
+        parse_mode="HTML",
+        reply_markup=episodes_reply_keyboard(lang),
     )
 
 
@@ -537,54 +597,6 @@ async def play_series_episode(
     # لا رسالة صغيرة مكرّرة ولا رسالة تنبيه منفصلة: كل شيء في كابشن
     # الفيديو الواحد (العنوان + الموسم + الحلقة + الجودة + التنبيه).
     return True
-
-
-async def play_season_first_episode(
-    bot: Any,
-    db: Database,
-    settings: Any,
-    lang: str,
-    user_id: int,
-    movie: dict[str, Any],
-    season: int,
-    state: FSMContext,
-) -> bool:
-    """
-    بدء موسم معيّن: تُرسل أول حلقة فيه فوراً مع أزرار التنقل.
-
-    تُستدعى عند الضغط على زر «🗂 الموسم N» في الكيبورد السفلي الديناميكي
-    أو على زر الموسم المضمّن في بطاقة المسلسل.
-    """
-    episodes = await db.get_episodes(movie["id"])
-    selected = season_episodes(episodes, season)
-    if not selected:
-        await bot.send_message(
-            chat_id=user_id,
-            text=tr("no_episodes_yet", lang),
-            reply_markup=episodes_reply_keyboard(lang),
-        )
-        return False
-
-    await state.update_data(
-        series_movie_id=int(movie["id"]), series_season=int(season)
-    )
-
-    first = selected[0]
-    prev_episode_id, next_episode_id = episode_nav_targets(
-        episodes, season, int(first.get("id") or 0)
-    )
-
-    return await play_series_episode(
-        bot=bot,
-        db=db,
-        settings=settings,
-        lang=lang,
-        user_id=user_id,
-        movie=movie,
-        episode=first,
-        prev_episode_id=None,
-        next_episode_id=next_episode_id,
-    )
 
 
 # ===========================================================================
@@ -752,35 +764,6 @@ class _ReplyCallback:
         return True
 
 
-async def show_series_catalog(
-    bot: Any,
-    chat_id: int,
-    db: Database,
-    lang: str,
-) -> None:
-    """عرض المسلسلات المنشورة فقط."""
-    movies = await db.list_movies(
-        limit=CATALOG_PAGE_SIZE, offset=0, media_type="tv"
-    )
-    if not movies:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=tr("no_movies_in_catalog", lang),
-            reply_markup=home_only_keyboard(lang),
-        )
-        return
-
-    total = await db.count_movies(published_only=True, media_type="tv")
-    total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
-
-    await bot.send_message(
-        chat_id=chat_id,
-        text=tr("catalog_header", lang, count=total),
-        parse_mode="HTML",
-        reply_markup=catalog_keyboard(movies, 0, total_pages, lang),
-    )
-
-
 @router.message(ReplyButtonFilter())
 async def on_reply_button(
     message: Message,
@@ -805,7 +788,7 @@ async def on_reply_button(
                 reply_markup=main_menu_reply_keyboard(lang),
             )
             return
-        await play_season_first_episode(
+        await show_season_episodes(
             bot=message.bot,
             db=db,
             settings=settings,
@@ -823,16 +806,14 @@ async def on_reply_button(
 
     fake = _ReplyCallback(message)
 
-    if action == "catalog":
-        await cb_catalog(fake, db=db, lang=lang)
-    elif action == "series":
-        await show_series_catalog(
-            bot=message.bot, chat_id=message.from_user.id, db=db, lang=lang
-        )
-    elif action == "random":
+    if action == "random":
         await cb_random(fake, db=db, lang=lang)
+    elif action == "latest":
+        await cb_latest(fake, db=db, lang=lang)
+    elif action == "top":
+        await cb_top(fake, db=db, lang=lang)
     elif action == "continue":
-        await cb_continue(fake, db=db, lang=lang)
+        await cb_continue(fake, db=db, settings=settings, lang=lang)
     elif action == "search":
         await cb_search_prompt(
             fake, db=db, settings=settings, lang=lang,
@@ -1341,9 +1322,89 @@ async def cb_random(callback: CallbackQuery, db: Database, lang: str) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data == "menu:latest")
+async def cb_latest(callback: CallbackQuery, db: Database, lang: str) -> None:
+    """🆕 أحدث الإضافات — آخر 10 أعمال منشورة."""
+    movies = await db.list_movies(limit=10)
+    if not movies:
+        await callback.message.answer(
+            tr("no_movies_in_catalog", lang),
+            reply_markup=home_only_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("latest_header", lang, count=len(movies)),
+        parse_mode="HTML",
+        reply_markup=movies_list_keyboard(movies, lang, icon="🆕"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "menu:top")
+async def cb_top(callback: CallbackQuery, db: Database, lang: str) -> None:
+    """🔥 الأعلى تقييماً — أفضل 10 أعمال."""
+    movies = await db.list_top_rated(limit=10)
+    if not movies:
+        await callback.message.answer(
+            tr("no_movies_in_catalog", lang),
+            reply_markup=home_only_keyboard(lang),
+        )
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        text=tr("top_header", lang, count=len(movies)),
+        parse_mode="HTML",
+        reply_markup=movies_list_keyboard(
+            movies, lang, icon="🔥", show_rating=True
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^mv:\d+:info$"))
+async def cb_movie_info(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """ℹ️ معلومات العمل — بطاقة المسلسل كاملة (البوستر والقصة والمواسم)."""
+    parts = (callback.data or "").split(":")
+    try:
+        movie_id = int(parts[1])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await callback.answer()
+    await open_series_seasons(
+        bot=callback.bot,
+        db=db,
+        settings=settings,
+        movie=movie,
+        user_id=callback.from_user.id,
+        lang=lang,
+        state=state,
+    )
+
+
 @router.callback_query(F.data == "menu:continue")
-async def cb_continue(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """متابعة آخر حلقة شاهدها المستخدم."""
+async def cb_continue(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """⏯ متابعة المشاهدة — يعيد المستخدم إلى آخر حلقة شاهدها فوراً."""
     last = await db.get_last_watched(callback.from_user.id)
     if not last or not last.get("last_movie_id"):
         await callback.message.answer(
@@ -1364,89 +1425,48 @@ async def cb_continue(callback: CallbackQuery, db: Database, lang: str) -> None:
 
     episode_id = last.get("last_episode_id")
     season = int(last.get("season") or 1)
-    # الرقم الحقيقي للحلقة من عمود episode_number (وليس رقماً ثابتاً)
-    episode_number = episode_number_of(last)
-    if episode_number <= 0:
-        # الصف بلا رقم ⇒ نأخذ آخر حلقة محفوظة في نفس الموسم
-        episode_number = await db.last_episode_number(int(movie["id"]), season)
+    user_id = callback.from_user.id
 
-    episode_label = (
-        f"{tr('season_title', lang, season=season)} · "
-        f"{tr('episode_button', lang, episode=episode_number)}"
-        if episode_number > 0
-        else tr("season_title", lang, season=season)
-    )
+    # آخر حلقة شاهدها المستخدم ⇒ تُسلَّم فوراً (بلا خطوة إضافية)
+    if episode_id:
+        episode = await db.get_episode(int(episode_id))
+        if episode is not None:
+            episodes = await db.get_episodes(movie["id"])
+            prev_episode_id, next_episode_id = episode_nav_targets(
+                episodes, season, int(episode_id)
+            )
+            await callback.answer(tr("sending_file", lang))
+            await play_series_episode(
+                bot=callback.bot,
+                db=db,
+                settings=settings,
+                lang=lang,
+                user_id=user_id,
+                movie=movie,
+                episode=episode,
+                prev_episode_id=prev_episode_id,
+                next_episode_id=next_episode_id,
+            )
+            return
 
-    keyboard = build_keyboard(
-        [
-            [
-                styled_button(
-                    f"▶️ {episode_label}",
-                    callback_data=f"mv:{movie['id']}:ep:{episode_id}",
-                    style="success",
-                )
-            ],
-            [
-                styled_button(
-                    tr("btn_home", lang),
-                    callback_data="menu:home",
-                )
-            ],
-        ]
+    # عمل بلا حلقة (فيلم) ⇒ يُسلَّم الملف مباشرةً
+    await callback.answer(tr("sending_file", lang))
+    delivered = await deliver_movie_file(
+        bot=callback.bot,
+        settings=settings,
+        movie=movie,
+        user_id=user_id,
+        lang=lang,
+        db=db,
     )
-    text = tr(
-        "continue_body",
-        lang,
-        title=primary_title(movie),
-        # «الموسم.الحلقة» — بلا رقم مُختلق إن لم يوجد رقم محفوظ
-        episode=f"{season}.{episode_number}" if episode_number > 0 else "—",
-    )
-    await callback.message.answer(
-        text=text,
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "menu:catalog")
-async def cb_catalog(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """تصفح الأعمال المنشورة."""
-    movies = await db.list_movies(limit=CATALOG_PAGE_SIZE, offset=0)
-    if not movies:
+    if delivered is None:
+        # تم الحجب بسبب عدم الاشتراك (أُرسلت رسالة الطلب مسبقاً)
+        return
+    if not delivered:
         await callback.message.answer(
-            tr("no_movies_in_catalog", lang),
+            tr("send_failed", lang),
             reply_markup=home_only_keyboard(lang),
         )
-        await callback.answer()
-        return
-
-    total = await db.count_movies(published_only=True)
-    total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
-
-    await callback.message.answer(
-        text=tr("catalog_header", lang, count=total),
-        parse_mode="HTML",
-        reply_markup=catalog_keyboard(movies, 0, total_pages, lang),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("cat:"))
-async def cb_catalog_page(callback: CallbackQuery, db: Database, lang: str) -> None:
-    """التنقل بين صفحات التصفح."""
-    page = int((callback.data or "cat:0").split(":")[-1])
-    total = await db.count_movies(published_only=True)
-    total_pages = max(1, (total + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-
-    movies = await db.list_movies(
-        limit=CATALOG_PAGE_SIZE, offset=page * CATALOG_PAGE_SIZE
-    )
-    await callback.message.edit_reply_markup(
-        reply_markup=catalog_keyboard(movies, page, total_pages, lang)
-    )
-    await callback.answer()
 
 
 @router.callback_query(F.data == "menu:list")
@@ -1552,7 +1572,7 @@ async def cb_movie_season(
     state: FSMContext,
 ) -> None:
     """
-    بدء موسم معيّن: تُرسل أول حلقة فيه فوراً مع أزرار التنقل الذكي.
+    اختيار موسم: تُعرض حلقاته بأرقامها الحقيقية (زر لكل حلقة).
     """
     parts = (callback.data or "").split(":")
     try:
@@ -1567,8 +1587,8 @@ async def cb_movie_season(
         await callback.answer(tr("error_not_found", lang))
         return
 
-    await callback.answer(tr("sending_file", lang))
-    await play_season_first_episode(
+    await callback.answer()
+    await show_season_episodes(
         bot=callback.bot,
         db=db,
         settings=settings,
@@ -1632,47 +1652,6 @@ async def cb_series_nav(
         episode=episode,
         prev_episode_id=prev_episode_id,
         next_episode_id=next_episode_id,
-    )
-
-
-@router.callback_query(F.data.regexp(r"^mv:\d+:episodes$"))
-async def cb_movie_episodes(
-    callback: CallbackQuery,
-    db: Database,
-    settings: Any,
-    lang: str,
-    state: FSMContext,
-) -> None:
-    """بدء أول موسم متاح: تُرسل أول حلقة فيه فوراً."""
-    parts = (callback.data or "").split(":")
-    try:
-        movie_id = int(parts[1])
-    except (IndexError, ValueError):
-        await callback.answer()
-        return
-
-    movie = await db.get_movie(movie_id)
-    if movie is None:
-        await callback.answer(tr("error_not_found", lang))
-        return
-
-    episodes = await db.get_episodes(movie_id)
-    if not episodes:
-        await callback.answer(tr("no_episodes_yet", lang), show_alert=True)
-        return
-
-    seasons = sorted({int(ep.get("season") or 1) for ep in episodes})
-
-    await callback.answer(tr("sending_file", lang))
-    await play_season_first_episode(
-        bot=callback.bot,
-        db=db,
-        settings=settings,
-        lang=lang,
-        user_id=callback.from_user.id,
-        movie=movie,
-        season=seasons[0],
-        state=state,
     )
 
 
@@ -1851,11 +1830,10 @@ async def send_episode_file(
     prev_episode_id, next_episode_id = episode_nav_targets(
         episodes, season, int(episode.get("id") or 0)
     )
-    nav_markup = None
-    if prev_episode_id or next_episode_id:
-        nav_markup = episode_nav_keyboard(
-            movie_id, prev_episode_id, next_episode_id, lang
-        )
+    # أزرار التنقل (السابقة/التالية) + «ℹ️ معلومات العمل» تحت كل حلقة
+    nav_markup = episode_nav_keyboard(
+        movie_id, prev_episode_id, next_episode_id, lang
+    )
 
     delivered = await deliver_episode(
         bot=callback.bot,
@@ -1866,7 +1844,7 @@ async def send_episode_file(
         db=db,
         movie=movie,
         reply_markup=nav_markup,
-        reply_keyboard=episodes_reply_keyboard(lang) if nav_markup else None,
+        reply_keyboard=episodes_reply_keyboard(lang),
     )
     if delivered is None:
         # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً
