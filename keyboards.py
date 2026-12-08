@@ -828,7 +828,7 @@ def admin_archive_publish_all_keyboard(
                     callback_data=f"adm:adr:allyes:{target}",
                     style=STYLE_SUCCESS,
                 )
-            ]
+            ],
             [
                 styled_button(
                     tr("admin_archive_publish_all_no", lang),
