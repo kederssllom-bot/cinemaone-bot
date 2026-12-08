@@ -1014,14 +1014,21 @@ async def enqueue_episode(job: EpisodeJob) -> None:
     )
 
 
-async def drain_episode_queue() -> None:
+async def drain_episode_queue(timeout: float = 300.0) -> None:
     """
     انتظار انتهاء كل الحلقات المنتظرة في الطابور.
 
     تُستدعى قبل النشر أو قبل إنهاء الدفعة، حتى لا يُنشر عملٌ وحلقاته
-    لم تُحفظ بعد.
+    لم تُحفظ بعد. ولها مهلة قصوى حتى لا تتجمّد الواجهة لو توقّف
+    العامل لأى سبب.
     """
-    await _episode_queue.join()
+    try:
+        await asyncio.wait_for(_episode_queue.join(), timeout=timeout)
+    except asyncio.TimeoutError:  # pragma: no cover - حماية
+        logger.warning(
+            "انتهت مهلة انتظار طابور الحلقات (%d حلقة متبقية).",
+            _episode_queue.qsize(),
+        )
 
 
 async def stop_episode_worker() -> None:
@@ -1187,7 +1194,11 @@ async def _process_series_episode(job: EpisodeJob) -> None:
         await db.link_archive_draft(archive_chat, archive_message)
 
     total = await db.count_episodes(movie_id)
-    await state.update_data(series_season=season)
+    # لا يُرجَع الموسم إلى الخلف إن كان الأدمن قد انتقل لموسم أحدث
+    current = await state.get_data()
+    current_season = int(current.get("series_season") or season)
+    if season >= current_season:
+        await state.update_data(series_season=season)
     await message.answer(
         text=tr(
             "admin_series_episode_saved",
