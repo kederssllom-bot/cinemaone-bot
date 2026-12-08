@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - نادر
     _aiogram = None  # type: ignore[assignment]
 
 from admin_handlers import router as admin_router
-from admin_handlers import run_backup
+from admin_handlers import run_backup, stop_episode_worker
 from ai_assistant import AIAssistant
 from archive_watcher import router as archive_router
 from archive_watcher import start_archive_worker, stop_archive_worker
@@ -546,6 +546,7 @@ async def on_shutdown(
             logger.warning("تعذّر إيقاف خادم الويب: %s", exc)
 
     await stop_archive_worker()
+    await stop_episode_worker()
 
     backup_manager = runtime.get("db_backup_manager")
     if backup_manager is not None:
