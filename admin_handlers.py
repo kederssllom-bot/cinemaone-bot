@@ -44,11 +44,13 @@ from aiogram.types import (
 from archive_parser import parse_media_name
 from archive_watcher import lookup_tmdb_media
 from bulk_import import import_rows, parse_csv
+from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
 from database import (
     WORK_TYPE_ANIME,
     WORK_TYPE_MOVIE,
     WORK_TYPE_SERIES,
     Database,
+    episode_number_of,
 )
 from db_backup import create_snapshot
 from keyboards import (
@@ -61,12 +63,15 @@ from keyboards import (
     admin_custom_buttons_keyboard,
     admin_delete_after_keyboard,
     admin_delete_confirm_keyboard,
-    admin_episodes_staging_keyboard,
     admin_manage_delete_keyboard,
     admin_menu_keyboard,
     admin_movie_actions_keyboard,
     admin_movies_picker_keyboard,
     admin_preview_full_keyboard,
+    admin_prep_episodes_keyboard,
+    admin_prep_keyboard,
+    admin_prep_published_keyboard,
+    admin_prep_season_keyboard,
     admin_publish_target_keyboard,
     admin_publish_preview_keyboard,
     admin_published_works_keyboard,
@@ -74,11 +79,11 @@ from keyboards import (
     admin_requests_keyboard,
     admin_search_results_keyboard,
     admin_series_results_keyboard,
-    admin_series_upload_keyboard,
     admin_force_sub_keyboard,
     admin_settings_keyboard,
     build_keyboard,
     channel_post_keyboard,
+    group_episodes_by_season,
     resolve_servers,
     styled_button,
 )
@@ -142,6 +147,8 @@ class AdminFlow(StatesGroup):
     waiting_archive_search = State()  # تغيير نتيجة TMDB لمسودة الأرشيف
     waiting_series_search = State()   # انتظار اسم المسلسل الجديد (بحث TMDB)
     waiting_series_episodes = State()  # رفع حلقات المسلسل بالترتيب
+    waiting_prep_number = State()      # إدخال رقم حلقة جديد (تعديل رقم حلقة)
+    waiting_prep_season = State()      # اختيار الموسم داخل وضع تجهيز الحلقات
 
 
 # ---------------------------------------------------------------------------
@@ -942,24 +949,28 @@ async def cb_admin_series_pick(
         tmdb_id=details.get("tmdb_id"),
     )
 
-    # الدخول في وضع «الرفع المتتالي» — يبدأ من الموسم الأول
+    # الدخول في وضع «تجهيز الحلقات» — معاينة واحدة تتحدّث مع كل حلقة
     await state.set_state(AdminFlow.waiting_series_episodes)
     await state.update_data(
         series_movie_id=movie_id,
         series_season=1,
+        prep_movie_id=movie_id,
+        prep_kind=PREP_KIND_SERIES,
+        prep_season=1,
+        prep_preview_chat_id=None,
+        prep_preview_message_id=None,
         series_results=[],
     )
 
-    await callback.message.answer(
-        text=tr(
-            "admin_series_picked",
-            lang,
-            title=title_en,
-            year=details.get("year") or "—",
-            season=1,
-        ),
-        parse_mode="HTML",
-        reply_markup=admin_series_upload_keyboard(1, 0, lang),
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=1,
+        kind=PREP_KIND_SERIES,
     )
     await callback.answer()
 
@@ -1138,6 +1149,642 @@ async def resolve_episode_number(
     return await db.next_episode_number(movie_id, season)
 
 
+# ===========================================================================
+# وضع تجهيز الحلقات — معاينة واحدة تتحدّث + أزرار التحكّم
+# ===========================================================================
+# عند نشر مسلسل (أو أنمي) — أو عند إضافة حلقات إلى عمل منشور — يدخل البوت
+# هذا الوضع:
+#
+#     * تُحفظ كل حلقة فور وصولها (بالترتيب عبر طابور الحلقات).
+#     * تُحدَّث رسالة معاينة واحدة بعد كل حلقة (بدل رسالة جديدة لكل حلقة).
+#     * أزرار التحكّم: تغيير الموسم، حذف آخر حلقة، تعديل رقم حلقة، وإنهاء.
+#
+# بيانات الجلسة في FSM:
+#     prep_movie_id            — معرّف العمل
+#     prep_kind                — "series" (عمل جديد) | "add" (عمل منشور)
+#     prep_season              — الموسم الجاري (تُرقَّم فيه الحلقات بلا أرقام)
+#     prep_preview_chat_id     — محادثة رسالة المعاينة
+#     prep_preview_message_id  — معرّف رسالة المعاينة (تُحدَّث في كل مرة)
+
+PREP_KIND_SERIES = "series"
+PREP_KIND_ADD = "add"
+
+# أقصى عدد مواسم يظهر في لوحة اختيار الموسم
+PREP_SEASON_PICKER_MAX = 30
+
+
+def prep_session(data: dict[str, Any]) -> dict[str, Any]:
+    """قراءة جلسة تجهيز الحلقات من بيانات FSM."""
+    movie_id = (
+        data.get("prep_movie_id")
+        or data.get("series_movie_id")
+        or data.get("staging_movie_id")
+    )
+    kind = data.get("prep_kind")
+    if not kind:
+        kind = PREP_KIND_SERIES if data.get("series_movie_id") else PREP_KIND_ADD
+    season = data.get("prep_season") or data.get("series_season") or 1
+    return {
+        "movie_id": int(movie_id) if movie_id else 0,
+        "kind": str(kind),
+        "season": int(season or 1),
+        "preview_chat_id": data.get("prep_preview_chat_id"),
+        "preview_message_id": data.get("prep_preview_message_id"),
+    }
+
+
+def prep_episode_label(episode: dict[str, Any], lang: str) -> str:
+    """وسم الحلقة داخل المعاينة: ✅ ترقيم تلقائي / ✏️ رقم محدّد يدوياً."""
+    number = episode_number_of(episode)
+    key = (
+        "admin_prep_episode_manual"
+        if int(episode.get("manual_number") or 0)
+        else "admin_prep_episode_auto"
+    )
+    return tr(key, lang, number=number)
+
+
+async def build_prep_text(
+    db: Database,
+    movie_id: int,
+    season: int,
+    lang: str,
+) -> str:
+    """
+    نص رسالة المعاينة الواحدة في وضع تجهيز الحلقات.
+
+    يعرض الموسم الجاري ثم حلقات كل موسم مرقّمة:
+    «🗂 الموسم 1: ✅ 1 • ✅ 2 • ✅ 3».
+    """
+    movie = await db.get_movie(movie_id) or {}
+    title = primary_title(movie) if movie else "—"
+    year = movie.get("year") or "—"
+    episodes = await db.get_episodes(movie_id)
+    grouped = group_episodes_by_season(episodes)
+
+    lines = [tr("admin_prep_header", lang, title=f"{title} ({year})")]
+    lines.append(tr("admin_prep_current_season_line", lang, season=int(season)))
+    if episodes:
+        for season_number in sorted(grouped):
+            items = " • ".join(
+                prep_episode_label(episode, lang) for episode in grouped[season_number]
+            )
+            lines.append(
+                tr(
+                    "admin_prep_season_line",
+                    lang,
+                    season=season_number,
+                    episodes=items,
+                )
+            )
+        lines.append(tr("admin_prep_total", lang, count=len(episodes)))
+    else:
+        lines.append(tr("admin_prep_empty", lang))
+        lines.append(tr("admin_prep_hint", lang, season=int(season)))
+    return "\n".join(lines)
+
+
+async def update_prep_preview(
+    bot: Any,
+    chat_id: int,
+    db: Database,
+    state: FSMContext,
+    lang: str,
+    *,
+    movie_id: int | None = None,
+    season: int | None = None,
+    kind: str | None = None,
+    note: str = "",
+    published: bool = False,
+    preview_chat_id: int | None = None,
+    preview_message_id: int | None = None,
+    persist: bool = True,
+) -> int | None:
+    """
+    تحديث رسالة المعاينة الواحدة (أو إرسالها إن لم تكن موجودة).
+
+    تُستدعى بعد كل حلقة تُحفظ، فتتحدّث نفس الرسالة بدل إرسال رسالة
+    جديدة لكل حلقة.
+
+    `published` يبدّل اللوحة إلى لوحة ما بعد النشر (زر «➕ إضافة حلقات»
+    فقط)، و`persist=False` تُستعمل بعد مسح حالة FSM (فيُحدَّث النص
+    بلا إعادة فتح جلسة).
+    """
+    data = await state.get_data()
+    session = prep_session(data)
+    target = int(movie_id or session["movie_id"] or 0)
+    if not target:
+        return None
+
+    current_season = int(season if season is not None else session["season"])
+    current_kind = str(kind or session["kind"])
+
+    if persist:
+        await state.update_data(
+            prep_movie_id=target,
+            prep_kind=current_kind,
+            prep_season=current_season,
+        )
+
+    text = await build_prep_text(db, target, current_season, lang)
+    if note:
+        text = f"{text}\n\n{note}"
+    if published:
+        markup = admin_prep_published_keyboard(target, lang)
+    else:
+        markup = admin_prep_keyboard(
+            current_season, lang, can_publish=current_kind == PREP_KIND_SERIES
+        )
+
+    chat = int(preview_chat_id or chat_id or session["preview_chat_id"] or 0)
+    message_id = preview_message_id or session["preview_message_id"]
+    if chat and message_id:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat,
+                message_id=int(message_id),
+                text=text,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            return int(message_id)
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر تحديث معاينة تجهيز الحلقات: %s", exc)
+
+    sent = await bot.send_message(
+        chat_id=chat,
+        text=text,
+        parse_mode="HTML",
+        reply_markup=markup,
+    )
+    if persist:
+        await state.update_data(
+            prep_preview_chat_id=chat,
+            prep_preview_message_id=int(sent.message_id),
+        )
+    return int(sent.message_id)
+
+
+async def start_prep_session(
+    callback: CallbackQuery,
+    db: Database,
+    state: FSMContext,
+    lang: str,
+    *,
+    movie_id: int,
+    movie: dict[str, Any] | None = None,
+) -> int | None:
+    """
+    بدء وضع تجهيز الحلقات لمعمل معيّن.
+
+        * عمل منشور ⇒ «add»: تُحفظ الحلقات ويُحدَّث المنشور الأصلي
+          (بلا إعادة نشر البوستر).
+        * عمل غير منشور ⇒ «series»: يُنشر البوستر مرة واحدة عند الانتهاء.
+    """
+    work = movie if movie is not None else (await db.get_movie(movie_id) or {})
+    kind = PREP_KIND_ADD if work.get("is_published") else PREP_KIND_SERIES
+    await state.update_data(
+        prep_movie_id=int(movie_id),
+        prep_kind=kind,
+        prep_season=1,
+        prep_preview_chat_id=None,
+        prep_preview_message_id=None,
+    )
+    return await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=int(movie_id),
+        season=1,
+        kind=kind,
+    )
+
+
+async def show_publish_target(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    عرض أزرار اختيار قناة النشر (نفس منطق الاختيار القائم).
+
+    لا تُنشر هنا ولا تُختار قناة هنا — الاختيار يتم بالضغط على الزر
+    نفسه، تماماً كما في المسارات الأخرى.
+    """
+    data = await state.get_data()
+    session = prep_session(data)
+    movie_id = session["movie_id"] or data.get("series_movie_id")
+    if not movie_id:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    movie = await db.get_movie(int(movie_id))
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    await callback.message.answer(
+        text=tr("admin_publish_choose_channel", lang, title=primary_title(movie)),
+        parse_mode="HTML",
+        reply_markup=admin_publish_target_keyboard(lang, "sr", int(movie_id)),
+    )
+    await callback.answer()
+
+
+# ---------------------------------------------------------------------------
+# أزرار وضع تجهيز الحلقات
+# ---------------------------------------------------------------------------
+@router.callback_query(F.data == "adm:prep:season")
+async def cb_admin_prep_season_menu(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """لوحة اختيار الموسم داخل وضع تجهيز الحلقات."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    movie_id = session["movie_id"]
+    if not movie_id:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    movie = await db.get_movie(movie_id) or {}
+    saved = await db.get_seasons(movie_id)
+    limit = max(12, int(movie.get("total_seasons") or 0), max(saved or [1]) + 1)
+    limit = min(limit, PREP_SEASON_PICKER_MAX)
+    seasons = list(range(1, limit + 1))
+
+    await callback.message.answer(
+        text=tr("admin_prep_season_picker_title", lang),
+        parse_mode="HTML",
+        reply_markup=admin_prep_season_keyboard(seasons, session["season"], lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:prep:season:"))
+async def cb_admin_prep_season_pick(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """اختيار الموسم الجاري — الحلقات الجديدة تُحفظ فيه."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        season = int(parts[3])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    if season < 1:
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    movie_id = session["movie_id"]
+    if not movie_id:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    await state.update_data(prep_season=season, series_season=season)
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=season,
+        kind=session["kind"],
+    )
+    await callback.answer(tr("admin_series_season_now", lang, season=season))
+
+
+@router.callback_query(F.data == "adm:prep:del_last")
+async def cb_admin_prep_delete_last(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """حذف آخر حلقة في الموسم الجاري."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    movie_id = session["movie_id"]
+    if not movie_id:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    episode = await db.get_last_episode_of_season(movie_id, session["season"])
+    if episode is None:
+        episode = await db.get_last_episode(movie_id)
+    if episode is None:
+        await callback.answer(tr("admin_prep_delete_none", lang), show_alert=True)
+        return
+
+    number = episode_number_of(episode)
+    label = tr("admin_prep_episode_btn", lang, number=number)
+    await db.delete_episode(int(episode["id"]))
+
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=session["season"],
+        kind=session["kind"],
+    )
+    await callback.answer(tr("admin_prep_deleted", lang, title=label))
+
+
+@router.callback_query(F.data == "adm:prep:edit")
+async def cb_admin_prep_edit_menu(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """قائمة حلقات الموسم الجاري — لاختيار الحلقة التي يُعدَّل رقمها."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    movie_id = session["movie_id"]
+    if not movie_id:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    episodes = [
+        episode
+        for episode in await db.get_episodes(movie_id)
+        if int(episode.get("season") or 1) == int(session["season"])
+    ]
+    if not episodes:
+        await callback.answer(tr("admin_prep_empty", lang), show_alert=True)
+        return
+
+    await callback.message.answer(
+        text=tr("admin_prep_pick_episode_title", lang),
+        parse_mode="HTML",
+        reply_markup=admin_prep_episodes_keyboard(episodes, lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:prep:pick:"))
+async def cb_admin_prep_pick_episode(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """اختيار الحلقة التي سيُعدَّل رقمها — يطلب الرقم الجديد."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+    try:
+        episode_id = int(parts[3])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    episode = await db.get_episode(episode_id)
+    if episode is None:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    await state.set_state(AdminFlow.waiting_prep_number)
+    await state.update_data(prep_edit_episode_id=episode_id)
+
+    await callback.message.answer(
+        text=tr("admin_prep_edit_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [
+                [
+                    styled_button(
+                        tr("admin_prep_back_btn", lang),
+                        callback_data="adm:prep:refresh",
+                        style=STYLE_DANGER,
+                    )
+                ]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_prep_number)
+async def on_admin_prep_number(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """تطبيق رقم الحلقة الجديد على الحلقة المختارة."""
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    episode_id = data.get("prep_edit_episode_id")
+    if not episode_id:
+        await state.set_state(None)
+        return
+
+    episode = await db.get_episode(int(episode_id))
+    if episode is None:
+        await state.set_state(None)
+        await message.answer(tr("error_not_found", lang))
+        return
+
+    found = re.search(r"\d+", (message.text or "").strip())
+    number = valid_episode_number(int(found.group(0)) if found else None)
+    if number is None:
+        await message.answer(tr("admin_prep_edit_invalid", lang))
+        return
+
+    season = int(episode.get("season") or session["season"] or 1)
+    movie_id = int(episode.get("movie_id") or session["movie_id"] or 0)
+
+    # لا يُقبل رقم مستخدَم في نفس الموسم (يبقى الرقمان مميّزين)
+    existing = await db.get_episode_by_number(movie_id, season, number)
+    if existing is not None and int(existing["id"]) != int(episode_id):
+        await message.answer(tr("admin_prep_edit_conflict", lang, number=number))
+        return
+
+    await db.update_episode_number(int(episode_id), number, season=season, manual=True)
+
+    # العودة إلى وضع تجهيز الحلقات ليستقبل بقية الحلقات
+    await state.set_state(
+        AdminFlow.waiting_series_episodes
+        if session["kind"] == PREP_KIND_SERIES
+        else AdminFlow.waiting_episodes
+    )
+    await state.update_data(prep_edit_episode_id=None)
+
+    await update_prep_preview(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=session["season"],
+        kind=session["kind"],
+    )
+    await message.answer(tr("admin_prep_edit_done", lang, number=number))
+
+
+@router.callback_query(F.data == "adm:prep:refresh")
+async def cb_admin_prep_refresh(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """إعادة رسم رسالة المعاينة (رجوع من القوائم الفرعية)."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    if not session["movie_id"]:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=session["movie_id"],
+        season=session["season"],
+        kind=session["kind"],
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:prep:cancel")
+async def cb_admin_prep_cancel(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """إلغاء وضع تجهيز الحلقات."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    await state.clear()
+    await callback.message.answer(
+        text=tr("admin_prep_cancel_btn", lang),
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(lang),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:prep:publish")
+async def cb_admin_prep_publish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """زر «✅ إنهاء ونشر» — يعرض قنوات النشر قبل النشر."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    if not settings.is_primary:
+        await callback.message.answer(
+            text=tr("admin_backup_role", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    await show_publish_target(callback, db, settings, lang, state)
+
+
+@router.callback_query(F.data == "adm:prep:finish")
+async def cb_admin_prep_finish(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    إنهاء وضع تجهيز الحلقات.
+
+        * عمل جديد ⇒ يعرض قنوات النشر (النشر تتم بالضغط على القناة).
+        * عمل منشور ⇒ تُحفظ الحلقات ويُحدَّث المنشور الأصلي فقط
+          (بلا إعادة نشر البوستر).
+    """
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    session = prep_session(data)
+    if not session["movie_id"]:
+        await callback.answer(tr("error_not_found", lang), show_alert=True)
+        return
+
+    if session["kind"] == PREP_KIND_SERIES:
+        if not settings.is_primary:
+            await callback.message.answer(
+                text=tr("admin_backup_role", lang),
+                parse_mode="HTML",
+            )
+            await callback.answer()
+            return
+        await show_publish_target(callback, db, settings, lang, state)
+        return
+
+    # عمل منشور: حفظ الحلقات وتحديث المنشور الأصلي (بلا إعادة نشر)
+    await finish_staging(callback.message, db, settings, lang, state)
+    await callback.answer()
+
+
 @router.message(AdminFlow.waiting_series_episodes)
 async def on_admin_series_episode(
     message: Message,
@@ -1157,13 +1804,14 @@ async def on_admin_series_episode(
         return
 
     data = await state.get_data()
-    movie_id = data.get("series_movie_id")
+    session = prep_session(data)
+    movie_id = session["movie_id"] or data.get("series_movie_id")
     if not movie_id:
         await state.clear()
         return
 
     movie_id = int(movie_id)
-    season = int(data.get("series_season") or 1)
+    season = int(session["season"] or 1)
 
     # كلمات إنهاء الرفع تُعادل ضغط زر النشر
     text = (message.text or "").strip().lower()
@@ -1182,9 +1830,6 @@ async def on_admin_series_episode(
     if not payload["file_id"]:
         await message.answer(
             text=tr("admin_series_media_only", lang),
-            reply_markup=admin_series_upload_keyboard(
-                season, await db.count_episodes(movie_id), lang
-            ),
         )
         return
 
@@ -1259,26 +1904,31 @@ async def _process_series_episode(job: EpisodeJob) -> None:
         archive_message_id=archive_message,
         size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
         duration=message.video.duration if message.video else None,
+        # رقم محدّد يدوياً (من نص الحلقة) ⇒ يظهر بعلامة ✏️ في المعاينة
+        manual_number=1
+        if detected_episode is not None and int(detected_episode) == int(episode_number)
+        else 0,
     )
 
     # إن كانت الرسالة مفهرسة مسبقاً فهي ليست جديدة (تُوسم «مرتبطة»)
     if archive_chat and archive_message:
         await db.link_archive_draft(archive_chat, archive_message)
 
-    total = await db.count_episodes(movie_id)
     # لا يُرجَع الموسم إلى الخلف إن كان الأدمن قد انتقل لموسم أحدث
     current = await state.get_data()
-    current_season = int(current.get("series_season") or season)
-    if season >= current_season:
-        await state.update_data(series_season=season)
-    await message.answer(
-        text=tr(
-            "admin_series_episode_saved",
-            lang,
-            season=season,
-            episode=episode_number,
-        ),
-        reply_markup=admin_series_upload_keyboard(season, total, lang),
+    current_season = int(current.get("prep_season") or current.get("series_season") or season)
+    session_season = max(current_season, int(season))
+
+    # معاينة واحدة تتحدّث — بلا رسالة جديدة لكل حلقة
+    await update_prep_preview(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=session_season,
+        kind=PREP_KIND_SERIES,
     )
 
 
@@ -1290,28 +1940,37 @@ async def cb_admin_series_next_season(
     lang: str,
     state: FSMContext,
 ) -> None:
-    """الانتقال إلى الموسم التالي أثناء رفع الحلقات."""
+    """
+    الانتقال إلى الموسم التالي أثناء رفع الحلقات.
+
+    اختصار قديم — الزر الظاهر الآن هو «📂 الموسم الحالي: N (تغيير)»
+    الذي يفتح لوحة اختيار الموسم كاملةً.
+    """
     if not is_admin(callback, settings):
         await callback.answer()
         return
 
     data = await state.get_data()
-    movie_id = data.get("series_movie_id")
+    session = prep_session(data)
+    movie_id = session["movie_id"]
     if not movie_id:
         await callback.answer()
         return
 
-    movie_id = int(movie_id)
-    season = int(data.get("series_season") or 1) + 1
-    await state.update_data(series_season=season)
+    season = int(session["season"] or 1) + 1
+    await state.update_data(series_season=season, prep_season=season)
 
-    await callback.message.answer(
-        text=tr("admin_series_season_now", lang, season=season),
-        reply_markup=admin_series_upload_keyboard(
-            season, await db.count_episodes(movie_id), lang
-        ),
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=season,
+        kind=session["kind"],
     )
-    await callback.answer()
+    await callback.answer(tr("admin_series_season_now", lang, season=season))
 
 
 @router.callback_query(F.data == "adm:sprev")
@@ -1322,28 +1981,37 @@ async def cb_admin_series_prev_season(
     lang: str,
     state: FSMContext,
 ) -> None:
-    """العودة إلى الموسم السابق أثناء رفع الحلقات."""
+    """
+    العودة إلى الموسم السابق أثناء رفع الحلقات.
+
+    اختصار قديم — الزر الظاهر الآن هو «📂 الموسم الحالي: N (تغيير)»
+    الذي يفتح لوحة اختيار الموسم كاملةً.
+    """
     if not is_admin(callback, settings):
         await callback.answer()
         return
 
     data = await state.get_data()
-    movie_id = data.get("series_movie_id")
+    session = prep_session(data)
+    movie_id = session["movie_id"]
     if not movie_id:
         await callback.answer()
         return
 
-    movie_id = int(movie_id)
-    season = max(1, int(data.get("series_season") or 1) - 1)
-    await state.update_data(series_season=season)
+    season = max(1, int(session["season"] or 1) - 1)
+    await state.update_data(series_season=season, prep_season=season)
 
-    await callback.message.answer(
-        text=tr("admin_series_season_now", lang, season=season),
-        reply_markup=admin_series_upload_keyboard(
-            season, await db.count_episodes(movie_id), lang
-        ),
+    await update_prep_preview(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=season,
+        kind=session["kind"],
     )
-    await callback.answer()
+    await callback.answer(tr("admin_series_season_now", lang, season=season))
 
 
 async def publish_series(
@@ -1372,9 +2040,10 @@ async def publish_series(
     يُمرَّر صراحةً عند النشر من شاشة اختيار القناة (بلا اعتماد على FSM).
     """
     await drain_episode_queue()
+    data = await state.get_data()
+    session = prep_session(data)
     if movie_id is None:
-        data = await state.get_data()
-        movie_id = data.get("series_movie_id")
+        movie_id = session["movie_id"] or data.get("series_movie_id")
     await state.clear()
 
     if not movie_id:
@@ -1391,7 +2060,7 @@ async def publish_series(
             chat_id=chat_id,
             text=tr("admin_series_no_episodes", lang),
             parse_mode="HTML",
-            reply_markup=admin_series_upload_keyboard(1, 0, lang),
+            reply_markup=admin_prep_keyboard(session["season"], lang),
         )
         return False
 
@@ -1402,6 +2071,35 @@ async def publish_series(
             parse_mode="HTML",
         )
         return False
+
+    # البوستر يُنشر مرة واحدة: إن كان العمل منشوراً من قبل فلا يُنشر
+    # بوستر جديد، بل يُحدَّث المنشور الأصلي (وتبقى الحلقات مرتبطة به).
+    if movie.get("is_published") and movie.get("main_message_id"):
+        await refresh_channel_post(bot, settings, db, movie, lang)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=tr("admin_prep_already_published", lang),
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(
+                lang, await db.count_archive_drafts(status="pending")
+            ),
+        )
+        await update_prep_preview(
+            bot=bot,
+            chat_id=chat_id,
+            db=db,
+            state=state,
+            lang=lang,
+            movie_id=movie_id,
+            season=session["season"],
+            kind=session["kind"],
+            preview_chat_id=session["preview_chat_id"],
+            preview_message_id=session["preview_message_id"],
+            persist=False,
+            published=True,
+            note=tr("admin_prep_already_published", lang),
+        )
+        return True
 
     ok, error = await publish_movie(
         bot, settings, db, movie, lang,
@@ -1426,6 +2124,23 @@ async def publish_series(
         reply_markup=admin_menu_keyboard(
             lang, await db.count_archive_drafts(status="pending")
         ),
+    )
+
+    # المعاينة الواحدة تتحوّل إلى بطاقة ما بعد النشر
+    await update_prep_preview(
+        bot=bot,
+        chat_id=chat_id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=session["season"],
+        kind=session["kind"],
+        preview_chat_id=session["preview_chat_id"],
+        preview_message_id=session["preview_message_id"],
+        persist=False,
+        published=True,
+        note=tr("admin_prep_published", lang),
     )
     return True
 
@@ -1633,10 +2348,13 @@ async def cb_admin_start_episodes(
     await state.set_state(AdminFlow.waiting_episodes)
     await state.update_data(staging_movie_id=movie_id, staged_message_ids=[])
 
-    await callback.message.answer(
-        text=tr("admin_episodes_prompt", lang),
-        parse_mode="HTML",
-        reply_markup=admin_episodes_staging_keyboard(0, lang),
+    await start_prep_session(
+        callback=callback,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        movie=movie,
     )
     await callback.answer()
 
@@ -1694,10 +2412,14 @@ async def cb_admin_select_movie(
     await state.set_state(AdminFlow.waiting_episodes)
     await state.update_data(staging_movie_id=movie_id, staged_message_ids=[])
 
-    await callback.message.answer(
-        text=tr("admin_episodes_prompt", lang),
-        parse_mode="HTML",
-        reply_markup=admin_episodes_staging_keyboard(0, lang),
+    movie = await db.get_movie(movie_id)
+    await start_prep_session(
+        callback=callback,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        movie=movie,
     )
     await callback.answer()
 
@@ -1720,7 +2442,8 @@ async def on_admin_episode(
         return
 
     data = await state.get_data()
-    movie_id = data.get("staging_movie_id")
+    session = prep_session(data)
+    movie_id = session["movie_id"] or data.get("staging_movie_id")
     if not movie_id:
         await state.clear()
         return
@@ -1734,9 +2457,6 @@ async def on_admin_episode(
     if not payload["file_id"]:
         await message.answer(
             text=tr("error_media_only", lang),
-            reply_markup=admin_episodes_staging_keyboard(
-                len(await db.get_episodes(movie_id)), lang
-            ),
         )
         return
 
@@ -1749,7 +2469,7 @@ async def on_admin_episode(
             state=state,
             lang=lang,
             movie_id=int(movie_id),
-            season=1,
+            season=int(session["season"] or 1),
             kind="staging",
         )
     )
@@ -1807,6 +2527,10 @@ async def _process_staging_episode(job: EpisodeJob) -> None:
         archive_message_id=archive_message,
         size_mb=round(payload["size"] / (1024 * 1024), 2) if payload["size"] else 0.0,
         duration=message.video.duration if message.video else None,
+        # رقم محدّد يدوياً (من نص الحلقة) ⇒ يظهر بعلامة ✏️ في المعاينة
+        manual_number=1
+        if detected_episode is not None and int(detected_episode) == int(episode_number)
+        else 0,
     )
 
     # إن كان لهذه الرسالة مسودة مفهرسة مسبقاً فهي ليست جديدة:
@@ -1818,16 +2542,21 @@ async def _process_staging_episode(job: EpisodeJob) -> None:
     staged_ids.append(message.message_id)
     await state.update_data(staged_message_ids=staged_ids)
 
-    total = await db.count_episodes(movie_id)
-    await message.answer(
-        text=tr(
-            "admin_episode_received",
-            lang,
-            episode=episode_number,
-            quality=quality,
-            count=total,
-        ),
-        reply_markup=admin_episodes_staging_keyboard(total, lang),
+    # لا يُرجَع الموسم إلى الخلف إن كان الأدمن قد انتقل لموسم أحدث
+    current = await state.get_data()
+    current_season = int(current.get("prep_season") or season)
+    session_season = max(current_season, int(season))
+
+    # معاينة واحدة تتحدّث — بلا رسالة جديدة لكل حلقة
+    await update_prep_preview(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        db=db,
+        state=state,
+        lang=lang,
+        movie_id=movie_id,
+        season=session_season,
+        kind=PREP_KIND_ADD,
     )
 
 
@@ -1864,7 +2593,8 @@ async def finish_staging(
     """
     await drain_episode_queue()
     data = await state.get_data()
-    movie_id = data.get("staging_movie_id")
+    session = prep_session(data)
+    movie_id = session["movie_id"] or data.get("staging_movie_id")
     staged_ids = list(data.get("staged_message_ids") or [])
     await state.clear()
 
@@ -1886,7 +2616,7 @@ async def finish_staging(
     if staged_ids:
         await message.answer(tr("admin_cleaned_chat", lang))
 
-    # تحديث المنشور الأصلي إن كان العمل منشوراً
+    # تحديث المنشور الأصلي إن كان العمل منشوراً (بلا إعادة نشر البوستر)
     if movie.get("is_published"):
         updated = await refresh_channel_post(message.bot, settings, db, movie, lang)
         if updated:
@@ -1898,6 +2628,24 @@ async def finish_staging(
                 title=movie.get("title_en") or movie.get("title_ar")),
         parse_mode="HTML",
     )
+
+    # المعاينة الواحدة تُحدَّث لتبيّن الحالة النهائية (بلا رسالة لكل حلقة)
+    if session["preview_message_id"]:
+        await update_prep_preview(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            db=db,
+            state=state,
+            lang=lang,
+            movie_id=int(movie_id),
+            season=session["season"],
+            kind=session["kind"],
+            preview_chat_id=session["preview_chat_id"],
+            preview_message_id=session["preview_message_id"],
+            persist=False,
+            published=bool(movie.get("is_published")),
+            note=tr("admin_prep_saved", lang, count=await db.count_episodes(movie_id)),
+        )
 
     await send_preview(
         bot=message.bot,
