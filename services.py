@@ -740,9 +740,11 @@ async def deliver_episode(
         )
 
     # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
-    # تُنسخ النسخة بالكيبورد السفلي أولاً (ليتبدّل الكيبورد عند المشاهد)،
-    # ثم تُستبدل أزرار الرسالة بأزرار التنقل المضمّنة.
-    copy_markup = reply_keyboard if reply_keyboard is not None else reply_markup
+    # ملاحظة مهمة: copy_message لا يقبل كيبورداً سفلياً، بل أزراراً
+    # مضمّنة فقط. لذلك تُمرَّر أزرار التنقل (InlineKeyboardMarkup) مع
+    # النسخة، ويُرسَل الكيبورد السفلي مع رسالة الملاحظة المستقلة.
+    # (كان الكيبورد السفلي يُمرَّر للنسخة، فيرفضها تيليجرام ويفشل النسخ
+    #  على البوتات الاحتياطية التي لا يصلح فيها file_id.)
     sent_id: int | None = await copy_from_archive(
         bot=bot,
         settings=settings,
@@ -750,7 +752,7 @@ async def deliver_episode(
         user_id=user_id,
         caption=caption,
         protect_content=protection,
-        reply_markup=copy_markup,
+        reply_markup=reply_markup,
     )
 
     if sent_id is None:
@@ -770,7 +772,7 @@ async def deliver_episode(
                 caption=caption,
                 parse_mode="HTML",
                 protect_content=protection,
-                reply_markup=copy_markup,
+                reply_markup=reply_markup,
             )
             sent_id = sent.message_id
         except TelegramAPIError as exc:
@@ -807,6 +809,9 @@ async def deliver_episode(
                 chat_id=user_id,
                 text=note_text,
                 parse_mode="HTML",
+                # الكيبورد السفلي يتبدّل مع رسالة الملاحظة (نسخ الرسالة
+                # لا يقبل كيبورداً سفلياً).
+                reply_markup=reply_keyboard,
             )
             note_id = int(sent_note.message_id)
         except TelegramAPIError as exc:
