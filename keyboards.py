@@ -1297,60 +1297,6 @@ def admin_reports_keyboard(reports: Sequence[dict[str, Any]], lang: str) -> Inli
     return build_keyboard(rows)
 
 
-def admin_episodes_staging_keyboard(count: int, lang: str) -> InlineKeyboardMarkup:
-    """أزرار أثناء استلام الحلقات."""
-    return build_keyboard(
-        [
-            [
-                styled_button(
-                    f"{tr('admin_episodes_finish_btn', lang)} ({count})",
-                    callback_data="adm:finish_eps",
-                    style=STYLE_SUCCESS,
-                )
-            ],
-            [
-                styled_button(tr("btn_cancel", lang), callback_data="adm:menu"),
-            ],
-        ]
-    )
-
-
-def admin_series_upload_keyboard(season: int, count: int, lang: str) -> InlineKeyboardMarkup:
-    """
-    أزرار رفع حلقات المسلسل بالترتيب.
-
-        * «➕ الانتقال للموسم التالي» و«➖ العودة للموسم السابق»
-          لتغيير رقم الموسم أثناء الرفع.
-        * «✅ إنهاء ونشر المسلسل في القناة» لإنهاء الرفع والنشر.
-    """
-    return build_keyboard(
-        [
-            [
-                styled_button(
-                    tr("admin_series_next_season", lang),
-                    callback_data="adm:snext",
-                    style=STYLE_PRIMARY,
-                )
-            ],
-            [
-                styled_button(
-                    tr("admin_series_prev_season", lang),
-                    callback_data="adm:sprev",
-                    style=STYLE_PRIMARY,
-                )
-            ],
-            [
-                styled_button(
-                    f"{tr('admin_series_finish_publish', lang)} ({int(count)})",
-                    callback_data="adm:spublish",
-                    style=STYLE_SUCCESS,
-                )
-            ],
-            [styled_button(tr("btn_cancel", lang), callback_data="adm:menu")],
-        ]
-    )
-
-
 # ---------------------------------------------------------------------------
 # وضع «تجهيز الحلقات» — معاينة واحدة تتحدّث مع كل حلقة جديدة
 # ---------------------------------------------------------------------------
@@ -1465,6 +1411,36 @@ def admin_prep_episodes_keyboard(
         [styled_button(tr("admin_prep_back_btn", lang), callback_data="adm:prep:refresh", style=STYLE_DANGER)]
     )
     return build_keyboard(rows)
+
+
+def admin_prep_published_keyboard(
+    movie_id: int,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة ما بعد النشر: زر «➕ إضافة حلقات لعمل منشور» فقط.
+
+    لا تُنشر بوستر جديد — الحلقات الجديدة تُضاف إلى المنشور الأصلي
+    فتُحدَّث فقرة الحلقات في المنشور فقط.
+    """
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_btn_add_episodes", lang),
+                    callback_data="adm:episodes",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_prep_back_btn", lang),
+                    callback_data="adm:menu",
+                    style=STYLE_DANGER,
+                )
+            ],
+        ]
+    )
 
 
 def admin_series_results_keyboard(
