@@ -815,17 +815,20 @@ def admin_archive_draft_preview_keyboard(
     )
 
 
-def admin_archive_publish_all_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """أزرار تأكيد النشر الجماعي (أو الإلغاء)."""
+def admin_archive_publish_all_keyboard(
+    lang: str,
+    target: str = "movie",
+) -> InlineKeyboardMarkup:
+    """أزرار تأكيد النشر الجماعي (أو الإلغاء) — مع القناة المختارة."""
     return build_keyboard(
         [
             [
                 styled_button(
                     tr("admin_archive_publish_all_yes", lang),
-                    callback_data="adm:adr:allyes",
+                    callback_data=f"adm:adr:allyes:{target}",
                     style=STYLE_SUCCESS,
                 )
-            ],
+            ]
             [
                 styled_button(
                     tr("admin_archive_publish_all_no", lang),
@@ -1073,6 +1076,13 @@ def admin_settings_keyboard(
             ],
             [
                 styled_button(
+                    tr("admin_btn_channels", lang),
+                    callback_data="adm:channels",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
                     tr("admin_btn_tgl_protection", lang, state=tr(
                         "admin_state_on" if protection_on else "admin_state_off", lang)),
                     callback_data="adm:tgl_protection",
@@ -1091,6 +1101,80 @@ def admin_settings_keyboard(
             ],
         ]
     )
+
+
+# ---------------------------------------------------------------------------
+# قنوات النشر (أفلام / مسلسلات / أنمي)
+# ---------------------------------------------------------------------------
+PUBLISH_TARGET_ORDER: tuple[str, ...] = ("movie", "series", "anime")
+
+
+def admin_channels_keyboard(
+    lang: str,
+    channels: dict[str, str] | None = None,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة قنوات النشر الثلاث — يعرض كل زر القناة الحالية أو «غير مضبوطة».
+
+    الضغط على زر قناة يفتح انتظار إدخال معرّفها (تُحفظ في قاعدة البيانات).
+    """
+    values = channels or {}
+    rows: list[list[InlineKeyboardButton]] = []
+    for target in PUBLISH_TARGET_ORDER:
+        label = tr(f"admin_publish_target_{target}", lang)
+        channel = (values.get(target) or "").strip()
+        text = (
+            f"{label}: {channel}"
+            if channel
+            else f"{label}: {tr('admin_channel_not_set', lang)}"
+        )
+        rows.append(
+            [
+                styled_button(
+                    text,
+                    callback_data=f"adm:ch:{target}",
+                    style=STYLE_PRIMARY,
+                )
+            ]
+        )
+    rows.append(
+        [styled_button(tr("btn_back", lang), callback_data="adm:settings")]
+    )
+    return build_keyboard(rows)
+
+
+def admin_publish_target_keyboard(
+    lang: str,
+    action: str,
+    action_id: int = 0,
+) -> InlineKeyboardMarkup:
+    """
+    أزرار اختيار قناة النشر قبل نشر أي عمل.
+
+    `action` نوع العملية (mv / sr / ad / all) و`action_id` معرّف العمل
+    أو المسودة — ويُمرَّران في callback_data لتنفيذ النشر لاحقاً.
+    """
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            styled_button(
+                tr("admin_publish_target_movie", lang),
+                callback_data=f"adm:pt:{action}:{int(action_id)}:movie",
+                style=STYLE_PRIMARY,
+            ),
+            styled_button(
+                tr("admin_publish_target_series", lang),
+                callback_data=f"adm:pt:{action}:{int(action_id)}:series",
+                style=STYLE_PRIMARY,
+            ),
+            styled_button(
+                tr("admin_publish_target_anime", lang),
+                callback_data=f"adm:pt:{action}:{int(action_id)}:anime",
+                style=STYLE_PRIMARY,
+            ),
+        ],
+        [styled_button(tr("btn_cancel", lang), callback_data="adm:menu")],
+    ]
+    return build_keyboard(rows)
 
 
 def admin_delete_after_keyboard(
