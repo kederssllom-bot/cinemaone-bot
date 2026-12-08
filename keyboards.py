@@ -26,6 +26,7 @@ from aiogram.types import (
 )
 
 from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
+from database import episode_number_of
 from locales import format_delete_duration, reply_text, tr
 from services import primary_title
 
@@ -305,10 +306,12 @@ def episodes_keyboard(
 
     إذا كانت الحلقة متاحة بجودتين فائتين، يفتح الزر قائمة الجودات،
     وإلا يُرسل الملف مباشرةً.
+
+    الرقم المعروض هو الرقم الحقيقي للحلقة المحفوظ (عمود episode_number).
     """
     buttons: list[InlineKeyboardButton] = []
     for episode in episodes:
-        number = int(episode.get("episode") or 0)
+        number = episode_number_of(episode)
         quality = str(episode.get("quality") or "720p")
         label = f"{tr('episode_button', lang, episode=number)} · {quality}"
         buttons.append(
