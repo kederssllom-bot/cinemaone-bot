@@ -32,7 +32,7 @@ from aiogram.types import (
 
 from config import Settings
 from database import episode_number_of
-from locales import escape_html, format_delete_duration, normalize_language, tr
+from locales import escape_html, format_delete_duration, tr
 from tmdb_api import OverviewTranslator, overview_needs_translation
 
 logger = logging.getLogger(__name__)
@@ -1046,13 +1046,8 @@ def build_file_caption(
         if delete_after is None:
             delete_after = 60
         duration = format_delete_duration(int(delete_after), lang)
-        template = (
-            CAPTION_DELETE_WARNING_AR
-            if normalize_language(lang) == "ar"
-            else CAPTION_DELETE_WARNING_EN
-        )
         lines.append("")
-        lines.append(template.format(duration=duration))
+        lines.append(tr("media_delete_warning", lang, duration=duration))
 
     return "\n".join(lines)
 
