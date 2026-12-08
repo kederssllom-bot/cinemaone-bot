@@ -24,6 +24,7 @@ import json
 import logging
 import re
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -164,6 +165,22 @@ EPISODE_ONLY_RE = re.compile(
 )
 
 
+def valid_episode_number(value: int | None) -> int | None:
+    """
+    رقم ترقيم صالح — أكبر من صفر.
+
+    الصفر ليس رقماً صالحاً لأي حلقة أو موسم، فيُعتبر «غير موجود» (None)
+    حتى لا يُحفظ رقم بلا معنى.
+    """
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def extract_season_episode(text: str | None) -> tuple[int | None, int | None]:
     """
     استخراج (رقم الموسم، رقم الحلقة) من نص — كابشن أو اسم ملف.
@@ -171,7 +188,9 @@ def extract_season_episode(text: str | None) -> tuple[int | None, int | None]:
     أمثلة مدعومة:
         S01E03  ·  S1 E3  ·  s01.e03  ·  الحلقة 3  ·  Episode 3  ·  Ep 3  ·  E03
 
-    تعيد (None, None) إن لم يُعثر على أي رقم في النص.
+    تعيد (None, None) إن لم يُعثر على أي رقم في النص. ولا تُخترع أي
+    قيمة افتراضية هنا (لا «1» ولا غيرها): فعند غياب الرقم يتولّى
+    الترقيمَ في طبقة القاعدة — آخر حلقة محفوظة في نفس الموسم + واحد.
     """
     value = (text or "").strip()
     if not value:
@@ -181,9 +200,11 @@ def extract_season_episode(text: str | None) -> tuple[int | None, int | None]:
     combined = SEASON_EPISODE_COMBINED_RE.search(value)
     if combined:
         try:
-            return int(combined.group("season")), int(combined.group("episode"))
+            season = int(combined.group("season"))
+            episode = int(combined.group("episode"))
         except (TypeError, ValueError):
             return None, None
+        return valid_episode_number(season), valid_episode_number(episode)
 
     # 2) كل رقم على حدة: «الموسم 2» و«الحلقة 3»
     episode: int | None = None
@@ -203,7 +224,7 @@ def extract_season_episode(text: str | None) -> tuple[int | None, int | None]:
         except (TypeError, ValueError):
             season = None
 
-    return season, episode
+    return valid_episode_number(season), valid_episode_number(episode)
 
 
 def extract_forward_origin(message: Message) -> tuple[int | None, int | None]:
@@ -911,6 +932,133 @@ async def ensure_series_archive_copy(
     return archive_chat, int(copied.message_id)
 
 
+# ===========================================================================
+# طابور استقبال الحلقات (الرفع بالدفعات)
+# ===========================================================================
+# يرفع الأدمن الحلقات دفعةً واحدة (ألبوم أو رسائل متتالية سريعة)، فيسلّمها
+# aiogram معاً فتُعالَج بالتوازي. وحين يحسب كل معالج رقم الحلقة قبل أن
+# يحفظ سابقه، تخرج كل الحلقات بالرقم نفسه («الحلقة 1» لكل الحلقات).
+#
+# الحل: طابور غير محدود وعامل خلفي واحد يختار الرسائل واحدة تلو الأخرى
+# بالترتيب، فيُحفظ رقم كل حلقة بعد سابقتها: 1، 2، 3 …
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EpisodeJob:
+    """طلب حفظ حلقة واحدة — ينتظر دوره في الطابور."""
+
+    message: Message
+    db: Database
+    settings: Any
+    state: FSMContext
+    lang: str
+    movie_id: int
+    season: int
+    kind: str  # "series" (رفع مسلسل متتالٍ) | "staging" (إضافة حلقات لعمل)
+
+
+_episode_queue: "asyncio.Queue[EpisodeJob]" = asyncio.Queue()
+_episode_worker_task: asyncio.Task | None = None
+
+
+def episode_queue_size() -> int:
+    """عدد الحلقات المنتظرة في الطابور (للتشخيص)."""
+    return _episode_queue.qsize()
+
+
+def _ensure_episode_worker() -> None:
+    """تشغيل العامل الخلفي عند أول طلب (إن لم يكن يعمل)."""
+    global _episode_worker_task
+    if _episode_worker_task is not None and not _episode_worker_task.done():
+        return
+    _episode_worker_task = asyncio.create_task(
+        _episode_worker(), name="episode-intake"
+    )
+    logger.info("بدأ عامل طابور الحلقات.")
+
+
+async def _episode_worker() -> None:
+    """
+    العامل الخلفي: يحفظ الحلقات واحدة تلو الأخرى بالترتيب.
+
+    أي خطأ في حلقة واحدة لا يوقف العامل ولا يُسقط بقية الحلقات.
+    """
+    while True:
+        job = await _episode_queue.get()
+        try:
+            if job.kind == "series":
+                await _process_series_episode(job)
+            else:
+                await _process_staging_episode(job)
+        except asyncio.CancelledError:  # pragma: no cover - إيقاف
+            raise
+        except Exception as exc:  # pragma: no cover - حماية العامل
+            logger.error(
+                "خطأ أثناء حفظ الحلقة %s: %s",
+                getattr(job.message, "message_id", "?"),
+                exc,
+            )
+        finally:
+            _episode_queue.task_done()
+
+
+async def enqueue_episode(job: EpisodeJob) -> None:
+    """وضع الحلقة في الطابور لتُعالَج بالترتيب مع بقية الدفعة."""
+    _ensure_episode_worker()
+    _episode_queue.put_nowait(job)
+    logger.debug(
+        "أُضيفت الحلقة %s إلى طابور الحلقات (%d منتظر).",
+        getattr(job.message, "message_id", "?"),
+        _episode_queue.qsize(),
+    )
+
+
+async def drain_episode_queue() -> None:
+    """
+    انتظار انتهاء كل الحلقات المنتظرة في الطابور.
+
+    تُستدعى قبل النشر أو قبل إنهاء الدفعة، حتى لا يُنشر عملٌ وحلقاته
+    لم تُحفظ بعد.
+    """
+    await _episode_queue.join()
+
+
+async def stop_episode_worker() -> None:
+    """إيقاف العامل الخلفي عند إغلاق البوت."""
+    global _episode_worker_task
+    if _episode_worker_task is None:
+        return
+    _episode_worker_task.cancel()
+    try:
+        await _episode_worker_task
+    except (asyncio.CancelledError, Exception):  # pragma: no cover - إيقاف
+        pass
+    _episode_worker_task = None
+
+
+async def resolve_episode_number(
+    db: Database,
+    movie_id: int,
+    season: int,
+    detected: int | None,
+) -> int:
+    """
+    رقم الحلقة النهائي.
+
+        * إن وُجد رقم في النص (كابشن أو اسم ملف) يُستخدم كما هو.
+        * إن لم يوجد رقم ⇒ آخر حلقة محفوظة في نفس الموسم + واحد.
+        * وإن كان الرقم مستخدماً في الموسم نفسه ⇒ ترقيم تلقائي متسلسل.
+
+    لا يوجد هنا أي رقم ثابت — كل الأرقام مشتقّة من المحفوظ فعلاً.
+    """
+    if detected is not None and int(detected) > 0:
+        existing = await db.get_episode_by_number(movie_id, season, int(detected))
+        if existing is None:
+            return int(detected)
+    return await db.next_episode_number(movie_id, season)
+
+
 @router.message(AdminFlow.waiting_series_episodes)
 async def on_admin_series_episode(
     message: Message,
@@ -961,6 +1109,41 @@ async def on_admin_series_episode(
         )
         return
 
+    # الحلقات المرسلة دفعةً واحدة تُوضع في طابور يُعالَج بالترتيب،
+    # فلا يسبق بعضها بعضاً في الترقيم (كانت كلها تخرج بالرقم نفسه).
+    await enqueue_episode(
+        EpisodeJob(
+            message=message,
+            db=db,
+            settings=settings,
+            state=state,
+            lang=lang,
+            movie_id=movie_id,
+            season=season,
+            kind="series",
+        )
+    )
+
+
+async def _process_series_episode(job: EpisodeJob) -> None:
+    """
+    حفظ حلقة واحدة من طابور الرفع المتتالي (المسلسلات).
+
+    تُستدعى من العامل الخلفي: رسائل الدفعة تُعالَج واحدة تلو الأخرى
+    بالترتيب، فيُحسب رقم كل حلقة بعد حفظ سابقتها.
+    """
+    message = job.message
+    db = job.db
+    settings = job.settings
+    lang = job.lang
+    state = job.state
+    movie_id = job.movie_id
+    season = job.season
+
+    payload = media_payload(message)
+    if not payload["file_id"]:
+        return
+
     # نسخة داخل قناة الأرشيف (تعمل مع البوتات الثلاثة)
     archive_chat, archive_message = await ensure_series_archive_copy(
         bot=message.bot,
@@ -977,15 +1160,10 @@ async def on_admin_series_episode(
     if detected_season:
         season = int(detected_season)
 
-    if detected_episode is None:
-        # لا رقم حلقة في النص ولا في اسم الملف ⇒ ترقيم تلقائي متسلسل
-        episode_number = await db.next_episode_number(movie_id, season)
-    else:
-        episode_number = int(detected_episode)
-        # لا تكرار لرقم الحلقة نفسه داخل الموسم (إعادة رفع نفس الحلقة)
-        existing = await db.get_episode_by_number(movie_id, season, episode_number)
-        if existing is not None:
-            episode_number = await db.next_episode_number(movie_id, season)
+    # رقم موجود في النص ⇒ يُستخدم، وإلا ⇒ آخر حلقة محفوظة في نفس الموسم + 1
+    episode_number = await resolve_episode_number(
+        db, movie_id, season, detected_episode
+    )
 
     quality = detect_quality(payload["name"] or message.caption or "")
 
@@ -993,6 +1171,7 @@ async def on_admin_series_episode(
         movie_id,
         season=season,
         episode=episode_number,
+        episode_number=episode_number,
         title=episode_title(message),
         quality=quality,
         file_id=payload["file_id"],
@@ -1097,7 +1276,11 @@ async def publish_series(
 
     تُنشر البطاقة بأزرار المشاهدة الثلاثة:
     «📺 مشاهدة المسلسل» و«📥 السيرفر الرئيسي» و«🔄 سيرفر احتياطي».
+
+    تُنتظر أولاً الحلقات المحفوظة في الطابور (لو أُرسلت دفعةً واحدة)
+    حتى لا يُنشر المسلسل وحلقاته ناقصة.
     """
+    await drain_episode_queue()
     data = await state.get_data()
     movie_id = data.get("series_movie_id")
     await state.clear()
@@ -1438,8 +1621,47 @@ async def on_admin_episode(
         )
         return
 
-    season = 1
-    episode_number = await db.next_episode_number(movie_id, season)
+    # الدفعة الواحدة تُعالَج بالترتيب عبر الطابور (رقم كل حلقة بعد سابقتها)
+    await enqueue_episode(
+        EpisodeJob(
+            message=message,
+            db=db,
+            settings=settings,
+            state=state,
+            lang=lang,
+            movie_id=int(movie_id),
+            season=1,
+            kind="staging",
+        )
+    )
+
+
+async def _process_staging_episode(job: EpisodeJob) -> None:
+    """حفظ حلقة واحدة من طابور إضافة الحلقات (عمل منشور سابقاً)."""
+    message = job.message
+    db = job.db
+    settings = job.settings
+    lang = job.lang
+    state = job.state
+    movie_id = job.movie_id
+    season = job.season
+
+    payload = media_payload(message)
+    if not payload["file_id"]:
+        return
+
+    # --- رقم الموسم والحلقة: من الكابشن أولاً ثم من اسم الملف ---
+    detected_season, detected_episode = extract_season_episode(message.caption)
+    if detected_episode is None:
+        detected_season, detected_episode = extract_season_episode(payload["name"])
+    if detected_season:
+        season = int(detected_season)
+
+    # رقم موجود في النص ⇒ يُستخدم، وإلا ⇒ آخر حلقة محفوظة في نفس الموسم + 1
+    episode_number = await resolve_episode_number(
+        db, movie_id, season, detected_episode
+    )
+
     quality = detect_quality(payload["name"] or message.caption or "")
     archive_chat, archive_message = extract_forward_origin(message)
 
@@ -1453,10 +1675,11 @@ async def on_admin_episode(
             message=message,
         )
 
-    episode_id = await db.add_episode(
+    await db.add_episode(
         movie_id,
         season=season,
         episode=episode_number,
+        episode_number=episode_number,
         title=episode_title(message),
         quality=quality,
         file_id=payload["file_id"],
@@ -1471,6 +1694,7 @@ async def on_admin_episode(
     # تُوسم «مرتبطة» فتختفي من قائمة المسودات الجاهزة (تفادياً للتكرار).
     await db.link_archive_draft(archive_chat, archive_message)
 
+    data = await state.get_data()
     staged_ids = list(data.get("staged_message_ids") or [])
     staged_ids.append(message.message_id)
     await state.update_data(staged_message_ids=staged_ids)
@@ -1514,10 +1738,12 @@ async def finish_staging(
     """
     إنهاء استلام الحلقات:
 
-        1. حذف نسخ الحلقات من محادثة الأدمن لإبقائها نظيفة.
-        2. تحديث المنشور الأصلي في القناة إن كان العمل منشوراً مسبقاً.
-        3. عرض معاينة كاملة قبل النشر.
+        1. انتظار حفظ بقية الحلقات الموجودة في الطابور (لو دفعةً واحدة).
+        2. حذف نسخ الحلقات من محادثة الأدمن لإبقائها نظيفة.
+        3. تحديث المنشور الأصلي في القناة إن كان العمل منشوراً مسبقاً.
+        4. عرض معاينة كاملة قبل النشر.
     """
+    await drain_episode_queue()
     data = await state.get_data()
     movie_id = data.get("staging_movie_id")
     staged_ids = list(data.get("staged_message_ids") or [])
@@ -2616,10 +2842,18 @@ async def publish_archive_draft(
         tmdb_id=draft.get("tmdb_id"),
     )
 
+    # رقم الحلقة: من المسودة إن وُجد رقم، وإلا ⇒ آخر حلقة محفوظة
+    # في نفس الموسم + واحد (بلا أي رقم ثابت).
+    season = int(draft.get("season") or 1)
+    episode_number = await resolve_episode_number(
+        db, movie_id, season, valid_episode_number(draft.get("episode"))
+    )
+
     await db.add_episode(
         movie_id,
-        season=int(draft.get("season") or 1),
-        episode=int(draft.get("episode") or 1),
+        season=season,
+        episode=episode_number,
+        episode_number=episode_number,
         title=None,
         quality=draft.get("quality") or "720p",
         file_id=draft.get("file_id"),
