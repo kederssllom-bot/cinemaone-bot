@@ -31,6 +31,7 @@ from aiogram.types import (
 )
 
 from config import Settings
+from database import episode_number_of
 from locales import escape_html, format_delete_duration, normalize_language, tr
 from tmdb_api import OverviewTranslator, overview_needs_translation
 
@@ -949,7 +950,8 @@ def pick_best_episode(episodes: Sequence[dict[str, Any]]) -> dict[str, Any] | No
         key=lambda ep: (
             -episode_quality_rank(str(ep.get("quality") or "")),
             int(ep.get("season") or 1),
-            int(ep.get("episode") or 0),
+            # الرقم الحقيقي للحلقة (عمود episode_number) لا رقم ثابت
+            episode_number_of(ep),
             int(ep.get("id") or 0),
         ),
     )[0]
@@ -999,15 +1001,20 @@ def build_file_caption(
     title = escape_html(primary_title(movie))
     quality = escape_html(episode.get("quality") or "720p")
     season = int(episode.get("season") or 1)
-    number = int(episode.get("episode") or 0)
+    # الرقم الحقيقي للحلقة من عمود episode_number (وليس رقماً ثابتاً)
+    number = episode_number_of(episode)
     is_series = movie.get("media_type") == "tv"
 
     if is_series:
         lines = [
             f"📺 <b>{title}</b>",
-            f"📂 الموسم {season} | 🎬 الحلقة {number}",
-            f"🎞️ الجودة: {quality}",
         ]
+        if number > 0:
+            lines.append(f"📂 الموسم {season} | 🎬 الحلقة {number}")
+        else:
+            # لا رقم محفوظ ⇒ لا نخترع رقماً (الرقم يظهر بعد حفظ الحلقات)
+            lines.append(f"📂 الموسم {season}")
+        lines.append(f"🎞️ الجودة: {quality}")
     else:
         lines = [
             f"🎬 <b>{title}</b>",
