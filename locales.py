@@ -1357,6 +1357,17 @@ TEXT: dict[str, dict[str, str]] = {
             "watch it whenever you like 🎬"
         ),
     },
+    "media_protection_note": {
+        "ar": (
+            "🔒 ملاحظة: هذه النسخة محميّة — لا يمكن تحويلها أو حفظها، "
+            "وسيُحذف الفيديو تلقائياً بعد {duration} لحماية القناة 🎬"
+        ),
+        "en": (
+            "🔒 Note: this copy is protected — it cannot be forwarded or saved, "
+            "and the video will be deleted automatically after {duration} to "
+            "protect the channel 🎬"
+        ),
+    },
     "media_delete_warning": {
         "ar": (
             "⏳ تنبيه: سيُحذف هذا الفيديو تلقائياً من البوت بعد {duration} "
