@@ -1692,13 +1692,11 @@ TEXT: dict[str, dict[str, str]] = {
     },
     "admin_prep_hint": {
         "ar": (
-            "📂 الموسم الحالي: {season}\n"
             "أرسل الحلقات بالترتيب (فيديو أو إعادة توجيه) — كل حلقة تُضاف "
             "إلى هذه المعاينة فوراً، والحلقات بلا أرقام تُرقَّم تلقائياً "
             "حسب ترتيب الإرسال."
         ),
         "en": (
-            "📂 Current season: {season}\n"
             "Send the episodes in order (video or forward) — every episode "
             "shows up in this preview right away, and episodes without "
             "numbers are numbered automatically by send order."
