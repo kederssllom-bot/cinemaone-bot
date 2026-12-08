@@ -358,6 +358,55 @@ def season_episodes(
     return sorted(selected, key=lambda ep: episode_number_of(ep))
 
 
+def episode_nav_targets(
+    episodes: Sequence[dict[str, Any]],
+    season: int,
+    episode_id: int,
+) -> tuple[int | None, int | None]:
+    """
+    حساب الحلقة السابقة والتالية لأزرار التنقل تحت الفيديو.
+
+    * السابقة: الحلقة السابقة في نفس الموسم — وتُخفى عند أول حلقة
+      في الموسم (فلا يظهر زر «السابقة» عند الحلقة الأولى).
+    * التالية: الحلقة التالية في نفس الموسم، فإن كانت الحالية آخر حلقة
+      في الموسم وكان هناك موسم بعده فتنتقل إلى أول حلقة فيه.
+
+    كل ذلك اعتماداً على الأرقام الحقيقية للحلقات (عمود episode_number).
+    """
+    selected = season_episodes(episodes, season)
+    index = next(
+        (
+            position
+            for position, item in enumerate(selected)
+            if int(item.get("id") or 0) == int(episode_id)
+        ),
+        -1,
+    )
+    if index < 0:
+        return None, None
+
+    prev_episode_id = int(selected[index - 1]["id"]) if index > 0 else None
+
+    next_episode_id: int | None = None
+    if index + 1 < len(selected):
+        next_episode_id = int(selected[index + 1]["id"])
+    else:
+        # آخر حلقة في الموسم → أول حلقة في الموسم التالي (إن وُجد)
+        later_seasons = sorted(
+            {
+                int(item.get("season") or 1)
+                for item in episodes
+                if int(item.get("season") or 1) > int(season)
+            }
+        )
+        if later_seasons:
+            next_season_episodes = season_episodes(episodes, later_seasons[0])
+            if next_season_episodes:
+                next_episode_id = int(next_season_episodes[0]["id"])
+
+    return prev_episode_id, next_episode_id
+
+
 async def open_series_seasons(
     bot: Any,
     db: Database,
@@ -521,7 +570,9 @@ async def play_season_first_episode(
     )
 
     first = selected[0]
-    next_episode_id = int(selected[1]["id"]) if len(selected) > 1 else None
+    prev_episode_id, next_episode_id = episode_nav_targets(
+        episodes, season, int(first.get("id") or 0)
+    )
 
     return await play_series_episode(
         bot=bot,
@@ -1558,23 +1609,15 @@ async def cb_series_nav(
         return
 
     season = int(episode.get("season") or 1)
-    selected = season_episodes(await db.get_episodes(movie_id), season)
-    index = next(
-        (
-            position
-            for position, item in enumerate(selected)
-            if int(item.get("id") or 0) == episode_id
-        ),
-        -1,
+    episodes = await db.get_episodes(movie_id)
+    prev_episode_id, next_episode_id = episode_nav_targets(
+        episodes, season, episode_id
     )
-    if index < 0:
+    if prev_episode_id is None and next_episode_id is None and not season_episodes(
+        episodes, season
+    ):
         await callback.answer(tr("episode_unavailable", lang), show_alert=True)
         return
-
-    prev_episode_id = int(selected[index - 1]["id"]) if index > 0 else None
-    next_episode_id = (
-        int(selected[index + 1]["id"]) if index + 1 < len(selected) else None
-    )
 
     await state.update_data(series_movie_id=int(movie_id), series_season=season)
 
@@ -1801,6 +1844,19 @@ async def send_episode_file(
 
     await callback.answer(tr("sending_file", lang))
 
+    # أزرار التنقل تحت كل حلقة يشاهدها المستخدم:
+    # «⬅️ الحلقة السابقة» و«الحلقة التالية ➡️» حسب موقع الحلقة الحقيقي.
+    episodes = await db.get_episodes(movie_id)
+    season = int(episode.get("season") or 1)
+    prev_episode_id, next_episode_id = episode_nav_targets(
+        episodes, season, int(episode.get("id") or 0)
+    )
+    nav_markup = None
+    if prev_episode_id or next_episode_id:
+        nav_markup = episode_nav_keyboard(
+            movie_id, prev_episode_id, next_episode_id, lang
+        )
+
     delivered = await deliver_episode(
         bot=callback.bot,
         settings=settings,
@@ -1809,6 +1865,8 @@ async def send_episode_file(
         lang=lang,
         db=db,
         movie=movie,
+        reply_markup=nav_markup,
+        reply_keyboard=episodes_reply_keyboard(lang) if nav_markup else None,
     )
     if delivered is None:
         # تم الحجب بسبب عدم الاشتراك — أُرسلت رسالة الطلب مسبقاً
