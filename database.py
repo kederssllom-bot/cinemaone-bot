@@ -806,6 +806,24 @@ class Database:
         rows = await self._fetch_all(query, params)
         return [self._hydrate_movie(row) for row in rows]
 
+    async def list_top_rated(self, limit: int = 10) -> list[dict[str, Any]]:
+        """
+        الأعمال المنشورة الأعلى تقييماً (لزر «🔥 الأعلى تقييماً»).
+
+        تُرتَّب تنازلياً حسب تقييم TMDB ثم حسب عدد المشاهدات. قراءة
+        فقط — لا تُغيّر أي بيانات.
+        """
+        rows = await self._fetch_all(
+            """
+            SELECT * FROM movies
+             WHERE is_published = 1
+             ORDER BY rating DESC, view_count DESC, id DESC
+             LIMIT ?
+            """,
+            (int(limit),),
+        )
+        return [self._hydrate_movie(row) for row in rows]
+
     async def search_movies(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         """بحث نصي في الاسم العربي والإنجليزي."""
         pattern = f"%{query.strip()}%"
