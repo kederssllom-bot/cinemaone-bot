@@ -1248,6 +1248,142 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "⚠️ فشل إرسال النسخة الاحتياطية: {error}",
         "en": "⚠️ Sending the backup failed: {error}",
     },
+    # ----------------------------------------------------------------------
+    # قنوات النشر (أفلام / مسلسلات / أنمي) ونوع العمل
+    # ----------------------------------------------------------------------
+    "admin_btn_channels": {
+        "ar": "🎬📺🎌 قنوات النشر",
+        "en": "🎬📺🎌 Publish channels",
+    },
+    "admin_channels_title": {
+        "ar": "🎬 <b>قنوات النشر</b>\n\n{lines}\n\n{note}",
+        "en": "🎬 <b>Publish channels</b>\n\n{lines}\n\n{note}",
+    },
+    "admin_channels_note": {
+        "ar": (
+            "تُضبط هنا قنوات نشر الأفلام والمسلسلات والأنمي، وتُحفظ في قاعدة "
+            "البيانات. اضغط على أي قناة لتغيير معرّفها."
+        ),
+        "en": (
+            "Set here the publishing channels for movies, series and anime — saved "
+            "in the database. Tap a channel to change its id."
+        ),
+    },
+    "admin_channel_line": {
+        "ar": "• {label}: {value}",
+        "en": "• {label}: {value}",
+    },
+    "admin_channel_not_set": {
+        "ar": "غير مضبوطة",
+        "en": "not set",
+    },
+    "admin_channel_prompt": {
+        "ar": (
+            "📡 أرسل معرّف <b>{label}</b>:\n"
+            "• رقم القناة (مثل <code>-1001234567890</code>)\n"
+            "• أو اسم المستخدم (مثل <code>@CinemaOne_Movies</code>)\n\n"
+            "يجب أن يكون البوت مشرفاً في القناة."
+        ),
+        "en": (
+            "📡 Send the id of <b>{label}</b>:\n"
+            "• channel id (e.g. <code>-1001234567890</code>)\n"
+            "• or username (e.g. <code>@CinemaOne_Movies</code>)\n\n"
+            "The bot must be an admin of that channel."
+        ),
+    },
+    "admin_channel_invalid": {
+        "ar": (
+            "⚠️ تعذّر التحقق من القناة — تأكد من المعرّف ومن أن البوت "
+            "مشرف فيها."
+        ),
+        "en": (
+            "⚠️ Could not verify the channel — check the id and make sure the "
+            "bot is an admin there."
+        ),
+    },
+    "admin_channel_not_admin": {
+        "ar": (
+            "⚠️ تنبيه: البوت ليس مشرفاً في هذه القناة — قد يفشل النشر فيها."
+        ),
+        "en": (
+            "⚠️ Warning: the bot is not an admin of this channel — publishing "
+            "there may fail."
+        ),
+    },
+    "admin_channel_saved": {
+        "ar": "✅ حُفظت {label}: <code>{channel}</code>",
+        "en": "✅ Saved {label}: <code>{channel}</code>",
+    },
+    "admin_publish_target_movie": {
+        "ar": "🎬 قناة الأفلام",
+        "en": "🎬 Movies channel",
+    },
+    "admin_publish_target_series": {
+        "ar": "📺 قناة المسلسلات",
+        "en": "📺 Series channel",
+    },
+    "admin_publish_target_anime": {
+        "ar": "🎌 قناة الأنمي",
+        "en": "🎌 Anime channel",
+    },
+    "admin_publish_choose_channel": {
+        "ar": (
+            "📡 <b>اختر قناة نشر «{title}»</b>\n\n"
+            "الزر يحدّد القناة ونوع العمل (فيلم / مسلسل / أنمي):"
+        ),
+        "en": (
+            "📡 <b>Choose the channel for «{title}»</b>\n\n"
+            "The button sets both the channel and the work type "
+            "(movie / series / anime):"
+        ),
+    },
+    "admin_publish_choose_channel_all": {
+        "ar": (
+            "📡 <b>اختر قناة نشر كل الأعمال الجاهزة ({count})</b>\n\n"
+            "الزر يحدّد القناة ونوع العمل (فيلم / مسلسل / أنمي):"
+        ),
+        "en": (
+            "📡 <b>Choose the channel for all ready works ({count})</b>\n\n"
+            "The button sets both the channel and the work type "
+            "(movie / series / anime):"
+        ),
+    },
+    "admin_publish_channel_fallback": {
+        "ar": (
+            "⚠️ {label} غير مضبوطة — نُشر العمل في القناة الرئيسية. "
+            "اضبطها من ⚙️ إعدادات النظام ← 🎬📺🎌 قنوات النشر."
+        ),
+        "en": (
+            "⚠️ {label} is not set — the work was published to the main channel. "
+            "Set it in ⚙️ System settings ← 🎬📺🎌 Publish channels."
+        ),
+    },
+    "admin_channel_missing": {
+        "ar": (
+            "⚠️ لا توجد قناة نشر — اضبط القنوات من ⚙️ إعدادات النظام ← "
+            "🎬📺🎌 قنوات النشر."
+        ),
+        "en": (
+            "⚠️ No publishing channel — set them in ⚙️ System settings ← "
+            "🎬📺🎌 Publish channels."
+        ),
+    },
+    "admin_published_to": {
+        "ar": "✅ نُشر «{title}» في {channel}",
+        "en": "✅ «{title}» published to {channel}",
+    },
+    "admin_work_type_movie": {
+        "ar": "فيلم",
+        "en": "Movie",
+    },
+    "admin_work_type_series": {
+        "ar": "مسلسل",
+        "en": "Series",
+    },
+    "admin_work_type_anime": {
+        "ar": "أنمي",
+        "en": "Anime",
+    },
     "admin_settings_title": {
         "ar": "⚙️ <b>إعدادات النظام</b>\n\n{lines}",
         "en": "⚙️ <b>System settings</b>\n\n{lines}",
@@ -1259,6 +1395,10 @@ TEXT: dict[str, dict[str, str]] = {
     "admin_settings_line_backup": {
         "ar": "💾 النسخ الاحتياطي التلقائي: {state}",
         "en": "💾 Automatic backup: {state}",
+    },
+    "admin_settings_line_channels": {
+        "ar": "🎬📺🎌 قنوات النشر: {count} من 3 مضبوطة",
+        "en": "🎬📺🎌 Publish channels: {count} of 3 set",
     },
     "admin_backup_role": {
         "ar": "ℹ️ هذا البوت في وضع الخدمة (backup). عملية النشر متاحة في البوت الأساسي فقط.",
