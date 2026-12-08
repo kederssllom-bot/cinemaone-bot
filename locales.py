@@ -1712,6 +1712,10 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "🗂 الموسم {season}: {episodes}",
         "en": "🗂 Season {season}: {episodes}",
     },
+    "admin_prep_episode_btn": {
+        "ar": "الحلقة {number}",
+        "en": "Episode {number}",
+    },
     "admin_prep_episode_auto": {
         "ar": "✅ {number}",
         "en": "✅ {number}",

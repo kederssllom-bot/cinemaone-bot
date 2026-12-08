@@ -1351,6 +1351,122 @@ def admin_series_upload_keyboard(season: int, count: int, lang: str) -> InlineKe
     )
 
 
+# ---------------------------------------------------------------------------
+# وضع «تجهيز الحلقات» — معاينة واحدة تتحدّث مع كل حلقة جديدة
+# ---------------------------------------------------------------------------
+def admin_prep_keyboard(
+    season: int,
+    lang: str,
+    *,
+    can_publish: bool = True,
+) -> InlineKeyboardMarkup:
+    """
+    أزرار وضع تجهيز الحلقات.
+
+        * «📂 الموسم الحالي: N (تغيير)» — يعرض الموسم الجاري ويتيح تغييره.
+        * «🗑️ حذف آخر حلقة» و«✏️ تعديل رقم حلقة».
+        * «✅ إنهاء ونشر» لعمل جديد، أو «✅ حفظ الحلقات» لعمل منشور
+          (تُحدَّث حلقاته دون إعادة نشر البوستر).
+    """
+    finish_key = "admin_prep_finish_publish_btn" if can_publish else "admin_prep_finish_save_btn"
+    return build_keyboard(
+        [
+            [
+                styled_button(
+                    tr("admin_prep_current_season_btn", lang, season=int(season)),
+                    callback_data="adm:prep:season",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_prep_delete_last_btn", lang),
+                    callback_data="adm:prep:del_last",
+                    style=STYLE_DANGER,
+                ),
+                styled_button(
+                    tr("admin_prep_edit_number_btn", lang),
+                    callback_data="adm:prep:edit",
+                    style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(
+                    tr(finish_key, lang),
+                    callback_data="adm:prep:finish",
+                    style=STYLE_SUCCESS,
+                )
+            ],
+            [
+                styled_button(
+                    tr("admin_prep_cancel_btn", lang),
+                    callback_data="adm:prep:cancel",
+                    style=STYLE_DANGER,
+                )
+            ],
+        ]
+    )
+
+
+def admin_prep_season_keyboard(
+    seasons: Sequence[int],
+    current: int,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    لوحة اختيار الموسم داخل وضع تجهيز الحلقات.
+
+    الموسم الجاري يحمل علامة ✅، وكل موسم زرٌّ يغيّر الموسم الحالي
+    (الحلقات الجديدة تُحفظ فيه).
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for season in seasons:
+        label = tr("admin_prep_season_btn", lang, season=int(season))
+        if int(season) == int(current):
+            label = "✅ " + label
+        row.append(
+            styled_button(
+                label,
+                callback_data=f"adm:prep:season:{int(season)}",
+                style=STYLE_PRIMARY,
+            )
+        )
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [styled_button(tr("admin_prep_back_btn", lang), callback_data="adm:prep:refresh", style=STYLE_DANGER)]
+    )
+    return build_keyboard(rows)
+
+
+def admin_prep_episodes_keyboard(
+    episodes: Sequence[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup:
+    """
+    قائمة حلقات الموسم الجاري — لاختيار الحلقة التي يُعدَّل رقمها.
+    """
+    buttons: list[InlineKeyboardButton] = []
+    for episode in episodes:
+        number = episode_number_of(episode)
+        buttons.append(
+            styled_button(
+                tr("admin_prep_episode_btn", lang, number=number),
+                callback_data=f"adm:prep:pick:{int(episode['id'])}",
+                style=STYLE_PRIMARY,
+            )
+        )
+    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
+    rows.append(
+        [styled_button(tr("admin_prep_back_btn", lang), callback_data="adm:prep:refresh", style=STYLE_DANGER)]
+    )
+    return build_keyboard(rows)
+
+
 def admin_series_results_keyboard(
     results: Sequence[dict[str, Any]],
     lang: str,
