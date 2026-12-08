@@ -319,6 +319,13 @@ class AdminFilter:
 
 
 def is_admin(event: Message | CallbackQuery, settings: Settings) -> bool:
-    """دالة مساعدة بسيطة للتحقق من هوية الأدمن داخل المعالجات."""
+    """
+    هل المستخدم هو الأدمن؟
+
+    ولوحة الأدمن متاحة على البوت الرسمي (primary) فقط — فالبوتان
+    الاحتياطيان يعرضان واجهة المشاهد نفسها بلا أي لوحة إدارة.
+    """
     user = event.from_user
-    return bool(user and user.id == settings.admin_id)
+    if not (user and user.id == settings.admin_id):
+        return False
+    return bool(getattr(settings, "is_primary", True))
