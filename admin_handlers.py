@@ -44,7 +44,7 @@ from aiogram.types import (
 from archive_parser import parse_media_name
 from archive_watcher import lookup_tmdb_media
 from bulk_import import import_rows, parse_csv
-from config import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS
+from config import STYLE_DANGER
 from database import (
     WORK_TYPE_ANIME,
     WORK_TYPE_MOVIE,
@@ -148,7 +148,6 @@ class AdminFlow(StatesGroup):
     waiting_series_search = State()   # انتظار اسم المسلسل الجديد (بحث TMDB)
     waiting_series_episodes = State()  # رفع حلقات المسلسل بالترتيب
     waiting_prep_number = State()      # إدخال رقم حلقة جديد (تعديل رقم حلقة)
-    waiting_prep_season = State()      # اختيار الموسم داخل وضع تجهيز الحلقات
 
 
 # ---------------------------------------------------------------------------
@@ -1194,7 +1193,7 @@ def prep_session(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def prep_episode_label(episode: dict[str, Any], lang: str) -> str:
-    """وسم الحلقة داخل المعاينة: ✅ ترقيم تلقائي / ✏️ رقم محدّد يدوياً."""
+    """وسم الحلقة داخل المعاينة: ✅ حلقة محفوظة / ✏️ رقمها عدّله الأدمن."""
     number = episode_number_of(episode)
     key = (
         "admin_prep_episode_manual"
