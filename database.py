@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS movies (
     code              TEXT    NOT NULL UNIQUE,
     tmdb_id           INTEGER,
     media_type        TEXT    NOT NULL DEFAULT 'movie',
+    work_type         TEXT    NOT NULL DEFAULT 'movie',
     title_ar          TEXT    NOT NULL,
     title_en          TEXT,
     year              INTEGER,
@@ -270,7 +271,12 @@ CREATE INDEX IF NOT EXISTS idx_episodes_archive ON episodes(archive_chat_id, arc
 
 # الأعمدة التي يجب أن توجد في جداولها (تُضاف تلقائياً إن كانت ناقصة)
 EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
-    "movies": {"overview_en": "TEXT NOT NULL DEFAULT ''"},
+    # عمود نوع العمل (فيلم/مسلسل/أنمي) — يُضاف بلا حذف أي بيانات قائمة،
+    # والأعمال القديمة تبقى «فيلم» (القيمة الافتراضية).
+    "movies": {
+        "overview_en": "TEXT NOT NULL DEFAULT ''",
+        "work_type": "TEXT NOT NULL DEFAULT 'movie'",
+    },
     "users": {
         "pending_movie_code": "TEXT",
         "pending_movie_id": "BIGINT",
@@ -315,6 +321,32 @@ def episode_number_of(episode: Any) -> int:
         if number > 0:
             return number
     return 0
+
+
+# ---------------------------------------------------------------------------
+# نوع العمل (فيلم / مسلسل / أنمي)
+# ---------------------------------------------------------------------------
+# يُحفظ في العمود work_type بجدول الأعمال، وقيمته الافتراضية «فيلم»
+# فتُعتبر كل الأعمال القديمة أفلاماً دون أي تعديل على بياناتها.
+WORK_TYPE_MOVIE = "movie"
+WORK_TYPE_SERIES = "series"
+WORK_TYPE_ANIME = "anime"
+WORK_TYPES: tuple[str, ...] = (WORK_TYPE_MOVIE, WORK_TYPE_SERIES, WORK_TYPE_ANIME)
+
+
+def normalize_work_type(value: Any) -> str:
+    """
+    توحيد نوع العمل إلى إحدى القيم الثلاث: فيلم / مسلسل / أنمي.
+
+    أي قيمة غير معروفة (أو فارغة) تُعتبر «فيلم» — وهو نفس سلوك
+    الأعمال القديمة التي لا تحمل نوعاً محفوظاً.
+    """
+    text = str(value or "").strip().lower()
+    if text in {WORK_TYPE_SERIES, "tv", "series"}:
+        return WORK_TYPE_SERIES
+    if text in {WORK_TYPE_ANIME, "anime"}:
+        return WORK_TYPE_ANIME
+    return WORK_TYPE_MOVIE
 
 
 class Database:
@@ -804,6 +836,7 @@ class Database:
             "poster_path", "backdrop_path", "rating", "genres", "runtime",
             "total_seasons", "total_episodes", "servers", "is_published",
             "main_chat_id", "main_message_id", "tmdb_id", "custom_caption",
+            "work_type", "media_type",
         }
         updates: dict[str, Any] = {}
         for key, value in fields.items():
@@ -838,6 +871,23 @@ class Database:
             """,
             (chat_id, message_id, to_iso(utcnow()), movie_id),
         )
+
+    async def set_movie_work_type(self, movie_id: int, work_type: str) -> str:
+        """
+        حفظ نوع العمل (فيلم/مسلسل/أنمي) وإرجاع القيمة المحفوظة.
+
+        يُوحَّد النوع أولاً (فهي القيم المعروفة فقط)، فتُحفظ الأنواع
+        القديمة أو المجهولة على أنها «فيلم» — بلا حذف لأي بيانات قائمة.
+        """
+        value = normalize_work_type(work_type)
+        await self._execute(
+            """
+            UPDATE movies SET work_type = ?, updated_at = ? WHERE id = ?
+            """,
+            (value, to_iso(utcnow()), int(movie_id)),
+        )
+        self._notify_mutation("movie")
+        return value
 
     async def get_movie_by_main_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
         row = await self._fetch_one(
