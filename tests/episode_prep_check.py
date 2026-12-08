@@ -32,7 +32,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 # يُستورد smoke_test أولاً لأنه يضبط متغيرات البيئة الوهمية
 # (BOT_TOKEN / ADMIN_ID / ARCHIVE_CHANNEL_ID …) قبل بناء الإعدادات.
-from tests.smoke_test import FakeBot, FakeCallbackQuery, FakeMessage
+from tests.smoke_test import FakeBot, FakeCallbackQuery, FakeMessage, FakeTMDB
 
 import admin_handlers
 from config import settings
@@ -312,6 +312,61 @@ async def main() -> int:
             )
             episodes = await db.get_episodes(movie_id)
             check(len(episodes) == 4, "الحلقات الجديدة أُضيفت إلى العمل المنشور")
+
+            # --- 9) مسار المسلسل الجديد كاملاً ----------------------------------
+            series_state = make_state()
+            series_bot = FakeBot()
+            await series_state.set_state(admin_handlers.AdminFlow.waiting_series_search)
+            await series_state.update_data(series_results=[FakeTMDB().detail])
+            callback = make_callback(series_bot, "adm:spick:0")
+            await admin_handlers.cb_admin_series_pick(
+                callback,
+                db=db,
+                settings=settings,
+                lang="ar",
+                state=series_state,
+                tmdb=FakeTMDB(),
+            )
+            check(
+                len(series_bot.messages) == 1,
+                "بدء المسلسل الجديد برسالة معاينة واحدة",
+            )
+            series_labels = keyboard_texts(series_bot.messages[-1].get("reply_markup"))
+            check(
+                any("إنهاء ونشر" in label for label in series_labels),
+                "المسلسل الجديد يحمل زر «إنهاء ونشر»",
+            )
+            for index in range(3):
+                message = make_message(series_bot, 900 + index, caption=f"S01E0{index + 1}")
+                await admin_handlers.on_admin_series_episode(
+                    message, db=db, settings=settings, lang="ar", state=series_state
+                )
+            await admin_handlers.drain_episode_queue()
+            series_data = await series_state.get_data()
+            series_id = int(series_data.get("series_movie_id") or 0)
+            series_episodes = await db.get_episodes(series_id)
+            check(
+                [int(ep["episode_number"]) for ep in series_episodes] == [1, 2, 3],
+                "أرقام الحلقات مقروءة من نص الحلقة (S01E01 …)",
+            )
+            check(
+                len(series_bot.messages) == 1 and len(series_bot.edits) >= 3,
+                "معاينة واحدة تتحدّث مع كل حلقة في مسار المسلسل",
+            )
+            callback = make_callback(series_bot, f"adm:pt:sr:{series_id}:series")
+            await admin_handlers.cb_admin_publish_target(
+                callback, db=db, settings=settings, lang="ar", state=series_state
+            )
+            series_movie = await db.get_movie(series_id)
+            check(
+                int(series_movie["is_published"]) == 1
+                and series_movie["main_message_id"] is not None,
+                "نشر مسلسل جديد وربط الحلقات بالمنشور",
+            )
+            check(
+                len([p for p in series_bot.photos if int(p.get("chat_id") or 0) != 111]) == 1,
+                "بوستر واحد فقط في مسار المسلسل",
+            )
         finally:
             await admin_handlers.stop_episode_worker()
             await db.close()
