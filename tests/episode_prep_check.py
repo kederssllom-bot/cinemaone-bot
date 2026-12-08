@@ -18,6 +18,7 @@ tests/episode_prep_check.py — فحص وضع «تجهيز الحلقات»
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
@@ -105,6 +106,77 @@ def channel_photos(bot: FakeBot) -> list[dict[str, Any]]:
     return [photo for photo in bot.photos if int(photo.get("chat_id") or 0) != 111]
 
 
+async def check_migration_safety() -> None:
+    """
+    ترقية آمنة: قاعدة بيانات قديمة (بلا manual_number) تُرقَّى بلا حذف.
+
+    تُبنى قاعدة بيانات بالمخطط القديم، ثم تُفتح بـ Database.init()
+    فيُضاف العمود الناقص فقط — وتبقى كل الحلقات وأرقامها كما هي.
+    """
+    old_schema = """
+    CREATE TABLE movies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
+        tmdb_id INTEGER, media_type TEXT NOT NULL DEFAULT 'movie',
+        title_ar TEXT NOT NULL, title_en TEXT, year INTEGER,
+        overview TEXT NOT NULL DEFAULT '', poster_path TEXT, backdrop_path TEXT,
+        rating REAL NOT NULL DEFAULT 0, genres TEXT NOT NULL DEFAULT '[]',
+        runtime INTEGER, total_seasons INTEGER NOT NULL DEFAULT 0,
+        total_episodes INTEGER NOT NULL DEFAULT 0, view_count INTEGER NOT NULL DEFAULT 0,
+        servers TEXT NOT NULL DEFAULT '[]', custom_caption TEXT, main_chat_id INTEGER,
+        main_message_id INTEGER, is_published INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE episodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, movie_id INTEGER NOT NULL,
+        season INTEGER NOT NULL DEFAULT 1, episode INTEGER NOT NULL DEFAULT 0,
+        title TEXT, quality TEXT NOT NULL DEFAULT '720p', file_id TEXT,
+        file_unique_id TEXT, archive_chat_id INTEGER, archive_message_id INTEGER,
+        size_mb REAL NOT NULL DEFAULT 0, duration INTEGER,
+        views INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "old.db"
+        connection = sqlite3.connect(path)
+        connection.executescript(old_schema)
+        connection.execute(
+            "INSERT INTO movies (id, code, title_ar, created_at, updated_at) "
+            "VALUES (1, 'OLD1', 'عمل قديم', '2020', '2020')"
+        )
+        connection.execute(
+            "INSERT INTO episodes (movie_id, season, episode, title, file_id, created_at) "
+            "VALUES (1, 1, 5, 'حلقة قديمة', 'FILE_OLD', '2020')"
+        )
+        connection.execute(
+            "INSERT INTO episodes (movie_id, season, episode, title, file_id, created_at) "
+            "VALUES (1, 2, 1, 'حلقة أخرى', 'FILE_OLD2', '2020')"
+        )
+        connection.commit()
+        connection.close()
+
+        db = Database(path)
+        await db.connect()
+        await db.init()
+        try:
+            episodes = await db.get_episodes(1)
+            check(len(episodes) == 2, "الترقية لا تحذف أي حلقة قائمة")
+            check(
+                episodes[0]["title"] == "حلقة قديمة",
+                "بيانات الحلقات القديمة تبقى كما هي",
+            )
+            check(
+                int(episodes[0]["episode_number"]) == 5,
+                "أرقام الحلقات القديمة لا تتغيّر (تُقرأ من العمود التاريخي)",
+            )
+            check(
+                int(episodes[0].get("manual_number") or 0) == 0,
+                "العمود الجديد يأخذ قيمته الافتراضية (0 = ترقيم تلقائي)",
+            )
+            async with db.conn.execute("PRAGMA table_info(episodes)") as cursor:
+                columns = [row[1] for row in await cursor.fetchall()]
+            check("manual_number" in columns, "عمود manual_number مُضاف بأمان")
+        finally:
+            await db.close()
+
+
 async def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         db = Database(Path(tmp) / "prep.db")
@@ -113,6 +185,9 @@ async def main() -> int:
         bot = FakeBot()
         state = make_state()
         try:
+            # --- 0) ترقية آمنة لقاعدة بيانات قديمة ---------------------------
+            await check_migration_safety()
+
             movie_id = await db.create_movie(
                 code="PREP01",
                 media_type="tv",
