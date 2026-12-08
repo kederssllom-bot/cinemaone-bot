@@ -728,14 +728,15 @@ async def deliver_episode(
     # مدة الحذف التلقائي — من إعدادات الأدمن (دقيقة واحدة افتراضياً)
     delete_after = await get_delete_after(db, settings)
 
-    # --- كابشن موحّد وأنيق: العنوان + الموسم/الحلقة + الجودة + تنبيه الحذف ---
+    # --- كابشن نظيف: العنوان + الموسم/الحلقة + الجودة (بلا تنبيه) ---
+    # ملاحظة «السماح بالتحويل» تُرسل كرسالة مستقلة أسفل الفيديو.
     if not caption:
         caption = build_file_caption(
             movie or {},
             episode,
             lang,
             delete_after=delete_after,
-            include_warning=settings.delete_warning_enabled,
+            include_warning=False,
         )
 
     # --- التسليم عبر نسخة قناة الأرشيف (يعمل مع البوتات الثلاثة) ---
@@ -790,15 +791,39 @@ async def deliver_episode(
         except TelegramAPIError as exc:
             logger.warning("تعذّر إرفاق أزرار التنقل بالفيديو: %s", exc)
 
-    # --- الحذف التلقائي: رسالة الفيديو بعد المدة ---
+    # --- رسالة مستقلة: ملاحظة السماح بالتحويل (وتنبيه الحذف) ---
+    # لم تعد هذه الملاحظة جزءاً من كابشن النسخة المنسوخة، بل رسالة
+    # منفصلة أسفل الفيديو، فتصل للمستخدم ولو نسخ الملف بلا كابشن.
+    note_id: int | None = None
+    note_text = build_media_note(
+        lang,
+        delete_after=delete_after,
+        protection=protection,
+        warning_enabled=bool(getattr(settings, "delete_warning_enabled", True)),
+    )
+    if note_text:
+        try:
+            sent_note = await bot.send_message(
+                chat_id=user_id,
+                text=note_text,
+                parse_mode="HTML",
+            )
+            note_id = int(sent_note.message_id)
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال ملاحظة السماح بالتحويل: %s", exc)
+
+    # --- الحذف التلقائي: رسالة الفيديو ورسالة الملاحظة بعد المدة ---
     # (يحذف الملف من محادثة المستخدم بعد دقيقة افتراضياً، فتبقى القناة
     #  محمية من الحظر ويبقى المستخدم حراً في التحويل قبل انتهاء المهلة)
     if sent_id and delete_after > 0:
+        message_ids = [sent_id]
+        if note_id:
+            message_ids.append(note_id)
         _spawn_background(
             delete_messages_later(
                 bot=bot,
                 chat_id=user_id,
-                message_ids=[sent_id],
+                message_ids=message_ids,
                 delay=delete_after,
             )
         )
@@ -958,20 +983,10 @@ def pick_best_episode(episodes: Sequence[dict[str, Any]]) -> dict[str, Any] | No
 
 
 # ---------------------------------------------------------------------------
-# كابشن الملف الموحّد (مُدمج في رسالة واحدة)
+# كابشن الملف الموحّد
 # ---------------------------------------------------------------------------
-# ملاحظة: نصوص التنبيه هنا ثابتة داخل services.py لأن التعديل كان مقصوراً
-# على (admin_handlers.py / services.py / user_handlers.py) دون المساس بملف
-# النصوص locales.py.
-CAPTION_DELETE_WARNING_AR: str = (
-    "⏳ <i>تنبيه: سيُحذف هذا الفيديو تلقائياً بعد {duration} لحماية القناة؛ "
-    "قم بتحويله الآن إلى رسائلك المحفوظة (Saved Messages) لمشاهدته في أي وقت 🎬</i>"
-)
-CAPTION_DELETE_WARNING_EN: str = (
-    "⏳ <i>Notice: this video will be deleted automatically after {duration} to "
-    "protect the channel; please forward it to your Saved Messages now so you "
-    "can watch it anytime 🎬</i>"
-)
+# ملاحظة «السماح بالتحويل» لم تعد جزءاً من الكابشن: تُرسل الآن كرسالة
+# مستقلة أسفل الفيديو (انظر build_media_note).
 
 
 def build_file_caption(
@@ -995,7 +1010,8 @@ def build_file_caption(
     والأفلام بنفس الشكل بلا سطر الموسم والحلقة.
 
     include_warning يضيف فقرة تنبيه الحذف داخل الكابشن نفسه (بلا رسالة
-    منفصلة) — وهي نفس المعلومة التي كانت تُرسل في رسالة مستقلة.
+    منفصلة). وهو معطّل افتراضياً الآن، لأن ملاحظة السماح بالتحويل
+    تُرسل كرسالة مستقلة أسفل الفيديو (build_media_note).
     """
     # تُهرَّب رموز HTML حتى لا يفشل نسخ الرسالة (copy_message) بسبب عنوان غريب
     title = escape_html(primary_title(movie))
@@ -1034,6 +1050,45 @@ def build_file_caption(
         lines.append(template.format(duration=duration))
 
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# ملاحظة السماح بالتحويل — رسالة مستقلة أسفل الفيديو
+# ---------------------------------------------------------------------------
+def build_media_note(
+    lang: str,
+    *,
+    delete_after: int,
+    protection: bool = False,
+    warning_enabled: bool = True,
+) -> str:
+    """
+    نص الملاحظة المستقلة التي تُرسل للمستخدم أسفل الفيديو.
+
+    كانت هذه الملاحظة جزءاً من كابشن النسخة المنسوخة، فصارت رسالة
+    مستقلة:
+        * الحماية مفعّلة (prevent_content) -> رسالة محميّة + تنبيه الحذف.
+        * الحماية معطّلة -> ملاحظة السماح بالتحويل + تنبيه الحذف.
+        * بلا حذف تلقائي -> ملاحظة السماح بالتحويل وحدها.
+
+    تُعيد نصاً فارغاً إن لم يكن هناك ما يُرسل.
+    """
+    parts: list[str] = []
+    if protection:
+        parts.append(tr("media_protection_note", lang))
+    else:
+        parts.append(tr("media_forward_note", lang))
+
+    if warning_enabled and int(delete_after or 0) > 0:
+        parts.append(
+            tr(
+                "media_delete_warning",
+                lang,
+                duration=format_delete_duration(int(delete_after), lang),
+            )
+        )
+
+    return "\n\n".join(part.strip() for part in parts if part).strip()
 
 
 async def deliver_movie_file(
