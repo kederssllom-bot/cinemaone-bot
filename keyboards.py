@@ -508,34 +508,6 @@ def rating_keyboard(movie_id: int, lang: str) -> InlineKeyboardMarkup:
     )
 
 
-def catalog_keyboard(
-    movies: Sequence[dict[str, Any]],
-    page: int,
-    total_pages: int,
-    lang: str,
-) -> InlineKeyboardMarkup:
-    """صفحة تصفح الأعمال مع أزرار الصفحة التالية/السابقة."""
-    buttons = [
-        styled_button(
-            f"🎬 {(movie.get('title_en') or movie.get('title_ar') or '')}"
-            f" ({movie.get('year') or '—'})",
-            callback_data=f"mv:{movie['id']}",
-            style=STYLE_PRIMARY,
-        )
-        for movie in movies
-    ]
-    rows = [buttons[index:index + 1] for index in range(0, len(buttons), 1)]
-    nav: list[InlineKeyboardButton] = []
-    if page > 0:
-        nav.append(styled_button("◀️", callback_data=f"cat:{page - 1}"))
-    if page + 1 < total_pages:
-        nav.append(styled_button("▶️", callback_data=f"cat:{page + 1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([styled_button(tr("btn_home", lang), callback_data="menu:home")])
-    return build_keyboard(rows)
-
-
 def movies_list_keyboard(
     movies: Sequence[dict[str, Any]],
     lang: str,
