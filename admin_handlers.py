@@ -3801,9 +3801,10 @@ async def cb_admin_archive_publish_all_confirm(
         await callback.answer()
         return
 
-    # القناة المختارة (afilm/movies/series/anime) في نهاية callback_data
+    # القناة المختارة (movie/series/anime) في نهاية callback_data:
+    # adm:adr:allyes:{target}
     parts = (callback.data or "").split(":")
-    target = parts[4] if len(parts) > 4 else "movie"
+    target = parts[3] if len(parts) > 3 else "movie"
     if target not in PUBLISH_CHANNEL_KEYS:
         target = "movie"
     channel, is_fallback = await resolve_publish_channel(db, settings, target)
