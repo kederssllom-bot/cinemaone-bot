@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     season            INTEGER NOT NULL DEFAULT 1,
     episode           INTEGER NOT NULL DEFAULT 0,
     episode_number    INTEGER NOT NULL DEFAULT 0,
+    manual_number     INTEGER NOT NULL DEFAULT 0,
     title             TEXT,
     quality           TEXT    NOT NULL DEFAULT '720p',
     file_id           TEXT,
@@ -283,7 +284,12 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
         "pending_episode_id": "BIGINT",
     },
     # عمود رقم الحلقة الحقيقي — يُضاف بلا حذف أي بيانات قائمة.
-    "episodes": {"episode_number": "INTEGER NOT NULL DEFAULT 0"},
+    # عمود «الرقم اليدوي» — يُضاف كذلك بأمان: يبقى صف كل حلقة قديم
+    # كما هو (القيمة الافتراضية 0 = ترقيم تلقائي حسب ترتيب الإرسال).
+    "episodes": {
+        "episode_number": "INTEGER NOT NULL DEFAULT 0",
+        "manual_number": "INTEGER NOT NULL DEFAULT 0",
+    },
 }
 
 
@@ -1022,6 +1028,7 @@ class Database:
         archive_message_id: int | None = None,
         size_mb: float = 0.0,
         duration: int | None = None,
+        manual_number: int = 0,
     ) -> int:
         """
         إضافة حلقة جديدة وإرجاع معرّفها.
@@ -1029,18 +1036,23 @@ class Database:
         رقم الحلقة يُكتب في العمودين `episode_number` (العمود الرسمي الجديد)
         و`episode` (العمود التاريخي) معاً — فلا تختلف القيمتان أبداً،
         وتبقى الاستعلامات القديمة على `episode` صحيحة.
+
+        `manual_number` = 1 إذا كان الرقم قد حُدّد يدوياً (من نص الحلقة أو
+        بتعديل الأدمن) — إشارة للعرض فقط، ولا تؤثر في الترقيم التلقائي.
         """
         number = int(episode_number) if episode_number is not None else int(episode)
         episode_id = await self._insert(
             """
-            INSERT INTO episodes (movie_id, season, episode, episode_number, title, quality,
-                                  file_id, file_unique_id, archive_chat_id, archive_message_id,
+            INSERT INTO episodes (movie_id, season, episode, episode_number, manual_number,
+                                  title, quality, file_id, file_unique_id,
+                                  archive_chat_id, archive_message_id,
                                   size_mb, duration, views, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
-                movie_id, int(season), number, number, title, quality, file_id,
-                file_unique_id, archive_chat_id, archive_message_id,
+                movie_id, int(season), number, number, 1 if int(manual_number) else 0,
+                title, quality, file_id, file_unique_id,
+                archive_chat_id, archive_message_id,
                 float(size_mb), duration, to_iso(utcnow()),
             ),
         )
@@ -1148,6 +1160,66 @@ class Database:
 
     async def delete_episode(self, episode_id: int) -> None:
         await self._execute("DELETE FROM episodes WHERE id = ?", (episode_id,))
+        self._notify_mutation("episode")
+
+    async def get_last_episode_of_season(
+        self, movie_id: int, season: int
+    ) -> dict[str, Any] | None:
+        """
+        آخر حلقة محفوظة في الموسم المعيّن (الأعلى رقماً ثم الأحدث إيداعاً).
+
+        تُستعمل في زر «حذف آخر حلقة» داخل وضع تجهيز الحلقات.
+        """
+        return await self._fetch_one(
+            f"""
+            SELECT * FROM episodes
+             WHERE movie_id = ? AND season = ?
+             ORDER BY {EPISODE_NUMBER_SQL} DESC, id DESC
+             LIMIT 1
+            """,
+            (int(movie_id), int(season)),
+        )
+
+    async def update_episode_number(
+        self,
+        episode_id: int,
+        number: int,
+        *,
+        season: int | None = None,
+        manual: bool = True,
+    ) -> None:
+        """
+        تعديل رقم حلقة محفوظة.
+
+        يُكتب الرقم الجديد في العمودين `episode_number` و`episode` معاً
+        (يبقيان متطابقين دائماً)، ويُحدَّث الموسم إن مُرِّر.
+
+        `manual` = True يسجّل أن الرقم حُدّد يدوياً (يظهر بعلامة ✏️ في
+        المعاينة) — وهو للعرض فقط ولا يغيّر منطق الترقيم التلقائي.
+
+        لا تُحذف أي بيانات هنا: التحديث يغيّر رقم الحلقة فقط.
+        """
+        value = int(number)
+        if value <= 0:
+            raise ValueError("رقم الحلقة يجب أن يكون أكبر من صفر.")
+        if season is None:
+            await self._execute(
+                """
+                UPDATE episodes
+                   SET episode_number = ?, episode = ?, manual_number = ?
+                 WHERE id = ?
+                """,
+                (value, value, 1 if manual else 0, int(episode_id)),
+            )
+        else:
+            await self._execute(
+                """
+                UPDATE episodes
+                   SET episode_number = ?, episode = ?, season = ?, manual_number = ?
+                 WHERE id = ?
+                """,
+                (value, value, int(season), 1 if manual else 0, int(episode_id)),
+            )
         self._notify_mutation("episode")
 
     # ==================================================================
