@@ -1133,6 +1133,51 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "✅ تأكيد ونشر",
         "en": "✅ Confirm and publish",
     },
+    "admin_btn_change_poster": {
+        "ar": "🖼 تغيير البوستر",
+        "en": "🖼 Change poster",
+    },
+    "admin_change_poster_prompt": {
+        "ar": (
+            "📸 أرسل صورة البوستر الجديدة لهذا العمل.\n"
+            "ستُحفظ الصورة (file_id) وتُستخدم بدل صورة TMDB في المعاينة "
+            "وفي المنشور في القناة."
+        ),
+        "en": (
+            "📸 Send the new poster image for this title.\n"
+            "It will be saved (file_id) and used instead of the TMDB image "
+            "in the preview and in the channel post."
+        ),
+    },
+    "admin_change_poster_cancelled": {
+        "ar": "❌ تم إلغاء تغيير البوستر.",
+        "en": "❌ Changing the poster was cancelled.",
+    },
+    "admin_poster_need_photo": {
+        "ar": "⚠️ أرسل صورة صالحة (JPG/PNG) لتغيير البوستر.",
+        "en": "⚠️ Send a valid image (JPG/PNG) to change the poster.",
+    },
+    "admin_poster_updated": {
+        "ar": "✅ تم تحديث البوستر.",
+        "en": "✅ The poster was updated.",
+    },
+    "admin_poster_channel_updated": {
+        "ar": "🖼 تم تحديث صورة المنشور في القناة.",
+        "en": "🖼 The channel post image was updated.",
+    },
+    "admin_poster_channel_failed": {
+        "ar": (
+            "⚠️ حُفظ البوستر الجديد، لكن تعذّر تحديث صورة المنشور في القناة."
+        ),
+        "en": (
+            "⚠️ The new poster was saved, but the channel post image could "
+            "not be updated."
+        ),
+    },
+    "admin_no_poster_warning": {
+        "ar": "⚠️ لا يوجد بوستر، اضغط 🖼 تغيير البوستر",
+        "en": "⚠️ No poster, press 🖼 Change poster",
+    },
     "admin_edit_prompt": {
         "ar": "✏️ أرسل النص الجديد للمنشور:",
         "en": "✏️ Send the new text of the post:",

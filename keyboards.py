@@ -665,6 +665,7 @@ def admin_published_works_keyboard(
     media_type: str,
     page: int,
     total_pages: int,
+    lang: str = "ar",
 ) -> InlineKeyboardMarkup:
     """
     قائمة الأعمال المنشورة (10 أعمال في كل صفحة).
@@ -683,6 +684,15 @@ def admin_published_works_keyboard(
                     f"🗑️ {title} ({year})",
                     callback_data=f"adm:del:confirm:{movie['id']}",
                     style=STYLE_DANGER,
+                )
+            ]
+        )
+        rows.append(
+            [
+                styled_button(
+                    tr("admin_btn_change_poster", lang),
+                    callback_data=f"adm:poster:{int(movie['id'])}",
+                    style=STYLE_PRIMARY,
                 )
             ]
         )
@@ -711,10 +721,17 @@ def admin_published_works_keyboard(
     return build_keyboard(rows)
 
 
-def admin_delete_confirm_keyboard(movie_id: int) -> InlineKeyboardMarkup:
-    """زر «🗑️ تأكيد حذف العمل نهائياً» مع زر الإلغاء."""
+def admin_delete_confirm_keyboard(movie_id: int, lang: str = "ar") -> InlineKeyboardMarkup:
+    """زر «🗑️ تأكيد حذف العمل نهائياً» مع زر تغيير البوستر وزر الإلغاء."""
     return build_keyboard(
         [
+            [
+                styled_button(
+                    tr("admin_btn_change_poster", lang),
+                    callback_data=f"adm:poster:{int(movie_id)}",
+                    style=STYLE_PRIMARY,
+                )
+            ],
             [
                 styled_button(
                     ADMIN_BTN_DELETE_CONFIRM,
@@ -835,6 +852,13 @@ def admin_archive_draft_preview_keyboard(
             ],
             [
                 styled_button(
+                    tr("admin_btn_change_poster", lang),
+                    callback_data=f"adm:adr:poster:{int(draft_id)}",
+                    style=STYLE_PRIMARY,
+                ),
+            ],
+            [
+                styled_button(
                     tr("admin_archive_delete", lang),
                     callback_data=f"adm:adr:del:{int(draft_id)}",
                     style=STYLE_DANGER,
@@ -946,6 +970,13 @@ def admin_movie_actions_keyboard(movie_id: int, lang: str) -> InlineKeyboardMark
             ],
             [
                 styled_button(
+                    tr("admin_btn_change_poster", lang),
+                    callback_data=f"adm:poster:{movie_id}",
+                    style=STYLE_PRIMARY,
+                )
+            ],
+            [
+                styled_button(
                     tr("admin_btn_confirm_publish", lang),
                     callback_data=f"adm:pub:{movie_id}",
                     style=STYLE_SUCCESS,
@@ -1007,6 +1038,15 @@ def admin_preview_full_keyboard(
             styled_button(
                 tr("admin_btn_edit_text", lang),
                 callback_data=f"adm:edit:{movie_id}",
+                style=STYLE_PRIMARY,
+            )
+        ]
+    )
+    rows.append(
+        [
+            styled_button(
+                tr("admin_btn_change_poster", lang),
+                callback_data=f"adm:poster:{movie_id}",
                 style=STYLE_PRIMARY,
             )
         ]

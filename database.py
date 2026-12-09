@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS movies (
     overview          TEXT    NOT NULL DEFAULT '',
     overview_en       TEXT    NOT NULL DEFAULT '',
     poster_path       TEXT,
+    poster_file_id    TEXT,
     backdrop_path     TEXT,
     rating            REAL    NOT NULL DEFAULT 0,
     genres            TEXT    NOT NULL DEFAULT '[]',
@@ -215,6 +216,7 @@ CREATE TABLE IF NOT EXISTS archive_drafts (
     overview          TEXT    NOT NULL DEFAULT '',
     overview_en       TEXT    NOT NULL DEFAULT '',
     poster_path       TEXT,
+    poster_file_id    TEXT,
     backdrop_path     TEXT,
     rating            REAL    NOT NULL DEFAULT 0,
     genres            TEXT    NOT NULL DEFAULT '[]',
@@ -277,6 +279,9 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
     "movies": {
         "overview_en": "TEXT NOT NULL DEFAULT ''",
         "work_type": "TEXT NOT NULL DEFAULT 'movie'",
+        # بوستر مخصّص رفعه الأدمن (file_id) — يُضاف بلا حذف أي بيانات قائمة،
+        # ويأخذ الأولوية على بوستر TMDB عند العرض.
+        "poster_file_id": "TEXT",
     },
     "users": {
         "pending_movie_code": "TEXT",
@@ -289,6 +294,10 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
     "episodes": {
         "episode_number": "INTEGER NOT NULL DEFAULT 0",
         "manual_number": "INTEGER NOT NULL DEFAULT 0",
+    },
+    # بوستر مخصّص لمسودة الأرشيف (file_id) — نفس منطق جدول movies.
+    "archive_drafts": {
+        "poster_file_id": "TEXT",
     },
 }
 
@@ -744,6 +753,7 @@ class Database:
         overview: str = "",
         overview_en: str = "",
         poster_path: str | None = None,
+        poster_file_id: str | None = None,
         backdrop_path: str | None = None,
         rating: float = 0.0,
         genres: Iterable[str] = (),
@@ -758,15 +768,16 @@ class Database:
         movie_id = await self._insert(
             """
             INSERT INTO movies (code, tmdb_id, media_type, title_ar, title_en, year,
-                                overview, overview_en, poster_path, backdrop_path,
-                                rating, genres, runtime, total_seasons,
+                                overview, overview_en, poster_path, poster_file_id,
+                                backdrop_path, rating, genres, runtime, total_seasons,
                                 total_episodes, servers, is_published,
                                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 code, tmdb_id, media_type, title_ar, title_en, year,
-                overview, overview_en, poster_path, backdrop_path, float(rating),
+                overview, overview_en, poster_path, poster_file_id,
+                backdrop_path, float(rating),
                 json.dumps(list(genres), ensure_ascii=False),
                 runtime, int(total_seasons), int(total_episodes),
                 json.dumps(list(servers), ensure_ascii=False),
@@ -857,13 +868,13 @@ class Database:
         تحديث حقول العمل. تُتجاهل الحقول غير المعروفة تلقائياً.
 
         الحقول المدعومة: title_ar, title_en, year, overview, poster_path,
-        backdrop_path, rating, genres (قائمة), runtime, total_seasons,
-        total_episodes, servers (قائمة), is_published, main_chat_id,
-        main_message_id.
+        poster_file_id, backdrop_path, rating, genres (قائمة), runtime,
+        total_seasons, total_episodes, servers (قائمة), is_published,
+        main_chat_id, main_message_id.
         """
         allowed = {
             "title_ar", "title_en", "year", "overview", "overview_en",
-            "poster_path", "backdrop_path", "rating", "genres", "runtime",
+            "poster_path", "poster_file_id", "backdrop_path", "rating", "genres", "runtime",
             "total_seasons", "total_episodes", "servers", "is_published",
             "main_chat_id", "main_message_id", "tmdb_id", "custom_caption",
             "work_type", "media_type",
@@ -1355,9 +1366,9 @@ class Database:
         allowed = {
             "file_id", "file_unique_id", "file_name", "quality", "size_mb",
             "duration", "season", "episode", "media_type", "title", "title_ar", "year", "overview",
-            "overview_en", "poster_path", "backdrop_path", "rating", "genres",
-            "runtime", "total_seasons", "total_episodes", "tmdb_id",
-            "custom_caption", "status", "movie_id",
+            "overview_en", "poster_path", "poster_file_id", "backdrop_path",
+            "rating", "genres", "runtime", "total_seasons", "total_episodes",
+            "tmdb_id", "custom_caption", "status", "movie_id",
         }
         updates: dict[str, Any] = {}
         for key, value in fields.items():

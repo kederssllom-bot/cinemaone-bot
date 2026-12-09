@@ -38,6 +38,8 @@ from aiogram.types import (
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
@@ -148,6 +150,7 @@ class AdminFlow(StatesGroup):
     waiting_series_search = State()   # انتظار اسم المسلسل الجديد (بحث TMDB)
     waiting_series_episodes = State()  # رفع حلقات المسلسل بالترتيب
     waiting_prep_number = State()      # إدخال رقم حلقة جديد (تعديل رقم حلقة)
+    waiting_poster = State()           # انتظار صورة البوستر من الأدمن
 
 
 # ---------------------------------------------------------------------------
@@ -366,17 +369,48 @@ async def resolve_publish_channel(
     return main, bool(main)
 
 
-async def send_preview(
+def poster_source(movie: dict[str, Any]) -> str | None:
+    """
+    مصدر صورة البوستر كما تُمرَّر إلى تيليجرام.
+
+    الأسبقية لصورة الأدمن المرفوعة (file_id في `poster_file_id`) ثم مسار
+    TMDB (يُحوَّل إلى رابط كامل). تُعيد None إن لم يكن للعمل أي بوستر —
+    فيُنبّه الأدمن في المعاينة ويضغط «🖼 تغيير البوستر».
+    """
+    file_id = str(movie.get("poster_file_id") or "").strip()
+    if file_id:
+        return file_id
+    path = str(movie.get("poster_path") or "").strip()
+    if not path:
+        return None
+    if path.startswith(("http://", "https://")):
+        return path
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"{TMDB_IMAGE_BASE}/w500{path}"
+
+
+def poster_file_id_of(message: Message) -> str | None:
+    """file_id لأكبر نسخة من الصورة المرفقة في الرسالة (إن وُجدت)."""
+    if not message.photo:
+        return None
+    return message.photo[-1].file_id
+
+
+async def build_preview_parts(
     bot: Any,
-    chat_id: int,
     movie: dict[str, Any],
     settings: Any,
     db: Database,
     lang: str,
-    *,
-    poster_path: str | None = None,
-) -> Message:
-    """إرسال معاينة كاملة للمنشور (بالبوستر وأزرار المشاهدة الحمراء)."""
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    """
+    أجزاء معاينة العمل: (النص، الأزرار، مصدر الصورة).
+
+    تُستخدم في إرسال المعاينة وفي تحديثها بعد تغيير البوستر، فتكون
+    المعاينة واحدة في الحالتين. بلا بوستر يُضاف تنبيه ظاهر يذكّر الأدمن
+    بزر «🖼 تغيير البوستر».
+    """
     episodes = await db.get_episodes(movie["id"])
     views = await db.get_movie_views(movie["id"])
     is_series = movie.get("media_type") == "tv"
@@ -392,13 +426,34 @@ async def send_preview(
     keyboard = admin_preview_full_keyboard(
         movie["id"], movie["code"], servers, lang, is_series
     )
-    photo = poster_path or movie.get("poster_path")
+    photo = poster_source(movie)
+    if not photo:
+        caption = f"{tr('admin_no_poster_warning', lang)}\n\n{caption}"
+    return caption, keyboard, photo
+
+
+async def send_preview(
+    bot: Any,
+    chat_id: int,
+    movie: dict[str, Any],
+    settings: Any,
+    db: Database,
+    lang: str,
+    *,
+    poster_path: str | None = None,
+) -> Message:
+    """إرسال معاينة كاملة للمنشور (بالبوستر وأزرار المشاهدة الحمراء)."""
+    caption, keyboard, photo = await build_preview_parts(
+        bot, movie, settings, db, lang
+    )
+    if poster_path:
+        photo = poster_source({"poster_path": poster_path})
 
     if photo:
         try:
             return await bot.send_photo(
                 chat_id=chat_id,
-                photo=f"{TMDB_IMAGE_BASE}/w500{photo}",
+                photo=photo,
                 caption=caption,
                 parse_mode="HTML",
                 reply_markup=keyboard,
@@ -447,7 +502,7 @@ async def publish_movie(
     )
     servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
     keyboard = channel_post_keyboard(movie["code"], servers, lang, is_series)
-    poster = movie.get("poster_path")
+    poster = poster_source(movie)
     chat_id = str(channel or getattr(settings, "main_channel_id", "") or "")
     if not chat_id:
         return False, "لا توجد قناة نشر."
@@ -457,7 +512,7 @@ async def publish_movie(
             try:
                 message = await bot.send_photo(
                     chat_id=chat_id,
-                    photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
+                    photo=poster,
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=keyboard,
@@ -773,6 +828,8 @@ async def cb_admin_pick(
     text += "\n\n" + tr("admin_movie_code", lang, code=code)
 
     poster = details.get("poster_path")
+    if not poster:
+        text = f"{tr('admin_no_poster_warning', lang)}\n\n{text}"
     keyboard = admin_movie_actions_keyboard(movie_id, lang)
 
     if poster:
@@ -3929,6 +3986,7 @@ def draft_to_movie(draft: dict[str, Any]) -> dict[str, Any]:
         "overview": draft.get("overview") or "",
         "overview_en": draft.get("overview_en") or "",
         "poster_path": draft.get("poster_path"),
+        "poster_file_id": draft.get("poster_file_id"),
         "rating": float(draft.get("rating") or 0),
         "genres": list(draft.get("genres") or []),
         "runtime": draft.get("runtime"),
@@ -3951,16 +4009,20 @@ def _draft_is_publishable(draft: dict[str, Any]) -> bool:
     if not (draft.get("tmdb_id") or 0):
         return False
     poster = str(draft.get("poster_path") or "").strip()
-    return bool(poster)
+    custom = str(draft.get("poster_file_id") or "").strip()
+    return bool(poster or custom)
 
 
-async def send_archive_draft_preview(
-    bot: Any,
-    chat_id: int,
+async def build_draft_preview_parts(
     draft: dict[str, Any],
     lang: str,
-) -> Message:
-    """معاينة بطاقة مسودة الأرشيف كما ستظهر في القناة."""
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    """
+    أجزاء معاينة مسودة الأرشيف: (النص، الأزرار، مصدر الصورة).
+
+    بلا بوستر (لا صورة TMDB ولا صورة رفعها الأدمن) يُضاف تنبيه ظاهر
+    يذكّر الأدمن بزر «🖼 تغيير البوستر».
+    """
     movie = draft_to_movie(draft)
     await ensure_arabic_overview(movie)
     caption = draft.get("custom_caption") or build_channel_caption(
@@ -3974,13 +4036,26 @@ async def send_archive_draft_preview(
         caption = f"{tr('admin_archive_draft_unmatched', lang)}\n\n{caption}"
 
     keyboard = admin_archive_draft_preview_keyboard(int(draft["id"]), lang)
-    poster = draft.get("poster_path")
+    photo = poster_source(draft)
+    if not photo:
+        caption = f"{tr('admin_no_poster_warning', lang)}\n\n{caption}"
+    return caption, keyboard, photo
 
-    if poster:
+
+async def send_archive_draft_preview(
+    bot: Any,
+    chat_id: int,
+    draft: dict[str, Any],
+    lang: str,
+) -> Message:
+    """معاينة بطاقة مسودة الأرشيف كما ستظهر في القناة."""
+    caption, keyboard, photo = await build_draft_preview_parts(draft, lang)
+
+    if photo:
         try:
             return await bot.send_photo(
                 chat_id=chat_id,
-                photo=f"{TMDB_IMAGE_BASE}/w500{poster}",
+                photo=photo,
                 caption=caption,
                 parse_mode="HTML",
                 reply_markup=keyboard,
@@ -4028,6 +4103,7 @@ async def publish_archive_draft(
         overview=draft.get("overview") or "",
         overview_en=draft.get("overview_en") or "",
         poster_path=draft.get("poster_path"),
+        poster_file_id=draft.get("poster_file_id"),
         backdrop_path=draft.get("backdrop_path"),
         rating=float(draft.get("rating") or 0),
         genres=list(draft.get("genres") or []),
@@ -4652,6 +4728,364 @@ async def cb_admin_archive_publish_all_confirm(
 
 
 # ===========================================================================
+# 10.5) تغيير بوستر العمل (صورة الأدمن بدل صورة TMDB)
+# ===========================================================================
+async def update_channel_poster(
+    bot: Any,
+    settings: Any,
+    db: Database,
+    movie: dict[str, Any],
+    lang: str,
+    file_id: str,
+) -> bool:
+    """
+    تحديث صورة منشور العمل في القناة بعد تغيير البوستر.
+
+    تُستبدل صورة المنشور (مع كابشنه وأزراره) في مكانه — فلا يُنشر منشور
+    جديد وتبقى الحلقات مرتبطة بالرسالة نفسها. وإن كان المنشور نصياً
+    (بلا صورة) حُذف ونُشر من جديد بالصورة الجديدة.
+
+    تُعيد True عند نجاح التحديث.
+    """
+    chat_id = movie.get("main_chat_id")
+    message_id = movie.get("main_message_id")
+    if not chat_id or not message_id:
+        return False
+
+    episodes = await db.get_episodes(movie["id"])
+    views = await db.get_movie_views(movie["id"])
+    is_series = movie.get("media_type") == "tv"
+    await ensure_arabic_overview(movie)
+    caption = movie.get("custom_caption") or build_channel_caption(
+        movie,
+        lang=lang,
+        views=views,
+        episodes_count=len(episodes),
+        seasons_count=count_available_seasons(episodes),
+    )
+    servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
+    keyboard = channel_post_keyboard(movie["code"], servers, lang, is_series)
+
+    media = InputMediaPhoto(media=file_id, caption=caption, parse_mode="HTML")
+    try:
+        await bot.edit_message_media(
+            chat_id=int(chat_id),
+            message_id=int(message_id),
+            media=media,
+            reply_markup=keyboard,
+        )
+        return True
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر استبدال صورة المنشور: %s", exc)
+
+    # المنشور بلا صورة (رسالة نصية) ⇒ يُنشر من جديد بالصورة الجديدة.
+    try:
+        sent = await bot.send_photo(
+            chat_id=int(chat_id),
+            photo=file_id,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر نشر صورة البوستر في القناة: %s", exc)
+        return False
+
+    try:
+        await bot.delete_message(chat_id=int(chat_id), message_id=int(message_id))
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر حذف المنشور النصي القديم: %s", exc)
+
+    await db.set_movie_main_message(movie["id"], sent.chat.id, sent.message_id)
+    return True
+
+
+async def refresh_movie_preview(
+    bot: Any,
+    chat_id: int,
+    message_id: int | None,
+    movie: dict[str, Any],
+    settings: Any,
+    db: Database,
+    lang: str,
+) -> None:
+    """
+    تحديث معاينة العمل فوراً بعد تغيير البوستر.
+
+    تُعدَّل رسالة المعاينة نفسها (صورتها ونصها وأزرارها) إن كانت بطاقة
+    صورة، وإلا تُرسل معاينة جديدة مكانها.
+    """
+    caption, keyboard, photo = await build_preview_parts(
+        bot, movie, settings, db, lang
+    )
+    if photo and message_id:
+        media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
+        try:
+            await bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                media=media,
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر تحديث صورة المعاينة: %s", exc)
+
+    if photo:
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال المعاينة: %s", exc)
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+async def refresh_draft_preview(
+    bot: Any,
+    chat_id: int,
+    message_id: int | None,
+    draft: dict[str, Any],
+    lang: str,
+) -> None:
+    """تحديث معاينة مسودة الأرشيف فوراً بعد تغيير البوستر."""
+    caption, keyboard, photo = await build_draft_preview_parts(draft, lang)
+    if photo and message_id:
+        media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
+        try:
+            await bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                media=media,
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر تحديث صورة معاينة المسودة: %s", exc)
+
+    if photo:
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر إرسال معاينة المسودة: %s", exc)
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+@router.callback_query(F.data.startswith("adm:poster:"))
+async def cb_admin_change_poster(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب صورة بوستر جديدة لعمل (فيلم أو مسلسل) — قبل النشر أو بعده."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    parts = (callback.data or "").split(":")
+
+    # إلغاء الطلب
+    if len(parts) > 2 and parts[2] == "cancel":
+        await state.clear()
+        await callback.message.answer(
+            text=tr("admin_change_poster_cancelled", lang),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    try:
+        movie_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await state.set_state(AdminFlow.waiting_poster)
+    await state.update_data(
+        poster_target="movie",
+        poster_movie_id=movie_id,
+        poster_preview_chat_id=callback.message.chat.id,
+        poster_preview_message_id=callback.message.message_id,
+    )
+    await callback.message.answer(
+        text=tr("admin_change_poster_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [
+                [
+                    styled_button(
+                        tr("btn_cancel", lang),
+                        callback_data="adm:poster:cancel",
+                    )
+                ]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm:adr:poster:"))
+async def cb_admin_archive_draft_poster(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """طلب صورة بوستر جديدة لمسودة أرشيف."""
+    if not is_admin(callback, settings):
+        await callback.answer()
+        return
+
+    draft_id = _draft_id_from_callback(callback)
+    draft = await db.get_archive_draft(draft_id) if draft_id else None
+    if draft is None:
+        await callback.answer(tr("error_not_found", lang))
+        return
+
+    await state.set_state(AdminFlow.waiting_poster)
+    await state.update_data(
+        poster_target="draft",
+        poster_draft_id=int(draft_id),
+        poster_preview_chat_id=callback.message.chat.id,
+        poster_preview_message_id=callback.message.message_id,
+    )
+    await callback.message.answer(
+        text=tr("admin_change_poster_prompt", lang),
+        parse_mode="HTML",
+        reply_markup=build_keyboard(
+            [
+                [
+                    styled_button(
+                        tr("btn_cancel", lang),
+                        callback_data="adm:poster:cancel",
+                    )
+                ]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.waiting_poster)
+async def on_admin_change_poster(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+    state: FSMContext,
+) -> None:
+    """
+    استقبال صورة البوستر من الأدمن وحفظها وتحديث المعاينة فوراً.
+
+    تُحفظ الصورة كـ file_id في poster_file_id فتأخذ الأسبقية على بوستر
+    TMDB، وتُحدَّث معاينة الأدمن، ويُحدَّث منشور القناة إن كان العمل
+    منشوراً مسبقاً.
+    """
+    if not is_admin(message, settings):
+        return
+
+    data = await state.get_data()
+    file_id = poster_file_id_of(message)
+    if not file_id:
+        # بلا صورة صالحة: يبقى الطلب مفتوحاً ليُعاد الإرسال
+        await message.answer(
+            text=tr("admin_poster_need_photo", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    await state.clear()
+    target = str(data.get("poster_target") or "")
+    preview_chat = int(data.get("poster_preview_chat_id") or message.chat.id)
+    preview_message_id = data.get("poster_preview_message_id")
+
+    if target == "draft":
+        draft_id = int(data.get("poster_draft_id") or 0)
+        if not draft_id:
+            await message.answer(text=tr("error_not_found", lang))
+            return
+        await db.update_archive_draft(draft_id, poster_file_id=file_id)
+        draft = await db.get_archive_draft(draft_id)
+        await message.answer(
+            text=tr("admin_poster_updated", lang),
+            parse_mode="HTML",
+        )
+        if draft is not None:
+            await refresh_draft_preview(
+                message.bot, preview_chat, preview_message_id, draft, lang
+            )
+        return
+
+    movie_id = int(data.get("poster_movie_id") or 0)
+    if not movie_id:
+        await message.answer(text=tr("error_not_found", lang))
+        return
+
+    await db.update_movie(movie_id, poster_file_id=file_id)
+    movie = await db.get_movie(movie_id)
+    if movie is None:
+        await message.answer(text=tr("error_not_found", lang))
+        return
+
+    await message.answer(
+        text=tr("admin_poster_updated", lang),
+        parse_mode="HTML",
+    )
+    await refresh_movie_preview(
+        message.bot, preview_chat, preview_message_id, movie, settings, db, lang
+    )
+
+    # منشور القناة — إن كان العمل منشوراً مسبقاً
+    if movie.get("main_chat_id") and movie.get("main_message_id"):
+        ok = await update_channel_poster(
+            message.bot, settings, db, movie, lang, file_id
+        )
+        await message.answer(
+            text=tr(
+                "admin_poster_channel_updated"
+                if ok
+                else "admin_poster_channel_failed",
+                lang,
+            ),
+            parse_mode="HTML",
+        )
+
+
+# ===========================================================================
 # 11) إدارة وحذف الأعمال المنشورة
 # ===========================================================================
 @router.callback_query(F.data == "adm:manage_delete")
@@ -4735,7 +5169,9 @@ async def cb_admin_published_works(
     await callback.message.answer(
         text=header,
         parse_mode="HTML",
-        reply_markup=admin_published_works_keyboard(movies, media_type, page, total_pages),
+        reply_markup=admin_published_works_keyboard(
+            movies, media_type, page, total_pages, lang
+        ),
     )
     await callback.answer()
 
@@ -4782,7 +5218,7 @@ async def cb_admin_delete_confirm(
     await callback.message.answer(
         text=text,
         parse_mode="HTML",
-        reply_markup=admin_delete_confirm_keyboard(movie_id),
+        reply_markup=admin_delete_confirm_keyboard(movie_id, lang),
     )
     await callback.answer()
 
