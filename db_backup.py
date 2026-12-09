@@ -148,7 +148,9 @@ def local_database_is_empty(path: Path) -> bool:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        for table in ("movies", "episodes", "users", "archive_drafts"):
+        for table in (
+            "movies", "episodes", "users", "archive_drafts", "published_posts",
+        ):
             if table not in tables:
                 continue
             count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]

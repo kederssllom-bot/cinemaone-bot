@@ -16,6 +16,7 @@ keyboards.py — طبقة بناء الواجهات (Presentation Layer)
 
 from __future__ import annotations
 
+import json
 from typing import Any, Iterable, Sequence
 
 from aiogram.types import (
@@ -141,6 +142,164 @@ def channel_post_keyboard(
     لوحة أزرار منشور القناة: ثلاثة أزرار حمراء، كل واحد في سطر مستقل.
     """
     return build_keyboard(channel_watch_rows(code, servers, lang, is_series))
+
+
+# ---------------------------------------------------------------------------
+# لوحة الأزرار: حفظها واستعادتها وتبديل رابطها
+# ---------------------------------------------------------------------------
+def markup_to_json(markup: InlineKeyboardMarkup | None) -> str | None:
+    """
+    تحويل لوحة الأزرار المضمّنة إلى JSON لحفظها في قاعدة البيانات.
+
+    تُحفظ كما هي (نص كل زر ورابطه) فيبقى شكل الأزرار كما نُشر تماماً،
+    فيستطيع الأمر /update_links إعادة بناءها وتغيير رابط زر واحد فقط.
+    """
+    if markup is None:
+        return None
+    try:
+        data = markup.model_dump(mode="json")
+    except Exception:  # pragma: no cover - حماية
+        return None
+    try:
+        return json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):  # pragma: no cover - حماية
+        return None
+
+
+def markup_from_json(raw: str | None) -> InlineKeyboardMarkup | None:
+    """إعادة بناء لوحة الأزرار من JSON المحفوظ."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    fields = set(InlineKeyboardButton.model_fields)
+    rows: list[list[InlineKeyboardButton]] = []
+    for row in data.get("inline_keyboard") or []:
+        built: list[InlineKeyboardButton] = []
+        for item in row or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                built.append(
+                    InlineKeyboardButton(
+                        **{key: value for key, value in item.items() if key in fields}
+                    )
+                )
+            except Exception:  # pragma: no cover - حماية
+                continue
+        if built:
+            rows.append(built)
+    return build_keyboard(rows) if rows else None
+
+
+def extract_start_param(url: str | None) -> str | None:
+    """استخراج رمز التشغيل (start param) من رابط عميق (t.me/user?start=CODE)."""
+    if not url:
+        return None
+    if "?start=" not in url:
+        return None
+    tail = url.split("?start=", 1)[1]
+    for sep in ("&", "#", " "):
+        tail = tail.split(sep, 1)[0]
+    return tail.strip() or None
+
+
+def link_button(
+    markup: InlineKeyboardMarkup | None,
+    start_param: str | None = None,
+    username: str | None = None,
+) -> InlineKeyboardButton | None:
+    """
+    اختيار زر الرابط العميق داخل لوحة الأزرار.
+
+    الأسبقية للزر الذي يشير إلى البوت الناشر (username) ويحمل رمز
+    التشغيل، ثم لأي زر يحمل رمز التشغيل، ثم لأول زر برابط.
+    """
+    if markup is None:
+        return None
+
+    buttons = [button for row in markup.inline_keyboard for button in row]
+    if not buttons:
+        return None
+
+    if username:
+        wanted = username.lstrip("@").lower()
+        for button in buttons:
+            url = (button.url or "").lower()
+            if f"t.me/{wanted}" in url:
+                if not start_param or f"start={start_param}" in url:
+                    return button
+
+    if start_param:
+        for button in buttons:
+            if f"start={start_param}" in (button.url or ""):
+                return button
+
+    for button in buttons:
+        if button.url:
+            return button
+    return None
+
+
+def replace_deep_link(
+    markup: InlineKeyboardMarkup | None,
+    start_param: str,
+    new_username: str,
+    button_text: str | None = None,
+) -> tuple[InlineKeyboardMarkup | None, str | None]:
+    """
+    تبديل رابط زر واحد في لوحة الأزرار (نصه كما هو) ليشير إلى البوت الجديد.
+
+    يُرجع (اللوحة الجديدة، اسم البوت القديم) أو (None, None) إن لم
+    يكن في اللوحة زر يطابق. وبقية الأزرار (نصوصها وروابطها) لا تُمسّ.
+    """
+    if markup is None or not start_param or not new_username:
+        return None, None
+
+    target: InlineKeyboardButton | None = None
+    if button_text:
+        for row in markup.inline_keyboard:
+            for button in row:
+                if button.text == button_text and button.url:
+                    target = button
+                    break
+            if target is not None:
+                break
+
+    if target is None:
+        target = link_button(markup, start_param)
+    if target is None:
+        return None, None
+
+    old_username: str | None = None
+    url = target.url or ""
+    if "t.me/" in url:
+        old_username = url.split("t.me/", 1)[1].split("?", 1)[0].split("/", 1)[0]
+        old_username = old_username.lstrip("@") or None
+
+    new_url = deep_link(new_username, start_param)
+    rows: list[list[InlineKeyboardButton]] = []
+    for row in markup.inline_keyboard:
+        rebuilt: list[InlineKeyboardButton] = []
+        for button in row:
+            if button is target:
+                rebuilt.append(
+                    styled_button(
+                        button.text,
+                        url=new_url,
+                        style=getattr(button, "style", None),
+                    )
+                )
+            else:
+                rebuilt.append(button)
+        rows.append(rebuilt)
+
+    return build_keyboard(rows), old_username
 
 
 # ---------------------------------------------------------------------------

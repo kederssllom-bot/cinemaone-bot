@@ -1526,6 +1526,58 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "🔑 <b>رموز الأعمال المنشورة ({count})</b>\n\n{items}\n\nاستخدم الرمز مع <code>code</code> في ملف CSV للاستيراد.",
         "en": "🔑 <b>Codes of published titles ({count})</b>\n\n{items}\n\nUse the code in the <code>code</code> column of your CSV file.",
     },
+    "admin_update_links_primary_only": {
+        "ar": (
+            "ℹ️ هذا الأمر يعمل في البوت الأساسي فقط — وهو البوت الذي ينشر "
+            "في القنوات ويشير إليه زر المشاهدة."
+        ),
+        "en": (
+            "ℹ️ This command runs on the primary bot only — the one that "
+            "publishes to the channels and is linked by the watch button."
+        ),
+    },
+    "admin_update_links_empty": {
+        "ar": "📭 لا توجد منشورات محفوظة لتحديث روابطها.",
+        "en": "📭 There are no saved posts to update.",
+    },
+    "admin_update_links_no_username": {
+        "ar": "⚠️ تعذّر جلب اسم المستخدم الحالي من getMe.",
+        "en": "⚠️ Could not fetch the current bot username via getMe.",
+    },
+    "admin_update_links_started": {
+        "ar": (
+            "🔄 <b>جارٍ تحديث روابط {count} منشوراً…</b>\n"
+            "🔗 الروابط الجديدة تشير إلى <code>@{username}</code>\n"
+            "⏳ قد يستغرق الأمر بعض الوقت (فاصل 0.7 ثانية بين كل منشور)."
+        ),
+        "en": (
+            "🔄 <b>Updating links of {count} post(s)…</b>\n"
+            "🔗 New links point to <code>@{username}</code>\n"
+            "⏳ This may take a while (0.7s delay between posts)."
+        ),
+    },
+    "admin_update_links_report": {
+        "ar": (
+            "📊 <b>تقرير تحديث الروابط</b>\n\n"
+            "✅ نجح: {ok}\n"
+            "❌ فشل: {failed}\n"
+            "⏭️ بلا رابط عميق: {skipped}\n"
+            "🧮 الإجمالي: {total}\n"
+            "🔗 البوت الجديد: <code>@{username}</code>"
+        ),
+        "en": (
+            "📊 <b>Links update report</b>\n\n"
+            "✅ succeeded: {ok}\n"
+            "❌ failed: {failed}\n"
+            "⏭️ no deep link: {skipped}\n"
+            "🧮 total: {total}\n"
+            "🔗 New bot: <code>@{username}</code>"
+        ),
+    },
+    "admin_update_links_old_bot": {
+        "ar": "♻️ البوت القديم في الأزرار: <code>@{old}</code>",
+        "en": "♻️ Old bot in the buttons: <code>@{old}</code>",
+    },
     "admin_movie_code": {
         "ar": "🔑 رمز العمل: <code>{code}</code> — يُستخدم في ملف CSV للاستيراد.",
         "en": "🔑 Work code: <code>{code}</code> — used in the CSV import file.",

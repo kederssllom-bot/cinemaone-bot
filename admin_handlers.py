@@ -85,7 +85,12 @@ from keyboards import (
     admin_settings_keyboard,
     build_keyboard,
     channel_post_keyboard,
+    extract_start_param,
     group_episodes_by_season,
+    link_button,
+    markup_from_json,
+    markup_to_json,
+    replace_deep_link,
     resolve_servers,
     styled_button,
 )
@@ -500,7 +505,8 @@ async def publish_movie(
         episodes_count=len(episodes),
         seasons_count=count_available_seasons(episodes),
     )
-    servers = resolve_servers(settings.server_bots, await resolve_bot_username(bot))
+    bot_username = await resolve_bot_username(bot)
+    servers = resolve_servers(settings.server_bots, bot_username)
     keyboard = channel_post_keyboard(movie["code"], servers, lang, is_series)
     poster = poster_source(movie)
     chat_id = str(channel or getattr(settings, "main_channel_id", "") or "")
@@ -540,6 +546,19 @@ async def publish_movie(
     await db.set_movie_main_message(
         movie["id"], message.chat.id, message.message_id
     )
+
+    # تسجيل المنشور (channel_id + message_id + نص الزر) في ملف النسخ
+    # الاحتياطي — ليمكن تحديث روابطه لاحقاً بلا إعادة نشر.
+    await record_published_post(
+        db,
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        start_param=movie.get("code"),
+        markup=keyboard,
+        bot_username=bot_username,
+        movie_id=movie["id"],
+    )
+
     updates: dict[str, Any] = {"servers": list(servers), "is_published": 1}
     if work_type:
         updates["work_type"] = work_type
@@ -3207,7 +3226,7 @@ async def cb_admin_custom_publish(
 
     try:
         if photo_id:
-            await callback.bot.send_photo(
+            sent = await callback.bot.send_photo(
                 chat_id=settings.main_channel_id,
                 photo=photo_id,
                 caption=text or None,
@@ -3215,7 +3234,7 @@ async def cb_admin_custom_publish(
                 reply_markup=keyboard,
             )
         else:
-            await callback.bot.send_message(
+            sent = await callback.bot.send_message(
                 chat_id=settings.main_channel_id,
                 text=text,
                 parse_mode="HTML",
@@ -3229,6 +3248,16 @@ async def cb_admin_custom_publish(
         )
         await callback.answer()
         return
+
+    # تسجيل المنشور المخصص أيضاً (إن كان فيه زر برابط عميق)
+    await record_published_post(
+        db,
+        chat_id=sent.chat.id,
+        message_id=sent.message_id,
+        start_param=None,
+        markup=keyboard,
+        bot_username=await resolve_bot_username(callback.bot),
+    )
 
     await callback.message.answer(
         text=tr("admin_custom_done", lang),
@@ -4774,6 +4803,15 @@ async def update_channel_poster(
             media=media,
             reply_markup=keyboard,
         )
+        await record_published_post(
+            db,
+            chat_id=int(chat_id),
+            message_id=int(message_id),
+            start_param=movie.get("code"),
+            markup=keyboard,
+            bot_username=await resolve_bot_username(bot),
+            movie_id=movie.get("id"),
+        )
         return True
     except TelegramAPIError as exc:
         logger.warning("تعذّر استبدال صورة المنشور: %s", exc)
@@ -5297,6 +5335,8 @@ async def cb_admin_delete_execute(
                 message_id=int(message_id),
             )
             channel_deleted = True
+            # حذف المنشور من سجل المنشورات (لم يعد له رابط يُحدَّث)
+            await db.delete_published_post(int(chat_id), int(message_id))
         except Exception as exc:  # pragma: no cover - شبكة / صلاحية
             logger.warning(
                 "تعذّر حذف منشور القناة (%s/%s): %s", chat_id, message_id, exc
@@ -5323,3 +5363,280 @@ async def cb_admin_delete_execute(
         ),
     )
     await callback.answer()
+
+
+# ===========================================================================
+# 12) تسجيل المنشورات وتحديث روابط أزرارها (/update_links)
+# ===========================================================================
+# فاصل زمني بين كل تعديل وآخر (بالثواني) — تفادي حدود تيليجرام (FloodWait)
+LINKS_UPDATE_DELAY = 0.7
+
+
+async def record_published_post(
+    db: Database,
+    *,
+    chat_id: int,
+    message_id: int,
+    start_param: str | None = None,
+    markup: InlineKeyboardMarkup | None = None,
+    bot_username: str | None = None,
+    movie_id: int | None = None,
+) -> None:
+    """
+    حفظ بيانات المنشور في سجل المنشورات (داخل ملف النسخ الاحتياطي).
+
+    يُحفظ لكل منشور: معرّف القناة (channel_id) ورقم الرسالة (message_id)
+    ونص الزر الأصلي ورمز التشغيل (start param) ولوحة الأزرار كاملة — فيمكن
+    تحديث رابط الزر لاحقاً بلا إعادة نشر (الأمر /update_links).
+    """
+    button = link_button(markup, start_param, bot_username)
+    param = str(start_param or "")
+    if button is not None:
+        param = param or (extract_start_param(button.url) or "")
+    try:
+        await db.save_published_post(
+            chat_id,
+            message_id,
+            start_param=param or None,
+            button_text=button.text if button is not None else None,
+            markup_json=markup_to_json(markup),
+            movie_id=movie_id,
+        )
+    except Exception as exc:  # pragma: no cover - حماية
+        logger.warning(
+            "تعذّر حفظ سجل المنشور (%s/%s): %s", chat_id, message_id, exc
+        )
+
+
+async def backfill_published_posts(db: Database, lang: str) -> int:
+    """
+    تسجيل المنشورات القديمة في سجل المنشورات.
+
+    الأعمال المنشورة قبل هذه الميزة تحفظ channel_id وmessage_id ورمز
+    التشغيل في جدول movies، فتُسجَّل هنا من جديد (بلا لوحة أزرار، فتُقرأ
+    من تيليجرام عند التحديث) — فتُحدَّث روابطها مثل المنشورات الجديدة.
+    """
+    known = {
+        (int(post["chat_id"]), int(post["message_id"]))
+        for post in await db.list_published_posts()
+    }
+    added = 0
+    offset = 0
+    while True:
+        movies = await db.list_movies(
+            limit=200, offset=offset, published_only=True
+        )
+        if not movies:
+            break
+        for movie in movies:
+            chat_id = movie.get("main_chat_id")
+            message_id = movie.get("main_message_id")
+            code = movie.get("code")
+            if not chat_id or not message_id or not code:
+                continue
+            if (int(chat_id), int(message_id)) in known:
+                continue
+            await record_published_post(
+                db,
+                chat_id=int(chat_id),
+                message_id=int(message_id),
+                start_param=str(code),
+                markup=None,
+                bot_username=None,
+                movie_id=movie.get("id"),
+            )
+            known.add((int(chat_id), int(message_id)))
+            added += 1
+        offset += len(movies)
+        if len(movies) < 200:
+            break
+    return added
+
+
+async def fetch_message_markup(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+) -> InlineKeyboardMarkup | None:
+    """
+    قراءة الأزرار الحالية لرسالة منشورة (تعديل بلا تغيير في الكيبورد).
+
+    تُستعمل فقط للمنشورات التي لا توجد لوحة أزرار محفوظة لها، فترجع
+    الأزرار كما هي — فلا يتغيّر نص الزر ولا بقية الأزرار.
+    """
+    try:
+        message = await bot.edit_message_reply_markup(
+            chat_id=chat_id, message_id=message_id
+        )
+    except TelegramAPIError as exc:
+        logger.warning(
+            "تعذّرت قراءة أزرار الرسالة (%s/%s): %s", chat_id, message_id, exc
+        )
+        return None
+    markup = getattr(message, "reply_markup", None)
+    return markup if isinstance(markup, InlineKeyboardMarkup) else None
+
+
+async def rebuild_post_markup(
+    db: Database,
+    post: dict[str, Any],
+    settings: Any,
+    lang: str,
+) -> InlineKeyboardMarkup | None:
+    """
+    إعادة بناء لوحة أزرار منشور قديم من قالب المنشور المعتمد.
+
+    تُستعمل إذا تعذّرت قراءة الأزرار من تيليجرام: البنية صحيحة (الأزرار
+    الثلاثة نفسها) والنصوص من القالب — والرابط يُستبدل بالأساس.
+    """
+    movie_id = post.get("movie_id")
+    movie = await db.get_movie(int(movie_id)) if movie_id else None
+    if movie is None:
+        return None
+    code = movie.get("code")
+    if not code:
+        return None
+    servers = movie.get("servers") or resolve_servers(
+        getattr(settings, "server_bots", ()), None
+    )
+    if not servers:
+        return None
+    is_series = movie.get("media_type") == "tv"
+    return channel_post_keyboard(str(code), servers, lang, is_series)
+
+
+@router.message(Command("update_links"))
+async def cmd_update_links(
+    message: Message,
+    db: Database,
+    settings: Any,
+    lang: str,
+) -> None:
+    """
+    تحديث روابط الأزرار في كل المنشورات القديمة بعد تغيير توكن البوت.
+
+    يعمل للأدمن فقط. يقرأ سجل المنشورات المحفوظ (داخل ملف النسخ
+    الاحتياطي) — ويضيف إليه المنشورات القديمة غير المسجّلة — ثم يمرّ
+    عليها واحداً تلو الآخر، فيعدّل زر كل منشور ليشير إلى اسم البوت
+    الجديد (getMe) مع الإبقاء على نص الزر وبقية الأزرار.
+
+    بين كل تعديل وآخر فاصل زمني (0.7 ثانية) تفادياً لحدود تيليجرام،
+    وأي منشور حُذف أو فشل يُتجاهل ولا يوقف العملية.
+    """
+    if not is_admin(message, settings):
+        return
+
+    # البوت الأساسي هو الناشر (وزر المشاهدة يشير إليه) — فمنه يُحدَّث الرابط
+    if not getattr(settings, "is_primary", True):
+        await message.answer(
+            text=tr("admin_update_links_primary_only", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    await backfill_published_posts(db, lang)
+    posts = await db.list_published_posts()
+    if not posts:
+        await message.answer(
+            text=tr("admin_update_links_empty", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    try:
+        me = await message.bot.me()
+    except Exception as exc:  # pragma: no cover - شبكة
+        logger.warning("تعذّر جلب بيانات البوت عبر getMe: %s", exc)
+        await message.answer(
+            text=tr("admin_update_links_no_username", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    new_username = str(getattr(me, "username", "") or "").lstrip("@")
+    if not new_username:
+        await message.answer(
+            text=tr("admin_update_links_no_username", lang),
+            parse_mode="HTML",
+        )
+        return
+
+    await message.answer(
+        text=tr(
+            "admin_update_links_started",
+            lang,
+            count=len(posts),
+            username=new_username,
+        ),
+        parse_mode="HTML",
+    )
+
+    succeeded = failed = skipped = 0
+    old_usernames: set[str] = set()
+
+    for index, post in enumerate(posts):
+        chat_id = int(post.get("chat_id") or 0)
+        message_id = int(post.get("message_id") or 0)
+        start_param = str(post.get("start_param") or "")
+        if not chat_id or not message_id or not start_param:
+            skipped += 1
+            continue
+
+        # لوحة الأزرار: المحفوظة أولاً، ثم قراءة المحتوى، ثم rebuild
+        markup = markup_from_json(post.get("markup_json"))
+        if markup is None:
+            markup = await fetch_message_markup(message.bot, chat_id, message_id)
+        if markup is None:
+            markup = await rebuild_post_markup(db, post, settings, lang)
+        if markup is None:
+            failed += 1
+            continue
+
+        new_markup, old_username = replace_deep_link(
+            markup,
+            start_param,
+            new_username,
+            post.get("button_text"),
+        )
+        if new_markup is None:
+            skipped += 1
+            continue
+
+        try:
+            await message.bot.edit_message_reply_markup(
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=new_markup,
+            )
+            succeeded += 1
+            if old_username:
+                old_usernames.add(old_username)
+        except TelegramAPIError as exc:
+            # منشور حُذف أو تعذّر تعديله ⇒ يُتجاهل وتُستمر العملية
+            failed += 1
+            logger.warning(
+                "تعذّر تحديث أزرار المنشور (%s/%s): %s", chat_id, message_id, exc
+            )
+            retry_after = getattr(exc, "retry_after", None)
+            if retry_after:
+                await asyncio.sleep(float(retry_after) + 1.0)
+
+        # فاصل زمني بين كل تعديل وآخر (تفادي FloodWait)
+        if index < len(posts) - 1:
+            await asyncio.sleep(LINKS_UPDATE_DELAY)
+
+    report = tr(
+        "admin_update_links_report",
+        lang,
+        ok=succeeded,
+        failed=failed,
+        skipped=skipped,
+        total=len(posts),
+        username=new_username,
+    )
+    if old_usernames:
+        report += "\n\n" + tr(
+            "admin_update_links_old_bot", lang, old=sorted(old_usernames)[0]
+        )
+
+    await message.answer(text=report, parse_mode="HTML")

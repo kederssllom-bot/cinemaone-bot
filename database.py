@@ -232,6 +232,23 @@ CREATE TABLE IF NOT EXISTS archive_drafts (
     UNIQUE (archive_chat_id, archive_message_id)
 );
 
+-- سجل المنشورات المنشورة في القنوات العامة.
+-- يُحفظ في ملف النسخ الاحتياطي (cinemaone.db) مع بيانات العمل ورمز
+-- التشغيل (start param)، فيمكن تحديث أزرار الروابط العميقة لاحقاً
+-- بلا إعادة نشر (الأمر /update_links) — مثلاً بعد استبدال البوت بتوكن جديد.
+CREATE TABLE IF NOT EXISTS published_posts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id       INTEGER NOT NULL,   -- channel_id: القناة التي نُشر فيها المنشور
+    message_id    INTEGER NOT NULL,   -- message_id: رقم رسالة المنشور فيها
+    start_param   TEXT,               -- رمز العمل (start param) في رابط الزر
+    button_text   TEXT,               -- نص الزر الأصلي (نصّه كما في المنشور)
+    markup_json   TEXT,               -- لوحة الأزرار كاملة (JSON) للحفاظ على الشكل
+    movie_id      INTEGER,            -- العمل المرتبط بالمنشور (إن وُجد)
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE (chat_id, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key               TEXT PRIMARY KEY,
     value             TEXT
@@ -553,7 +570,7 @@ class Database:
         tables = (
             "users", "movies", "episodes", "ratings", "watchlist",
             "view_log", "reports", "requests", "chat_history",
-            "settings", "archive_drafts",
+            "settings", "archive_drafts", "published_posts",
         )
         dump: dict[str, list[dict[str, Any]]] = {}
         for table in tables:
@@ -1397,6 +1414,77 @@ class Database:
         """حذف مسودة الأرشيف."""
         await self._execute(
             "DELETE FROM archive_drafts WHERE id = ?", (int(draft_id),)
+        )
+
+    # ==================================================================
+    # سجل المنشورات المنشورة (لتحديث روابط الأزرار لاحقاً)
+    # ==================================================================
+    async def save_published_post(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        start_param: str | None = None,
+        button_text: str | None = None,
+        markup_json: str | None = None,
+        movie_id: int | None = None,
+    ) -> int:
+        """
+        تسجيل منشور في القناة (channel_id + message_id + نص الزر).
+
+        تُحفظ البيانات في قاعدة البيانات، فتكون ضمن ملف النسخ الاحتياطي
+        (cinemaone.db) مع بيانات العمل ورمز التشغيل (start param)، فيمكن
+        تحديث أزرار الروابط العميقة لاحقاً بلا إعادة نشر.
+
+        تُحدَّث السجلات المكرّرة (نفس الرسالة) بدل تكرارها.
+        """
+        now = to_iso(utcnow())
+        await self._execute(
+            """
+            INSERT INTO published_posts (
+                chat_id, message_id, start_param, button_text,
+                markup_json, movie_id, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                start_param = excluded.start_param,
+                button_text = excluded.button_text,
+                markup_json = excluded.markup_json,
+                movie_id = excluded.movie_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(chat_id), int(message_id), start_param or None,
+                button_text or None, markup_json or None,
+                int(movie_id) if movie_id else None, now, now,
+            ),
+        )
+        self._notify_mutation("movie")
+        row = await self._fetch_one(
+            "SELECT id FROM published_posts WHERE chat_id = ? AND message_id = ?",
+            (int(chat_id), int(message_id)),
+        )
+        return int(row["id"]) if row else 0
+
+    async def list_published_posts(self) -> list[dict[str, Any]]:
+        """قائمة المنشورات المحفوظة (الأقدم أولاً) لتحديث روابطها."""
+        rows = await self._fetch_all(
+            "SELECT * FROM published_posts ORDER BY id"
+        )
+        return [dict(row) for row in rows]
+
+    async def count_published_posts(self) -> int:
+        """عدد المنشورات المحفوظة."""
+        row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM published_posts"
+        )
+        return int(row["total"]) if row else 0
+
+    async def delete_published_post(self, chat_id: int, message_id: int) -> None:
+        """حذف منشور من السجل (بعد حذف رسالته من القناة)."""
+        await self._execute(
+            "DELETE FROM published_posts WHERE chat_id = ? AND message_id = ?",
+            (int(chat_id), int(message_id)),
         )
 
     async def archive_message_has_episode(
