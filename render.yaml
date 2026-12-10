@@ -38,6 +38,9 @@ services:
       # --- المالك والقنوات ---
       - key: ADMIN_ID
         sync: false
+      # --- اليوزربوت (النشر التلقائي من حساب اليوزربوت) ---
+      - key: USERBOT_ID
+        value: "7935190658"
       - key: MAIN_CHANNEL_ID
         sync: false
       - key: ARCHIVE_CHANNEL_ID

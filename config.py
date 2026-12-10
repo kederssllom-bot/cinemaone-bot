@@ -157,6 +157,9 @@ class Settings:
     allow_reports: bool = True
     inline_enabled: bool = True
     channel_rules: str = ""
+    # معرّف حساب اليوزربوت (User ID) الذي تُنشر ملفاته الفيديو تلقائياً.
+    # صفر = النشر التلقائي معطّل.
+    userbot_id: int = 0
 
     # ------------------------------------------------------------------
     @property
@@ -210,6 +213,9 @@ def load_settings() -> Settings:
             "كتابةً صحيحة (مثال: 123456789)."
         )
 
+    # معرّف اليوزربوت (اختياري): من يُرسل ملفات الفيديو للنشر التلقائي.
+    userbot_id = _get_int("USERBOT_ID", 0)
+
     main_channel_id = _get("MAIN_CHANNEL_ID")
     if not main_channel_id:
         raise RuntimeError("متغير البيئة MAIN_CHANNEL_ID غير مضبوط.")
@@ -240,6 +246,7 @@ def load_settings() -> Settings:
     return Settings(
         bot_token=bot_token,
         admin_id=admin_id,
+        userbot_id=userbot_id,
         main_channel_id=main_channel_id,
         archive_channel_id=archive_channel_id,
         tmdb_api_key=tmdb_api_key,

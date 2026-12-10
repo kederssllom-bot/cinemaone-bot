@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover - نادر
 from admin_handlers import router as admin_router
 from admin_handlers import run_backup, stop_episode_worker
 from ai_assistant import AIAssistant
+from auto_publisher import router as auto_router
 from archive_watcher import router as archive_router
 from archive_watcher import start_archive_worker, stop_archive_worker
 from config import settings
@@ -593,10 +594,13 @@ def build_dispatcher(
     dp.update.outer_middleware(UserStateMiddleware(db=db))
 
     # الراوترات بالترتيب:
+    #   0) النشر التلقائي من حساب اليوزربوت — أولاً كي لا يبتلع أي
+    #      راوتر آخر ملفات الفيديو الواردة منه.
     #   1) المستخدم (الأوامر والتصفح والتدفّقات)
     #   2) لوحة الأدمن (أوامر الإدارة)
     #   3) المحادثة الحرّة مع المساعد الذكي — أخيراً كي لا يبتلع
     #      أوامر البوت أو الإدارة.
+    dp.include_router(auto_router)
     dp.include_router(user_router)
     dp.include_router(admin_router)
     # مراقبة قناة الأرشيف (فهرسة الملفات الجديدة تلقائياً)

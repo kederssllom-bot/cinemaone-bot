@@ -1955,6 +1955,106 @@ TEXT: dict[str, dict[str, str]] = {
         "ar": "🔙 رجوع",
         "en": "🔙 Back",
     },
+
+    # ==========================================================================
+    # النشر التلقائي (اليوزربوت) وقائمة المراجعة اليدوية
+    # ==========================================================================
+    "auto_publish_published": {
+        "ar": (
+            "✅ <b>نُشر تلقائياً</b>\n"
+            "🎬 {title} ({year})\n"
+            "🔗 {link}"
+        ),
+        "en": (
+            "✅ <b>Published automatically</b>\n"
+            "🎬 {title} ({year})\n"
+            "🔗 {link}"
+        ),
+    },
+    "auto_publish_duplicate": {
+        "ar": (
+            "⚠️ <b>منشور مسبقاً — تم التخطّي</b>\n"
+            "🎬 {title} ({year})\n"
+            "أُضيف الملف كحلقة على العمل المنشور بلا منشور جديد.\n"
+            "🔗 {link}"
+        ),
+        "en": (
+            "⚠️ <b>Already published — skipped</b>\n"
+            "🎬 {title} ({year})\n"
+            "The file was attached as an episode to the published work; "
+            "no new post was made.\n"
+            "🔗 {link}"
+        ),
+    },
+    "auto_publish_failed": {
+        "ar": (
+            "❌ <b>فشل النشر التلقائي</b>\n"
+            "🎬 {title}\n"
+            "الخطأ: {error}\n"
+            "العمل محفوظ في القاعدة — يمكن نشره من لوحة الأدمن."
+        ),
+        "en": (
+            "❌ <b>Auto-publish failed</b>\n"
+            "🎬 {title}\n"
+            "Error: {error}\n"
+            "The work is saved in the database and can be published "
+            "from the admin panel."
+        ),
+    },
+    "auto_review_alert": {
+        "ar": (
+            "🕓 <b>مراجعة يدوية مطلوبة</b>\n"
+            "لم يُعثر على تطابق تلقائي لهذا الملف:\n"
+            "🎬 الاسم: <code>{title}</code>\n"
+            "📅 السنة: {year}\n"
+            "📁 الملف: <code>{file}</code>\n"
+            "💾 الحجم: {size} MB\n"
+            "ℹ️ السبب: {note}\n"
+            "رقم العنصر: <code>{item}</code> — بانتظار المراجعة: {pending}\n"
+            "للنشر اليدوي: <code>/autopublish {item} &lt;اسم الفيلم&gt;</code>"
+        ),
+        "en": (
+            "🕓 <b>Manual review required</b>\n"
+            "No automatic match was found for this file:\n"
+            "🎬 Title: <code>{title}</code>\n"
+            "📅 Year: {year}\n"
+            "📁 File: <code>{file}</code>\n"
+            "💾 Size: {size} MB\n"
+            "ℹ️ Reason: {note}\n"
+            "Item id: <code>{item}</code> — pending: {pending}\n"
+            "Manual publish: <code>/autopublish {item} &lt;title&gt;</code>"
+        ),
+    },
+    "autolist_title": {
+        "ar": "🕓 <b>قائمة المراجعة اليدوية</b> — {count} عنصر",
+        "en": "🕓 <b>Manual review queue</b> — {count} item(s)",
+    },
+    "autolist_item": {
+        "ar": "• <code>#{id}</code> — {title} ({year})\n   📁 {file}",
+        "en": "• <code>#{id}</code> — {title} ({year})\n   📁 {file}",
+    },
+    "autolist_empty": {
+        "ar": "✅ لا توجد عناصر في قائمة المراجعة اليدوية.",
+        "en": "✅ The manual review queue is empty.",
+    },
+    "autolist_hint": {
+        "ar": "للنشر: <code>/autopublish &lt;الرقم&gt; &lt;اسم الفيلم&gt;</code>",
+        "en": "To publish: <code>/autopublish &lt;id&gt; &lt;title&gt;</code>",
+    },
+    "auto_cmd_usage": {
+        "ar": (
+            "⚠️ الاستعمال: <code>/autopublish &lt;الرقم&gt; [اسم الفيلم]</code>\n"
+            "مثال: <code>/autopublish 12 Interstellar</code>"
+        ),
+        "en": (
+            "⚠️ Usage: <code>/autopublish &lt;id&gt; [title]</code>\n"
+            "Example: <code>/autopublish 12 Interstellar</code>"
+        ),
+    },
+    "auto_item_missing": {
+        "ar": "⚠️ لا يوجد عنصر بهذا الرقم في قائمة المراجعة (أو نُشر مسبقاً).",
+        "en": "⚠️ No such item in the review queue (or it was already published).",
+    },
 }
 
 

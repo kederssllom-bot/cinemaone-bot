@@ -163,6 +163,15 @@ class SubscriptionMiddleware(BaseMiddleware):
         if user_id == getattr(self.settings, "admin_id", 0):
             return await handler(event, data)
 
+        # حساب اليوزربوت (من يرسل ملفات الفيديو للنشر التلقائي) لا يُحجب
+        # أيضاً — وإلا لم تصل ملفاته إلى معالج النشر التلقائي أبداً.
+        try:
+            userbot_id = int(getattr(self.settings, "userbot_id", 0) or 0)
+        except (TypeError, ValueError):
+            userbot_id = 0
+        if userbot_id and user_id == userbot_id:
+            return await handler(event, data)
+
         # زر التحقق من الاشتراك واختيار اللغة يمرّان دائماً
         if is_subscription_check_event(event) or is_language_event(event):
             return await handler(event, data)

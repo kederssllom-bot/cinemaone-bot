@@ -250,6 +250,27 @@ CREATE TABLE IF NOT EXISTS published_posts (
     UNIQUE (chat_id, message_id)
 );
 
+-- قائمة المراجعة اليدوية: الفيديوهات التي وصلت من اليوزربوت ولم
+-- يُعثر لها على تطابق في TMDB، فتنتظر مراجعة الأدمن ونشرها يدوياً.
+CREATE TABLE IF NOT EXISTS auto_review_queue (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER,
+    chat_id         INTEGER,
+    message_id      INTEGER,
+    file_id         TEXT,
+    file_unique_id  TEXT,
+    file_name       TEXT,
+    caption         TEXT,
+    title_guess     TEXT,
+    year_guess      INTEGER,
+    size_mb         REAL    NOT NULL DEFAULT 0,
+    duration        INTEGER,
+    status          TEXT    NOT NULL DEFAULT 'pending',
+    note            TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key               TEXT PRIMARY KEY,
     value             TEXT
@@ -278,6 +299,7 @@ CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS idx_users_referrer  ON users(referrer_id);
 CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_archive_drafts_status ON archive_drafts(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_auto_review_status ON auto_review_queue(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_archive ON episodes(archive_chat_id, archive_message_id);
 """
 
@@ -1494,6 +1516,143 @@ class Database:
             "DELETE FROM published_posts WHERE chat_id = ? AND message_id = ?",
             (int(chat_id), int(message_id)),
         )
+
+    async def published_post_for_tmdb_id(
+        self, tmdb_id: int
+    ) -> dict[str, Any] | None:
+        """
+        منشور سابق مرتبط بعمل بنفس معرّف TMDB.
+
+        تُستخدم لمنع تكرار النشر التلقائي: إن وُجد صف في
+        published_posts joined مع movies بنفس tmdb_id فالك العمل
+        منشور بالفعل ولا يجوز نشره مرة أخرى.
+        """
+        if not tmdb_id:
+            return None
+        row = await self._fetch_one(
+            """
+            SELECT p.* FROM published_posts p
+              JOIN movies m ON m.id = p.movie_id
+             WHERE m.tmdb_id = ?
+             ORDER BY p.id DESC LIMIT 1
+            """,
+            (int(tmdb_id),),
+        )
+        return dict(row) if row else None
+
+    async def published_post_for_movie_id(
+        self, movie_id: int
+    ) -> dict[str, Any] | None:
+        """منشور مرتبط بعمل معيّن (لمنع تكرار النشر للحالة نفسها)."""
+        if not movie_id:
+            return None
+        row = await self._fetch_one(
+            """
+            SELECT * FROM published_posts
+             WHERE movie_id = ?
+             ORDER BY id DESC LIMIT 1
+            """,
+            (int(movie_id),),
+        )
+        return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # قائمة المراجعة اليدوية (النشر التلقائي)
+    # ------------------------------------------------------------------
+    async def add_auto_review_item(
+        self,
+        *,
+        user_id: int | None = None,
+        chat_id: int | None = None,
+        message_id: int | None = None,
+        file_id: str | None = None,
+        file_unique_id: str | None = None,
+        file_name: str | None = None,
+        caption: str | None = None,
+        title_guess: str | None = None,
+        year_guess: int | None = None,
+        size_mb: float = 0.0,
+        duration: int | None = None,
+        note: str | None = None,
+    ) -> int:
+        """حفظ ملف بلا تطابق في قائمة المراجعة اليدوية."""
+        now = to_iso(utcnow())
+        item_id = await self._insert(
+            """
+            INSERT INTO auto_review_queue (
+                user_id, chat_id, message_id, file_id, file_unique_id,
+                file_name, caption, title_guess, year_guess,
+                size_mb, duration, status, note, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            """,
+            (
+                int(user_id) if user_id else None,
+                int(chat_id) if chat_id else None,
+                int(message_id) if message_id else None,
+                file_id or None,
+                file_unique_id or None,
+                file_name or None,
+                caption or None,
+                title_guess or None,
+                int(year_guess) if year_guess else None,
+                float(size_mb or 0.0),
+                int(duration) if duration else None,
+                note or None,
+                now, now,
+            ),
+        )
+        self._notify_mutation("auto_review")
+        return item_id
+
+    async def list_auto_review_items(
+        self,
+        status: str = "pending",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """عناصر قائمة المراجعة اليدوية (الأحدث أولاً)."""
+        rows = await self._fetch_all(
+            """
+            SELECT * FROM auto_review_queue
+             WHERE status = ?
+             ORDER BY id DESC LIMIT ?
+            """,
+            (str(status or "pending"), int(limit)),
+        )
+        return [dict(row) for row in rows]
+
+    async def count_auto_review_items(self, status: str = "pending") -> int:
+        """عدد عناصر قائمة المراجعة اليدوية."""
+        row = await self._fetch_one(
+            "SELECT COUNT(*) AS total FROM auto_review_queue WHERE status = ?",
+            (str(status or "pending"),),
+        )
+        return int(row["total"]) if row else 0
+
+    async def get_auto_review_item(self, item_id: int) -> dict[str, Any] | None:
+        """عنصر واحد من قائمة المراجعة اليدوية."""
+        row = await self._fetch_one(
+            "SELECT * FROM auto_review_queue WHERE id = ?",
+            (int(item_id),),
+        )
+        return dict(row) if row else None
+
+    async def set_auto_review_status(
+        self,
+        item_id: int,
+        status: str,
+        note: str | None = None,
+    ) -> None:
+        """تحديث حالة عنصر المراجعة (pending / published / skipped)."""
+        await self._execute(
+            """
+            UPDATE auto_review_queue
+               SET status = ?, note = COALESCE(?, note), updated_at = ?
+             WHERE id = ?
+            """,
+            (str(status), note, to_iso(utcnow()), int(item_id)),
+        )
+        self._notify_mutation("auto_review")
 
     async def archive_message_has_episode(
         self, archive_chat_id: int, archive_message_id: int
