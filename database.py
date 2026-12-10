@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS published_posts (
     message_id    INTEGER NOT NULL,   -- message_id: رقم رسالة المنشور فيها
     start_param   TEXT,               -- رمز العمل (start param) في رابط الزر
     button_text   TEXT,               -- نص الزر الأصلي (نصّه كما في المنشور)
+    lang          TEXT,               -- لغة المنشور الأصلية (لنص الأزرار)
     markup_json   TEXT,               -- لوحة الأزرار كاملة (JSON) للحفاظ على الشكل
     movie_id      INTEGER,            -- العمل المرتبط بالمنشور (إن وُجد)
     created_at    TEXT NOT NULL,
@@ -315,6 +316,11 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
     # بوستر مخصّص لمسودة الأرشيف (file_id) — نفس منطق جدول movies.
     "archive_drafts": {
         "poster_file_id": "TEXT",
+    },
+    # لغة المنشور الأصلي — تُستخدم في إعادة بناء الأزرار القديمة عند تحديث
+    # الروابط، فتبقى نصوص الأزرار كما نُشرت بلا تغيير.
+    "published_posts": {
+        "lang": "TEXT",
     },
 }
 
@@ -1426,6 +1432,7 @@ class Database:
         *,
         start_param: str | None = None,
         button_text: str | None = None,
+        lang: str | None = None,
         markup_json: str | None = None,
         movie_id: int | None = None,
     ) -> int:
@@ -1443,19 +1450,20 @@ class Database:
             """
             INSERT INTO published_posts (
                 chat_id, message_id, start_param, button_text,
-                markup_json, movie_id, created_at, updated_at
+                lang, markup_json, movie_id, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id, message_id) DO UPDATE SET
                 start_param = excluded.start_param,
                 button_text = excluded.button_text,
+                lang = excluded.lang,
                 markup_json = excluded.markup_json,
                 movie_id = excluded.movie_id,
                 updated_at = excluded.updated_at
             """,
             (
                 int(chat_id), int(message_id), start_param or None,
-                button_text or None, markup_json or None,
+                button_text or None, lang or None, markup_json or None,
                 int(movie_id) if movie_id else None, now, now,
             ),
         )

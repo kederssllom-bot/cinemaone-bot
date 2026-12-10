@@ -580,6 +580,7 @@ async def publish_movie(
         markup=keyboard,
         bot_username=bot_username,
         movie_id=movie["id"],
+        lang=lang,
     )
 
     updates: dict[str, Any] = {"servers": list(servers), "is_published": 1}
@@ -3280,6 +3281,7 @@ async def cb_admin_custom_publish(
         start_param=None,
         markup=keyboard,
         bot_username=await resolve_bot_username(callback.bot),
+        lang=lang,
     )
 
     await callback.message.answer(
@@ -4834,6 +4836,7 @@ async def update_channel_poster(
             markup=keyboard,
             bot_username=await resolve_bot_username(bot),
             movie_id=movie.get("id"),
+            lang=lang,
         )
         return True
     except TelegramAPIError as exc:
@@ -4875,6 +4878,7 @@ async def update_channel_poster(
         markup=keyboard,
         bot_username=await resolve_bot_username(bot),
         movie_id=movie.get("id"),
+        lang=lang,
     )
     return True
 
@@ -5486,6 +5490,7 @@ async def record_published_post(
     markup: InlineKeyboardMarkup | None = None,
     bot_username: str | None = None,
     movie_id: int | None = None,
+    lang: str | None = None,
 ) -> None:
     """
     حفظ بيانات المنشور في سجل المنشورات (داخل ملف النسخ الاحتياطي).
@@ -5504,6 +5509,7 @@ async def record_published_post(
             message_id,
             start_param=param or None,
             button_text=button.text if button is not None else None,
+            lang=lang,
             markup_json=markup_to_json(markup),
             movie_id=movie_id,
         )
@@ -5549,6 +5555,7 @@ async def backfill_published_posts(db: Database, lang: str) -> int:
                 markup=None,
                 bot_username=None,
                 movie_id=movie.get("id"),
+                lang=lang,
             )
             known.add((int(chat_id), int(message_id)))
             added += 1
@@ -5556,30 +5563,6 @@ async def backfill_published_posts(db: Database, lang: str) -> int:
         if len(movies) < 200:
             break
     return added
-
-
-async def fetch_message_markup(
-    bot: Any,
-    chat_id: int,
-    message_id: int,
-) -> InlineKeyboardMarkup | None:
-    """
-    قراءة الأزرار الحالية لرسالة منشورة (تعديل بلا تغيير في الكيبورد).
-
-    تُستعمل فقط للمنشورات التي لا توجد لوحة أزرار محفوظة لها، فترجع
-    الأزرار كما هي — فلا يتغيّر نص الزر ولا بقية الأزرار.
-    """
-    try:
-        message = await bot.edit_message_reply_markup(
-            chat_id=chat_id, message_id=message_id
-        )
-    except TelegramAPIError as exc:
-        logger.warning(
-            "تعذّرت قراءة أزرار الرسالة (%s/%s): %s", chat_id, message_id, exc
-        )
-        return None
-    markup = getattr(message, "reply_markup", None)
-    return markup if isinstance(markup, InlineKeyboardMarkup) else None
 
 
 async def rebuild_post_markup(
@@ -5591,8 +5574,14 @@ async def rebuild_post_markup(
     """
     إعادة بناء لوحة أزرار منشور قديم من قالب المنشور المعتمد.
 
-    تُستعمل إذا تعذّرت قراءة الأزرار من تيليجرام: البنية صحيحة (الأزرار
-    الثلاثة نفسها) والنصوص من القالب — والرابط يُستبدل بالأساس.
+    تُستعمل لمنشور نُشر قبل حفظ لوحاته (لا لوحة محفوظة له): البنية
+    الصحيحة (الأزرار الثلاثة نفسها) والنصوص من القالب — والرابط يُستبدل
+    بالأساس. وتُستخدم لغة المنشور الأصلية ونص الزر المحفوظ، فتبقى الأزرار
+    كما نُشرت بلا تغيير.
+
+    ملاحظة: لا تُقرأ الأزرار من تيليجرام عمداً — فالطريقة المعروفة
+    (editMessageReplyMarkup بلا reply_markup) تحذف الأزرار من الرسالة بدل
+    قراءتها، فتمحو أزرار المنشور قبل تحديثه.
     """
     movie_id = post.get("movie_id")
     movie = await db.get_movie(int(movie_id)) if movie_id else None
@@ -5607,7 +5596,26 @@ async def rebuild_post_markup(
     if not servers:
         return None
     is_series = movie.get("media_type") == "tv"
-    return channel_post_keyboard(str(code), servers, lang, is_series)
+    # لغة المنشور الأصلية إن حُفظت، وإلا لغة الأدمن الحالية.
+    post_lang = str(post.get("lang") or "").strip() or lang
+    markup = channel_post_keyboard(str(code), servers, post_lang, is_series)
+
+    # نص الزر الأصلي (كما نُشر) يبقى كما هو على زر المشاهدة.
+    original = str(post.get("button_text") or "").strip()
+    if original and markup.inline_keyboard and markup.inline_keyboard[0]:
+        first = markup.inline_keyboard[0][0]
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                styled_button(
+                    original,
+                    url=first.url,
+                    style=getattr(first, "style", None),
+                )
+            ]
+        ]
+        rows.extend(list(row) for row in markup.inline_keyboard[1:])
+        markup = InlineKeyboardMarkup(inline_keyboard=rows)
+    return markup
 
 
 @router.message(Command("update_links"))
@@ -5687,10 +5695,11 @@ async def cmd_update_links(
             skipped += 1
             continue
 
-        # لوحة الأزرار: المحفوظة أولاً، ثم قراءة المحتوى، ثم rebuild
+        # لوحة الأزرار: المحفوظة أولاً، ثم إعادة بنائها من القالب المعتمد.
+        # لا تُقرأ من تيليجرام: editMessageReplyMarkup بلا reply_markup يحذف
+        # الأزرار من الرسالة (لا يقرؤها) — فكان يمحو أزرار المنشور القديم
+        # قبل تحديثه. المنشور الذي لا تُعاد بناء أزراره يُترك كما هو.
         markup = markup_from_json(post.get("markup_json"))
-        if markup is None:
-            markup = await fetch_message_markup(message.bot, chat_id, message_id)
         if markup is None:
             markup = await rebuild_post_markup(db, post, settings, lang)
         if markup is None:
