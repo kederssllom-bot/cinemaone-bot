@@ -204,6 +204,41 @@ async def run_tests() -> int:
         ap.clean_file_name("The.Dark.Knight.2008.1080p.BluRay.x264.mkv"),
     )
 
+    # وصف قنوات المصدر: نص إضافي بعد اسم الفيلم يجب أن يُقصّ
+    title, year = ap.extract_identity(
+        "**You Can See Everything 2026 | النسخة الخاصة: أعلى دقة وترجمة حصرية...**",
+        None,
+    )
+    check(
+        "قصّ تفاصيل النسخة بعد |",
+        (title, year) == ("You Can See Everything", 2026),
+        f"{title} / {year}",
+    )
+
+    title, year = ap.extract_identity(
+        "Interstellar 2014 - النسخة الخاصة بترجمة حصرية بجودة 4K",
+        None,
+    )
+    check(
+        "قصّ التفاصيل بعد الشرطة",
+        (title, year) == ("Interstellar", 2014),
+        f"{title} / {year}",
+    )
+
+    title, year = ap.extract_identity("Dune_2021 مترجم بجودة 1080p", None)
+    check(
+        "تنظيف الرموز (* و _) وكلمة الجودة",
+        (title, year) == ("Dune", 2021),
+        f"{title} / {year}",
+    )
+
+    title, year = ap.extract_identity("Spider-Man 2023 - 2023", None)
+    check(
+        "الاحتفاظ بالسنة بعد الشرطة",
+        (title, year) == ("Spider-Man", 2023),
+        f"{title} / {year}",
+    )
+
     # ------------------------------------------------------------------
     # 2) قاعدة البيانات + قائمة المراجعة اليدوية
     # ------------------------------------------------------------------

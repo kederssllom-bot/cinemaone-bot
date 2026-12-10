@@ -125,6 +125,7 @@ def make_button_message(message_id: int = 55, on_click: Any = None) -> Any:
         buttons=[[button]],
         video=None,
         document=None,
+        media=None,
         chat_id=SimpleNamespace(channel_id=777),
         clicked=False,
         clicked_index=None,
@@ -152,7 +153,22 @@ def make_video_message(message_id: int = 10, text: str = "") -> Any:
         buttons=[],
         video=object(),
         document=document,
+        media=document,
         chat_id=SimpleNamespace(channel_id=555),
+    )
+
+
+def make_file_message(message_id: int = 60, text: str = "") -> Any:
+    """رسالة تحمل ملفاً (ليس فيديو) — تُلتقط بفحص آخر الرسائل."""
+    document = SimpleNamespace(mime_type="application/pdf", attributes=[])
+    return SimpleNamespace(
+        id=message_id,
+        text=text,
+        buttons=[],
+        video=None,
+        document=document,
+        media=document,
+        chat_id=SimpleNamespace(channel_id=777),
     )
 
 
@@ -176,6 +192,7 @@ def make_subscribe_reply() -> Any:
         buttons=[[button]],
         video=None,
         document=None,
+        media=None,
         chat_id=SimpleNamespace(channel_id=777),
     )
 
@@ -341,6 +358,33 @@ async def test_poll_catches_video() -> None:
         check("تم رفع الفيديو", len(client.sent_files) == 1, f"العدد: {len(client.sent_files)}")
 
 
+async def test_poll_catches_any_media() -> None:
+    print("\n== الفحص الدوري يلتقط أي رسالة وسائط ==")
+    async with TempDB() as db:
+        client = FakeClient()
+        scraper = await build_scraper(client, db, poll_interval=0.05, poll_limit=3)
+
+        file_message = make_file_message(779, text="ملف الفيلم")
+
+        async def on_click() -> None:
+            client.recent_messages = [file_message]
+
+        button_message = make_button_message(58, on_click=on_click)
+        client.reply_factory = lambda text: button_message
+        client.last_sent_id = 500
+
+        poster = make_poster_message(25, "CODE14")
+        status = await scraper.handle_message(poster, "Movies_A")
+        check("حالة التدفّق = delivered (ملف وسائط)", status == "delivered", f"الحالة: {status}")
+        check("تم رفع الملف", len(client.sent_files) == 1, f"العدد: {len(client.sent_files)}")
+        if client.sent_files:
+            check(
+                "الكابشن من نص الرسالة",
+                client.sent_files[0].get("caption") == "ملف الفيلم",
+                f"الكابشن: {client.sent_files[0].get('caption')!r}",
+            )
+
+
 async def test_poll_ignores_old_video() -> None:
     print("\n== الفحص الدوري لا يلتقط فيديو قديماً ==")
     async with TempDB() as db:
@@ -472,6 +516,7 @@ async def main() -> int:
     await test_start_button_flow()
     await test_auto_click_watch_button()
     await test_poll_catches_video()
+    await test_poll_catches_any_media()
     await test_poll_ignores_old_video()
     await test_monitor_registration()
     await test_subscribe_request()

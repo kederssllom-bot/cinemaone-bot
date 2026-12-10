@@ -99,6 +99,64 @@ _FILE_EXT_RE = re.compile(
     r"\.(?:mp4|mkv|avi|mov|webm|m4v|mpg|mpeg|ts|wmv|flv|3gp)$", re.IGNORECASE
 )
 
+# فاصل «|» في وصف قنوات المصدر — ما بعده تفاصيل (نسخة/ترجمة) لا اسم عمل
+_CAPTION_PIPE_RE = re.compile(r"\s*[|｜]\s*")
+
+# شرطة تفصل الاسم عن الوصف (مثل: Movie 2026 - النسخة الخاصة)
+_CAPTION_DASH_RE = re.compile(r"\s+[-–—]{1,2}\s+")
+
+# كلمات البيانات الوصفية داخل الوصف (نسخة/ترجمة/جودة) وعلامات الدقة
+_CAPTION_QUALITY_RE = re.compile(
+    r"(?:"
+    r"النسخ|ترجم|جود|حصري|دقة"
+    r"|\b\d{3,4}[pP]\b|\b4[kK]\b|\b[fF][hH][dD]\b|\b[uU][hH][dD]\b"
+    r"|\bblu[\s\-]?ray\b|\bweb[\s\-]?(?:dl|rip|hd)\b|\b[xX]26[45]\b"
+    r"|\bhevc\b|\baac\b|\bac3\b|\bdts\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# سنة وحدها بعد الشرطة (Movie 2026 - 2018) — تُحفظ مع الاسم
+_YEAR_ONLY_RE = re.compile(r"^\d{4}$")
+
+
+def _split_caption_noise(value: str) -> str:
+    """
+    قصّ الجزء الزائد من الوصف.
+
+    ما بعد «|» هو تفاصيل عن النسخة والترجمة، وما بعد « - » هو وصف
+    الجودة — فلا علاقة له باسم العمل. (تُحفظ السنة إن كانت كل ما بعد الشرطة.)
+    """
+    parts = [part for part in _CAPTION_PIPE_RE.split(value) if part.strip()]
+    if parts:
+        value = parts[0].strip()
+
+    match = _CAPTION_DASH_RE.search(value)
+    if match:
+        tail = value[match.end():].strip()
+        head = value[: match.start()].strip()
+        if _YEAR_ONLY_RE.match(tail) and not re.search(r"\b\d{4}\b", head):
+            # السنة وحدها بعد الشرطة ⇒ تُنقل إلى الاسم
+            head = f"{head} {tail}"
+        value = head
+    return value
+
+
+def _word_start(value: str, index: int) -> int:
+    """بداية الكلمة التي يقع عندها الفهرس (حتى لا يُقصّ داخل الكلمة)."""
+    start = index
+    while start > 0 and (value[start - 1].isalnum() or value[start - 1] in "_*"):
+        start -= 1
+    return start
+
+
+def _cut_at_caption_quality(value: str) -> str:
+    """قصّ الوصف من أول كلمة جودة/ترجمة/نسخة."""
+    match = _CAPTION_QUALITY_RE.search(value)
+    if not match:
+        return value
+    return value[: _word_start(value, match.start())].strip()
+
 
 def clean_caption_line(line: str) -> str:
     """تنظيف سطر من الوصف ليصبح اسم عمل قابلاً للبحث في TMDB."""
@@ -107,6 +165,11 @@ def clean_caption_line(line: str) -> str:
         return ""
     value = _NOISE_PREFIX_RE.sub("", value)
     value = _NOISE_SUFFIX_RE.sub("", value)
+    # ما بعد الفواصل وكلمات الجودة لا علاقة له باسم العمل
+    value = _split_caption_noise(value)
+    value = _cut_at_caption_quality(value)
+    # الرموز الخاصة (* و _) تشوّش البحث في TMDB
+    value = re.sub(r"[*_]+", " ", value)
     value = value.strip(" \t\n\r:;-–—_|.")
     return re.sub(r"\s+", " ", value).strip()
 

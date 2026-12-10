@@ -339,6 +339,11 @@ def first_button_of(message: Any) -> Any:
     return None
 
 
+def has_media(message: Any) -> bool:
+    """هل تحمل الرسالة أي وسائط (فيديو، ملف، صورة)؟"""
+    return getattr(message, "media", None) is not None
+
+
 def has_video(message: Any) -> bool:
     """هل الرسالة تحمل ملف فيديو (فيديو عادي أو مستند فيديو)؟"""
     if getattr(message, "video", None) is not None:
@@ -549,7 +554,13 @@ class Scraper:
         فلا يتعرّف عليها البوت.
         """
         TMP_DIR.mkdir(parents=True, exist_ok=True)
-        base_name = self._original_file_name(video_message) or f"video_{video_message.id}.mp4"
+        base_name = self._original_file_name(video_message)
+        if not base_name:
+            base_name = (
+                f"media_{video_message.id}.jpg"
+                if getattr(video_message, "photo", None) is not None
+                else f"video_{video_message.id}.mp4"
+            )
         temp_path = TMP_DIR / f"{video_message.id}_{base_name}"
 
         try:
@@ -566,13 +577,16 @@ class Scraper:
             document = getattr(video_message, "document", None)
             mime_type = (getattr(document, "mime_type", None) or None) if document else None
             was_video = getattr(video_message, "video", None) is not None
+            is_photo = getattr(video_message, "photo", None) is not None
+            if mime_type is None and is_photo:
+                mime_type = "image/jpeg"
 
             await self.client.send_file(
                 self.target_entity,
                 file=str(path),
                 caption=caption,
                 attributes=self._document_attributes(video_message) or None,
-                force_document=not was_video,
+                force_document=not (was_video or is_photo),
                 mime_type=mime_type,
                 supports_streaming=was_video,
             )
@@ -712,18 +726,37 @@ class Scraper:
                 except Exception as exc:
                     logger.debug("تعذّر فحص آخر الرسائل: %s", exc)
                     continue
+                candidates = []
                 for message in recent or []:
                     message_id = int(getattr(message, "id", 0) or 0)
                     if base_message_id and message_id <= base_message_id:
                         continue  # رسالة أقدم من رسالة البداية
-                    if not has_video(message):
+                    if not has_media(message):
                         continue
-                    if not future.done():
-                        logger.info(
-                            "التقطتُ الفيديو من آخر الرسائل (المعرّف %s)", message_id
-                        )
-                        future.set_result({"kind": "video", "message": message})
-                    return
+                    candidates.append(message)
+
+                # الأولوية لفيديو/ملف، ثم لأي رسالة وسائط بلا أزرار
+                # (الرسالة التي فيها أزرار هي البوستر لا الملف المطلوب).
+                chosen = None
+                for message in candidates:
+                    if has_video(message):
+                        chosen = message
+                        break
+                if chosen is None:
+                    for message in candidates:
+                        if first_button_of(message) is None:
+                            chosen = message
+                            break
+                if chosen is None:
+                    continue
+
+                if not future.done():
+                    logger.info(
+                        "التقطتُ الملف من آخر الرسائل (المعرّف %s)",
+                        getattr(chosen, "id", "?"),
+                    )
+                    future.set_result({"kind": "video", "message": chosen})
+                return
 
         async def handler(event: Any) -> None:
             nonlocal clicks
