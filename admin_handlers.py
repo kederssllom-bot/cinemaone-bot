@@ -57,6 +57,8 @@ from database import (
 from db_backup import create_snapshot
 from keyboards import (
     ADMIN_PUBLISHED_PAGE_SIZE,
+    POSTER_CTX_MANAGE,
+    POSTER_CTX_PREVIEW,
     admin_archive_draft_preview_keyboard,
     admin_archive_draft_search_keyboard,
     admin_archive_drafts_keyboard,
@@ -402,6 +404,26 @@ def poster_file_id_of(message: Message) -> str | None:
     return message.photo[-1].file_id
 
 
+def poster_ctx_from_callback(callback_data: str) -> str:
+    """
+    سياق زر «🖼 تغيير البوستر» المستخرج من بيانات الزر.
+
+    «pv» : الزر على بطاقة معاينة (فيلم/مسلسل أو مسودة أرشيف) — فتُحدَّث
+            المعاينة نفسها في مكانها فوراً.
+    «mg» : الزر على شاشة إدارة/تفاصيل — فلا تُمسّ تلك الشاشة، بل يُحدَّث
+            منشور القناة إن كان العمل منشوراً.
+    «»  : أزرار قديمة بلا لاحقة — تُعامل بأمان (بلا حذف أي رسالة).
+    """
+    parts = (callback_data or "").split(":")
+    for index in (3, 4):
+        if len(parts) > index and parts[index] in (
+            POSTER_CTX_PREVIEW,
+            POSTER_CTX_MANAGE,
+        ):
+            return parts[index]
+    return ""
+
+
 async def build_preview_parts(
     bot: Any,
     movie: dict[str, Any],
@@ -452,7 +474,8 @@ async def send_preview(
         bot, movie, settings, db, lang
     )
     if poster_path:
-        photo = poster_source({"poster_path": poster_path})
+        # يُبقى أفضلية صورة الأدمن (file_id) على مسار TMDB المعطى.
+        photo = poster_source({**movie, "poster_path": poster_path})
 
     if photo:
         try:
@@ -4814,6 +4837,9 @@ async def update_channel_poster(
         )
         return True
     except TelegramAPIError as exc:
+        # المنشور يحمل الصورة نفسها — لا تغيير لازم، ولا يُعاد النشر.
+        if "not modified" in str(exc).lower():
+            return True
         logger.warning("تعذّر استبدال صورة المنشور: %s", exc)
 
     # المنشور بلا صورة (رسالة نصية) ⇒ يُنشر من جديد بالصورة الجديدة.
@@ -4835,40 +4861,32 @@ async def update_channel_poster(
         logger.warning("تعذّر حذف المنشور النصي القديم: %s", exc)
 
     await db.set_movie_main_message(movie["id"], sent.chat.id, sent.message_id)
+
+    # سجل المنشور: يُزال القديم ويُسجَّل الجديد (حتى يعمل أمر /update_links).
+    try:
+        await db.delete_published_post(int(chat_id), int(message_id))
+    except Exception as exc:  # pragma: no cover - حماية
+        logger.warning("تعذّر إزالة سجل المنشور القديم: %s", exc)
+    await record_published_post(
+        db,
+        chat_id=sent.chat.id,
+        message_id=sent.message_id,
+        start_param=movie.get("code"),
+        markup=keyboard,
+        bot_username=await resolve_bot_username(bot),
+        movie_id=movie.get("id"),
+    )
     return True
 
 
-async def refresh_movie_preview(
+async def _deliver_preview_card(
     bot: Any,
     chat_id: int,
-    message_id: int | None,
-    movie: dict[str, Any],
-    settings: Any,
-    db: Database,
-    lang: str,
+    caption: str,
+    keyboard: InlineKeyboardMarkup,
+    photo: str | None,
 ) -> None:
-    """
-    تحديث معاينة العمل فوراً بعد تغيير البوستر.
-
-    تُعدَّل رسالة المعاينة نفسها (صورتها ونصها وأزرارها) إن كانت بطاقة
-    صورة، وإلا تُرسل معاينة جديدة مكانها.
-    """
-    caption, keyboard, photo = await build_preview_parts(
-        bot, movie, settings, db, lang
-    )
-    if photo and message_id:
-        media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
-        try:
-            await bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=int(message_id),
-                media=media,
-                reply_markup=keyboard,
-            )
-            return
-        except TelegramAPIError as exc:
-            logger.warning("تعذّر تحديث صورة المعاينة: %s", exc)
-
+    """إرسال معاينة (صورة أو نص) في رسالة جديدة."""
     if photo:
         try:
             await bot.send_photo(
@@ -4891,14 +4909,71 @@ async def refresh_movie_preview(
     )
 
 
+async def _delete_message_quiet(bot: Any, chat_id: int, message_id: int) -> None:
+    """حذف رسالة مع تجاهل الفشل (قد تكون محذوفة أصلاً)."""
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر حذف الرسالة القديمة: %s", exc)
+
+
+async def refresh_movie_preview(
+    bot: Any,
+    chat_id: int,
+    message_id: int | None,
+    movie: dict[str, Any],
+    settings: Any,
+    db: Database,
+    lang: str,
+    *,
+    replace_text: bool = False,
+) -> None:
+    """
+    تحديث معاينة العمل فوراً بعد تغيير البوستر.
+
+    تُعدَّل رسالة المعاينة نفسها (صورتها ونصها وأزرارها) إن كانت بطاقة
+    صورة. وإن كانت رسالة نصية (العمل بلا بوستر قبل) حُذفت وأُرسلت بطاقة
+    صورة مكانها — فيختفي تنبيه «⚠️ لا يوجد بوستر» مع ظهور الصورة الجديدة.
+    """
+    caption, keyboard, photo = await build_preview_parts(
+        bot, movie, settings, db, lang
+    )
+    if photo and message_id:
+        media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
+        try:
+            await bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                media=media,
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError as exc:
+            logger.warning("تعذّر تحديث صورة المعاينة: %s", exc)
+            if not replace_text:
+                await _deliver_preview_card(bot, chat_id, caption, keyboard, photo)
+                return
+            # المعاينة كانت نصاً (بلا بوستر) ⇒ تُحذف وتُرسل بطاقة صورة مكانها.
+            await _delete_message_quiet(bot, chat_id, int(message_id))
+
+    await _deliver_preview_card(bot, chat_id, caption, keyboard, photo)
+
+
 async def refresh_draft_preview(
     bot: Any,
     chat_id: int,
     message_id: int | None,
     draft: dict[str, Any],
     lang: str,
+    *,
+    replace_text: bool = False,
 ) -> None:
-    """تحديث معاينة مسودة الأرشيف فوراً بعد تغيير البوستر."""
+    """
+    تحديث معاينة مسودة الأرشيف فوراً بعد تغيير البوستر.
+
+    إن كانت المعاينة نصية (مسودة بلا بوستر) حُذفت وأُرسلت بطاقة صورة
+    مكانها — فيختفي تنبيه «⚠️ لا يوجد بوستر» مع ظهور الصورة الجديدة.
+    """
     caption, keyboard, photo = await build_draft_preview_parts(draft, lang)
     if photo and message_id:
         media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
@@ -4912,27 +4987,28 @@ async def refresh_draft_preview(
             return
         except TelegramAPIError as exc:
             logger.warning("تعذّر تحديث صورة معاينة المسودة: %s", exc)
+            if not replace_text:
+                await _deliver_preview_card(bot, chat_id, caption, keyboard, photo)
+                return
+            await _delete_message_quiet(bot, chat_id, int(message_id))
 
-    if photo:
-        try:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=photo,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            return
-        except TelegramAPIError as exc:
-            logger.warning("تعذّر إرسال معاينة المسودة: %s", exc)
+    await _deliver_preview_card(bot, chat_id, caption, keyboard, photo)
 
-    await bot.send_message(
-        chat_id=chat_id,
-        text=caption,
-        parse_mode="HTML",
-        reply_markup=keyboard,
-        disable_web_page_preview=True,
-    )
+
+async def _send_poster_confirm(message: Message, file_id: str, lang: str) -> None:
+    """تأكيد رفع صورة البوستر مع عرض الصورة نفسها (شاشة الإدارة)."""
+    try:
+        await message.answer_photo(
+            photo=file_id,
+            caption=tr("admin_poster_updated", lang),
+            parse_mode="HTML",
+        )
+    except TelegramAPIError as exc:
+        logger.warning("تعذّر إرسال صورة البوستر تأكيداً: %s", exc)
+        await message.answer(
+            text=tr("admin_poster_updated", lang),
+            parse_mode="HTML",
+        )
 
 
 @router.callback_query(F.data.startswith("adm:poster:"))
@@ -4975,8 +5051,10 @@ async def cb_admin_change_poster(
     await state.update_data(
         poster_target="movie",
         poster_movie_id=movie_id,
+        poster_ctx=poster_ctx_from_callback(callback.data or ""),
         poster_preview_chat_id=callback.message.chat.id,
         poster_preview_message_id=callback.message.message_id,
+        poster_preview_has_photo=bool(getattr(callback.message, "photo", None)),
     )
     await callback.message.answer(
         text=tr("admin_change_poster_prompt", lang),
@@ -5018,8 +5096,10 @@ async def cb_admin_archive_draft_poster(
     await state.update_data(
         poster_target="draft",
         poster_draft_id=int(draft_id),
+        poster_ctx=poster_ctx_from_callback(callback.data or ""),
         poster_preview_chat_id=callback.message.chat.id,
         poster_preview_message_id=callback.message.message_id,
+        poster_preview_has_photo=bool(getattr(callback.message, "photo", None)),
     )
     await callback.message.answer(
         text=tr("admin_change_poster_prompt", lang),
@@ -5068,8 +5148,13 @@ async def on_admin_change_poster(
 
     await state.clear()
     target = str(data.get("poster_target") or "")
+    ctx = str(data.get("poster_ctx") or "")
     preview_chat = int(data.get("poster_preview_chat_id") or message.chat.id)
     preview_message_id = data.get("poster_preview_message_id")
+    # معاينة بلا صورة (رسالة نصية) ⇒ تُستبدل بالكامل ببطاقة صورة بعد الرفع.
+    replace_text = (
+        ctx == POSTER_CTX_PREVIEW and not data.get("poster_preview_has_photo")
+    )
 
     if target == "draft":
         draft_id = int(data.get("poster_draft_id") or 0)
@@ -5078,13 +5163,22 @@ async def on_admin_change_poster(
             return
         await db.update_archive_draft(draft_id, poster_file_id=file_id)
         draft = await db.get_archive_draft(draft_id)
+        if ctx == POSTER_CTX_MANAGE:
+            # شاشة إدارة: لا تُمسّ الشاشة نفسها — تُرسل صورة البوستر تأكيداً.
+            await _send_poster_confirm(message, file_id, lang)
+            return
         await message.answer(
             text=tr("admin_poster_updated", lang),
             parse_mode="HTML",
         )
         if draft is not None:
             await refresh_draft_preview(
-                message.bot, preview_chat, preview_message_id, draft, lang
+                message.bot,
+                preview_chat,
+                preview_message_id,
+                draft,
+                lang,
+                replace_text=replace_text,
             )
         return
 
@@ -5099,13 +5193,24 @@ async def on_admin_change_poster(
         await message.answer(text=tr("error_not_found", lang))
         return
 
-    await message.answer(
-        text=tr("admin_poster_updated", lang),
-        parse_mode="HTML",
-    )
-    await refresh_movie_preview(
-        message.bot, preview_chat, preview_message_id, movie, settings, db, lang
-    )
+    if ctx == POSTER_CTX_MANAGE:
+        # شاشة إدارة: لا تُمسّ الشاشة نفسها — تُرسل صورة البوستر تأكيداً.
+        await _send_poster_confirm(message, file_id, lang)
+    else:
+        await message.answer(
+            text=tr("admin_poster_updated", lang),
+            parse_mode="HTML",
+        )
+        await refresh_movie_preview(
+            message.bot,
+            preview_chat,
+            preview_message_id,
+            movie,
+            settings,
+            db,
+            lang,
+            replace_text=replace_text,
+        )
 
     # منشور القناة — إن كان العمل منشوراً مسبقاً
     if movie.get("main_chat_id") and movie.get("main_message_id"):

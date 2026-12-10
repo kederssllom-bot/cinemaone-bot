@@ -224,12 +224,34 @@ async def resolve_deep_link(
     return None, None
 
 
-def poster_thumb(movie: dict[str, Any]) -> str | None:
-    """رابط مصغّرة البوستر للاستخدام في نتائج البحث الفوري."""
-    path = movie.get("poster_path")
+def poster_thumb_url(movie: dict[str, Any]) -> str | None:
+    """
+    رابط HTTP لمصغّرة البوستر.
+
+    thumb_url في البحث الفوري يتطلّب رابطاً (لا يقبل file_id)، لذلك تبقى
+    هذه الدالة رابطاً فقط.
+    """
+    path = str(movie.get("poster_path") or "").strip()
     if not path:
         return None
+    if path.startswith(("http://", "https://")):
+        return path
+    if not path.startswith("/"):
+        path = "/" + path
     return f"{TMDB_IMAGE_BASE}/w300{path}"
+
+
+def poster_thumb(movie: dict[str, Any]) -> str | None:
+    """
+    مصدر مصغّرة البوستر: صورة الأدمن المرفوعة (file_id) ثم رابط TMDB.
+
+    file_id تصلح للإرسال بالصور (answer_photo) أما thumb_url في البحث
+    الفوري فيتطلّب رابطاً — لذلك تُستعمل poster_thumb_url هناك.
+    """
+    file_id = str(movie.get("poster_file_id") or "").strip()
+    if file_id:
+        return file_id
+    return poster_thumb_url(movie)
 
 
 async def show_main_menu(
@@ -2239,7 +2261,7 @@ async def inline_search(
                 id=str(movie["id"]),
                 title=f"{title} ({year})",
                 description=description[:100],
-                thumb_url=poster_thumb(movie),
+                thumb_url=poster_thumb_url(movie),
                 input_message_content=InputTextMessageContent(
                     message_text=body,
                     parse_mode="HTML",

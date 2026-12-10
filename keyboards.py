@@ -32,6 +32,17 @@ from locales import format_delete_duration, reply_text, tr
 from services import primary_title
 
 # ---------------------------------------------------------------------------
+# سياق زر «🖼 تغيير البوستر»
+# ---------------------------------------------------------------------------
+# «pv» : الزر على بطاقة معاينة (فيلم/مسلسل أو مسودة أرشيف) — فتُحدَّث
+#         المعاينة نفسها في مكانها فوراً بعد رفع الصورة.
+# «mg» : الزر على شاشة إدارة/تفاصيل — فلا تُمسّ الشاشة، بل يُحدَّث منشور
+#         القناة إن كان العمل منشوراً.
+POSTER_CTX_PREVIEW = "pv"
+POSTER_CTX_MANAGE = "mg"
+
+
+# ---------------------------------------------------------------------------
 # مُساعد الأزرار الملوّنة
 # ---------------------------------------------------------------------------
 def styled_button(
@@ -850,7 +861,7 @@ def admin_published_works_keyboard(
             [
                 styled_button(
                     tr("admin_btn_change_poster", lang),
-                    callback_data=f"adm:poster:{int(movie['id'])}",
+                    callback_data=f"adm:poster:{int(movie['id'])}:{POSTER_CTX_MANAGE}",
                     style=STYLE_PRIMARY,
                 )
             ]
@@ -887,7 +898,7 @@ def admin_delete_confirm_keyboard(movie_id: int, lang: str = "ar") -> InlineKeyb
             [
                 styled_button(
                     tr("admin_btn_change_poster", lang),
-                    callback_data=f"adm:poster:{int(movie_id)}",
+                    callback_data=f"adm:poster:{int(movie_id)}:{POSTER_CTX_MANAGE}",
                     style=STYLE_PRIMARY,
                 )
             ],
@@ -1012,7 +1023,7 @@ def admin_archive_draft_preview_keyboard(
             [
                 styled_button(
                     tr("admin_btn_change_poster", lang),
-                    callback_data=f"adm:adr:poster:{int(draft_id)}",
+                    callback_data=f"adm:adr:poster:{int(draft_id)}:{POSTER_CTX_PREVIEW}",
                     style=STYLE_PRIMARY,
                 ),
             ],
@@ -1130,7 +1141,7 @@ def admin_movie_actions_keyboard(movie_id: int, lang: str) -> InlineKeyboardMark
             [
                 styled_button(
                     tr("admin_btn_change_poster", lang),
-                    callback_data=f"adm:poster:{movie_id}",
+                    callback_data=f"adm:poster:{movie_id}:{POSTER_CTX_MANAGE}",
                     style=STYLE_PRIMARY,
                 )
             ],
@@ -1205,7 +1216,7 @@ def admin_preview_full_keyboard(
         [
             styled_button(
                 tr("admin_btn_change_poster", lang),
-                callback_data=f"adm:poster:{movie_id}",
+                callback_data=f"adm:poster:{movie_id}:{POSTER_CTX_PREVIEW}",
                 style=STYLE_PRIMARY,
             )
         ]

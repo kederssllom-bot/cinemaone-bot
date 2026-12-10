@@ -283,12 +283,14 @@ def build_genre_tags(movie: dict[str, Any]) -> list[str]:
 
 def build_poster_url(movie: dict[str, Any], size: str = "w500") -> str | None:
     """
-    رابط البوستر الكامل.
+    مصدر صورة البوستر كما تُمرَّر إلى تيليجرام.
 
-    قاعدة البيانات تخزّن المسار النسبي فقط (/xyz.jpg)، فيجب بناء
-    رابط TMDB الكامل قبل الإرسال — وإلا فشل إرسال الصورة وسقطت
-    البطاقة إلى نص مجرّد.
+    أفضلية صورة الأدمن المرفوعة (file_id في poster_file_id) ثم مسار TMDB
+    (يُحوَّل إلى رابط كامل). تُعيد None إن لم يكن للعمل أي بوستر.
     """
+    file_id = str(movie.get("poster_file_id") or "").strip()
+    if file_id:
+        return file_id
     direct = movie.get("poster_url")
     if direct and str(direct).startswith("http"):
         return str(direct)
