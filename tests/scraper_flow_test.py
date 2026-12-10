@@ -50,6 +50,8 @@ class FakeClient:
         self.handlers: list[Any] = []
         self.reply_factory: Any = None
         self.on_calls: int = 0
+        self.last_sent_id: int = 0
+        self.recent_messages: list[Any] = []
 
     async def get_entity(self, name: Any) -> Any:
         return SimpleNamespace(username=str(name), id=abs(hash(str(name))) % 100000)
@@ -66,11 +68,17 @@ class FakeClient:
 
     async def send_message(self, entity: Any, text: str) -> Any:
         self.sent_messages.append((entity, text))
+        self.last_sent_id += 1
         if self.reply_factory is not None:
             reply = self.reply_factory(text)
             if reply is not None:
                 await self.deliver(reply)
-        return SimpleNamespace(id=len(self.sent_messages))
+        return SimpleNamespace(id=self.last_sent_id)
+
+    async def get_messages(self, entity: Any, limit: int = 0, **kwargs: Any) -> Any:
+        """آخر الرسائل في المحادثة (كما في تيليجرام)."""
+        messages = list(self.recent_messages)
+        return messages[-limit:] if limit else messages
 
     async def deliver(self, message: Any) -> None:
         """توصيل رسالة وهمية إلى كل المعالجات المسجّلة."""
@@ -194,7 +202,7 @@ class TempDB:
 async def build_scraper(client: FakeClient, db: Any, **overrides: Any) -> Any:
     import userbot_scraper as us
 
-    cfg = us.ScraperConfig(
+    settings: dict[str, Any] = dict(
         api_id=1,
         api_hash="hash",
         target_bot="CinemaOne1_Bot",
@@ -206,8 +214,9 @@ async def build_scraper(client: FakeClient, db: Any, **overrides: Any) -> Any:
         history_daily_limit=15,
         media_timeout=5,
         notify_target="me",
-        **overrides,
     )
+    settings.update(overrides)
+    cfg = us.ScraperConfig(**settings)
     scraper = us.Scraper(client, db, cfg)
     await scraper.setup()
     return scraper
@@ -304,6 +313,54 @@ async def test_auto_click_watch_button() -> None:
             f"الفهرس: {button_message.clicked_index}",
         )
         check("تم رفع الفيديو بعد الضغط", len(client.sent_files) == 1, f"العدد: {len(client.sent_files)}")
+
+
+async def test_poll_catches_video() -> None:
+    print("\n== التقاط الفيديو عبر الفحص الدوري ==")
+    async with TempDB() as db:
+        client = FakeClient()
+        scraper = await build_scraper(client, db, poll_interval=0.05, poll_limit=3)
+
+        video = make_video_message(778)
+
+        async def on_click() -> None:
+            # الفيديو يصل ولا يمرّ عبر معالج الأحداث (الحالة التي كانت تفشل)
+            client.recent_messages = [video]
+
+        button_message = make_button_message(56, on_click=on_click)
+        client.reply_factory = lambda text: button_message
+        client.last_sent_id = 500  # رقم رسالة /start
+
+        poster = make_poster_message(23, "CODE12")
+        status = await scraper.handle_message(poster, "Movies_A")
+        check(
+            "حالة التدفّق = delivered (عبر الفحص الدوري)",
+            status == "delivered",
+            f"الحالة: {status}",
+        )
+        check("تم رفع الفيديو", len(client.sent_files) == 1, f"العدد: {len(client.sent_files)}")
+
+
+async def test_poll_ignores_old_video() -> None:
+    print("\n== الفحص الدوري لا يلتقط فيديو قديماً ==")
+    async with TempDB() as db:
+        client = FakeClient()
+        scraper = await build_scraper(
+            client, db, poll_interval=0.05, poll_limit=3, media_timeout=1
+        )
+
+        async def on_click() -> None:
+            # فيديو أقدم من رسالة /start ⇒ لا يُلتقط
+            client.recent_messages = [make_video_message(400)]
+
+        button_message = make_button_message(57, on_click=on_click)
+        client.reply_factory = lambda text: button_message
+        client.last_sent_id = 500
+
+        poster = make_poster_message(24, "CODE13")
+        status = await scraper.handle_message(poster, "Movies_A")
+        check("لم تُرسل ملفات قديمة", not client.sent_files, "رُفع ملف قديم")
+        check("الحالة ليست delivered", status != "delivered", f"الحالة: {status}")
 
 
 async def test_monitor_registration() -> None:
@@ -414,6 +471,8 @@ async def main() -> int:
     await test_direct_video()
     await test_start_button_flow()
     await test_auto_click_watch_button()
+    await test_poll_catches_video()
+    await test_poll_ignores_old_video()
     await test_monitor_registration()
     await test_subscribe_request()
     await test_queue_worker()

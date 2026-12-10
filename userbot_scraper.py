@@ -216,6 +216,10 @@ class ScraperConfig:
     page_size: int = 50
     # مهلة انتظار فيديو بوت المصدر
     media_timeout: int = 180
+    # فحص دوري لآخر الرسائل من بوت المصدر (لتقط الفيديو حتى لو فاته
+    # معالج الأحداث بعد الضغط على زر «مشاهدة»)
+    poll_interval: float = 3.0
+    poll_limit: int = 3
     # وجهة التنبيهات (me = الرسائل المحفوظة)
     notify_target: str = "me"
     # إعادة محاولة المنشورات المحظورة (طلب اشتراك)
@@ -281,6 +285,8 @@ def load_scraper_config(mode_override: str | None = None) -> ScraperConfig:
         history_daily_limit=_env_int("SCRAPER_HISTORY_DAILY_LIMIT", 15),
         page_size=max(1, _env_int("SCRAPER_PAGE_SIZE", 50)),
         media_timeout=_env_int("SCRAPER_MEDIA_TIMEOUT", 180),
+        poll_interval=_env_float("SCRAPER_POLL_INTERVAL", 3.0),
+        poll_limit=max(1, _env_int("SCRAPER_POLL_LIMIT", 3)),
         notify_target=os.getenv("SCRAPER_NOTIFY_TARGET", "me").strip() or "me",
         retry_blocked=_env_bool("SCRAPER_RETRY_BLOCKED", False),
     )
@@ -669,10 +675,55 @@ class Scraper:
 
         يُسجَّل المستمع أولاً ثم تُرسل رسالة /start (عبر المعامل send)،
         فلا تفوتنا رسالة البوت لو ردّ فوراً.
+
+        إذا ردّ البوت برسالة أزرار (أولها «مشاهدة») بلا فيديو،
+        يُضغط الزر الأول تلقائياً ثم ننتظر وصول الفيديو — سواء أرسله
+        في رسالة جديدة أو عدّل الرسالة نفسها.
+
+        إلى جانب معالج الأحداث يعمل فحص دوري (كل 3 ثوانٍ) لآخر 3 رسائل
+        في محادثة البوت، فيُلتقط الفيديو حتى لو لم يمرّ الحدث علينا.
         """
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         clicked_ids: set[int] = set()
         clicks = 0
+        sent_event = asyncio.Event()
+        base_message_id = 0
+
+        async def poller() -> None:
+            """
+            فحص دوري لآخر الرسائل من بوت المصدر.
+
+            بعض البوتات ترسل الفيديو دون أن يمرّ الحدث عبر معالج الأحداث
+            (خاصة بعد الضغط على زر «مشاهدة») — فنقرأ آخر الرسائل مباشرةً
+            ونلتقط الفيديو لحظة وصوله.
+            """
+            try:
+                await asyncio.wait_for(sent_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return
+            while not future.done():
+                await asyncio.sleep(self.cfg.poll_interval)
+                if future.done():
+                    break
+                try:
+                    recent = await self.client.get_messages(
+                        bot_entity, limit=self.cfg.poll_limit
+                    )
+                except Exception as exc:
+                    logger.debug("تعذّر فحص آخر الرسائل: %s", exc)
+                    continue
+                for message in recent or []:
+                    message_id = int(getattr(message, "id", 0) or 0)
+                    if base_message_id and message_id <= base_message_id:
+                        continue  # رسالة أقدم من رسالة البداية
+                    if not has_video(message):
+                        continue
+                    if not future.done():
+                        logger.info(
+                            "التقطتُ الفيديو من آخر الرسائل (المعرّف %s)", message_id
+                        )
+                        future.set_result({"kind": "video", "message": message})
+                    return
 
         async def handler(event: Any) -> None:
             nonlocal clicks
@@ -732,23 +783,30 @@ class Scraper:
         self.client.add_event_handler(
             handler, events.MessageEdited(from_users=bot_entity)
         )
+        poll_task = asyncio.create_task(poller())
         try:
             if send is not None:
                 try:
-                    await send()
+                    sent = await send()
                 except FloodWaitError as exc:
                     wait = min(int(exc.seconds or 60), 900)
                     logger.warning("FloodWait عند إرسال /start — انتظار %s ثانية", wait)
                     await asyncio.sleep(wait)
-                    await send()
+                    sent = await send()
                 except RPCError as exc:
                     logger.error("تعذّر إرسال /start: %s", exc)
+                    sent_event.set()
                     return {"kind": "error", "error": str(exc)}
+                # رقم رسالة البداية: كل فيديو بعده فهو جديد ولا يُلتقط خطأً
+                base_message_id = int(getattr(sent, "id", 0) or 0)
+            sent_event.set()
             return await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError:
             return {"kind": "timeout"}
         finally:
             self.client.remove_event_handler(handler)
+            poll_task.cancel()
+            await asyncio.gather(poll_task, return_exceptions=True)
 
     async def _click_first_button(self, message: Any) -> bool:
         """الضغط على أول زر في رسالة بوت المصدر (زر «مشاهدة» عادةً)."""
@@ -1016,7 +1074,7 @@ async def run_scraper(cfg: ScraperConfig) -> None:
             f"رقم الهاتف وكود التحقق (الخطأ: {exc})."
         ) from exc
 
-    if not client.is_authorized():
+    if not await client.is_user_authorized():
         await client.disconnect()
         await db.close()
         raise RuntimeError("الجلسة غير مصرّح بها — احذف ملف الجلسة وأعد التشغيل لتسجيل الدخول.")
