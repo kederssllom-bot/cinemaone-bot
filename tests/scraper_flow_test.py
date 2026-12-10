@@ -49,6 +49,7 @@ class FakeClient:
         self.sent_messages: list[tuple[Any, str]] = []
         self.handlers: list[Any] = []
         self.reply_factory: Any = None
+        self.on_calls: int = 0
 
     async def get_entity(self, name: Any) -> Any:
         return SimpleNamespace(username=str(name), id=abs(hash(str(name))) % 100000)
@@ -68,9 +69,23 @@ class FakeClient:
         if self.reply_factory is not None:
             reply = self.reply_factory(text)
             if reply is not None:
-                for handler in list(self.handlers):
-                    await handler(SimpleNamespace(message=reply))
+                await self.deliver(reply)
         return SimpleNamespace(id=len(self.sent_messages))
+
+    async def deliver(self, message: Any) -> None:
+        """توصيل رسالة وهمية إلى كل المعالجات المسجّلة."""
+        for handler in list(self.handlers):
+            await handler(SimpleNamespace(message=message))
+
+    def on(self, event: Any = None) -> Any:
+        """نفس سلوك client.on: ديكور يسجّل المعالج ويعيده."""
+        self.on_calls += 1
+
+        def decorator(func: Any) -> Any:
+            self.add_event_handler(func, event)
+            return func
+
+        return decorator
 
     def add_event_handler(self, callback: Any, event: Any = None) -> None:
         self.handlers.append(callback)
@@ -82,6 +97,40 @@ class FakeClient:
 
 # صنف وهمي باسم DocumentAttributeFilename (السكربت يفحص اسم الصنف)
 FilenameAttribute = type("DocumentAttributeFilename", (), {})
+
+
+class FakeCallbackButton:
+    """زر callback (له data) — مثل زر «مشاهدة» في بوت المصدر."""
+
+    def __init__(self, text: str = "مشاهدة", data: bytes = b"watch") -> None:
+        self.text = text
+        self.data = data
+        self.url = None
+
+
+def make_button_message(message_id: int = 55, on_click: Any = None) -> Any:
+    """رسالة فيها زر callback؛ الضغط عليه يستدعي on_click (إن وُجد)."""
+    button = FakeCallbackButton()
+    message = SimpleNamespace(
+        id=message_id,
+        text="اضغط لمشاهدة الفيلم",
+        buttons=[[button]],
+        video=None,
+        document=None,
+        chat_id=SimpleNamespace(channel_id=777),
+        clicked=False,
+        clicked_index=None,
+    )
+
+    async def click(index: int = 0) -> Any:
+        message.clicked = True
+        message.clicked_index = index
+        if on_click is not None:
+            await on_click()
+        return True
+
+    message.click = click
+    return message
 
 
 def make_video_message(message_id: int = 10, text: str = "") -> Any:
@@ -231,6 +280,47 @@ async def test_start_button_flow() -> None:
             )
 
 
+async def test_auto_click_watch_button() -> None:
+    print("\n== الضغط التلقائي على زر «مشاهدة» ==")
+    async with TempDB() as db:
+        client = FakeClient()
+        scraper = await build_scraper(client, db)
+
+        # بوت المصدر يردّ برسالة فيها زر «مشاهدة» (callback) بلا فيديو،
+        # وبعد الضغط يرسل الفيديو.
+        async def on_click() -> None:
+            await client.deliver(make_video_message(778))
+
+        button_message = make_button_message(55, on_click=on_click)
+        client.reply_factory = lambda text: button_message
+
+        poster = make_poster_message(22, "CODE11")
+        status = await scraper.handle_message(poster, "Movies_A")
+        check("حالة التدفّق = delivered", status == "delivered", f"الحالة: {status}")
+        check("تم الضغط على الزر", button_message.clicked is True, "لم يُضغط الزر")
+        check(
+            "الضغط على الزر الأول (الفهرس 0)",
+            button_message.clicked_index == 0,
+            f"الفهرس: {button_message.clicked_index}",
+        )
+        check("تم رفع الفيديو بعد الضغط", len(client.sent_files) == 1, f"العدد: {len(client.sent_files)}")
+
+
+async def test_monitor_registration() -> None:
+    print("\n== تسجيل مستمع المراقبة ==")
+    async with TempDB() as db:
+        client = FakeClient()
+        scraper = await build_scraper(client, db)
+        await scraper.start_monitor()
+        check(
+            "استُخدم الديكور client.on(events.NewMessage)",
+            client.on_calls == 1,
+            f"عدد الاستدعاءات: {client.on_calls}",
+        )
+        check("تم تسجيل معالج واحد", len(client.handlers) == 1, f"العدد: {len(client.handlers)}")
+        check("حُفظ مرجع المعالج", scraper._monitor_handler is not None, "لا مرجع")
+
+
 async def test_subscribe_request() -> None:
     print("\n== طلب الاشتراك الإجباري ==")
     async with TempDB() as db:
@@ -323,6 +413,8 @@ async def test_history_checkpoint() -> None:
 async def main() -> int:
     await test_direct_video()
     await test_start_button_flow()
+    await test_auto_click_watch_button()
+    await test_monitor_registration()
     await test_subscribe_request()
     await test_queue_worker()
     await test_history_checkpoint()

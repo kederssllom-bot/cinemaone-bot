@@ -74,6 +74,10 @@ HISTORY_SCOPE = "history:"
 # نطاق عدّاد السقف اليومي (15 فيلماً في اليوم)
 DAILY_SCOPE = "history:daily"
 
+# أقصى عدد ضغطات تلقائية على أزرار بوت المصدر داخل تدفّق واحد
+# (حماية من الحلقة اللانهائية إن كان البوت يردّ برسائل أزرار متكررة).
+MAX_AUTO_CLICKS: int = 4
+
 VIDEO_EXTENSIONS: tuple[str, ...] = (
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v",
     ".mpg", ".mpeg", ".ts", ".wmv", ".flv", ".3gp",
@@ -317,6 +321,18 @@ def find_start_button(message: Any) -> tuple[str, str] | None:
     return extract_bot_start(getattr(message, "text", "") or "")
 
 
+def first_button_of(message: Any) -> Any:
+    """أول زر في الرسالة (callback أو رابط)، أو None إن لم تكن هناك أزرار."""
+    try:
+        rows = getattr(message, "buttons", None) or []
+    except Exception:  # pragma: no cover - رسالة بلا أزرار
+        return None
+    for row in rows:
+        for button in row:
+            return button
+    return None
+
+
 def has_video(message: Any) -> bool:
     """هل الرسالة تحمل ملف فيديو (فيديو عادي أو مستند فيديو)؟"""
     if getattr(message, "video", None) is not None:
@@ -416,8 +432,10 @@ class Scraper:
         self.cfg = cfg
         self.queue: asyncio.Queue = asyncio.Queue()
         self.sources: list[tuple[str, Any]] = []
+        self.source_peers: list[Any] = []
         self.target_entity: Any = None
         self.labels_by_id: dict[int, str] = {}
+        self._monitor_handler: Any = None
 
     # ------------------------------------------------------------------
     # التهيئة
@@ -436,6 +454,12 @@ class Scraper:
             label = getattr(entity, "username", None) or getattr(entity, "title", None) or raw
             label = str(label).lstrip("@")
             self.sources.append((label, entity))
+            # مراجع الإدخال (InputPeer) — تُستخدم في بانيات الأحداث
+            # حتى لا تُحلّ الكيانات مجدداً أثناء معالجة التحديثات.
+            try:
+                self.source_peers.append(await self.client.get_input_entity(entity))
+            except Exception:  # pragma: no cover - كيان غير قابل للحل
+                self.source_peers.append(entity)
             try:
                 self.labels_by_id[utils.get_peer_id(entity)] = label
             except Exception:  # pragma: no cover - معرّف غير معروف
@@ -647,14 +671,49 @@ class Scraper:
         فلا تفوتنا رسالة البوت لو ردّ فوراً.
         """
         future: asyncio.Future = asyncio.get_running_loop().create_future()
+        clicked_ids: set[int] = set()
+        clicks = 0
 
         async def handler(event: Any) -> None:
+            nonlocal clicks
             if future.done():
                 return
             message = event.message
             if has_video(message):
                 future.set_result({"kind": "video", "message": message})
                 return
+
+            button = first_button_of(message)
+            if button is not None:
+                label = (getattr(button, "text", "") or "").strip()
+                if _has_word(label, WEAK_SUBSCRIBE_WORDS):
+                    # زر اشتراك ⇒ لا يُضغط (حماية من الاشتراك التلقائي)
+                    subscription = detect_subscription_request(message)
+                    if subscription:
+                        future.set_result(
+                            {
+                                "kind": "subscribe",
+                                "message": message,
+                                "subscription": subscription,
+                            }
+                        )
+                    return
+
+                if getattr(button, "data", None):
+                    # زر «مشاهدة» (callback) ⇒ نضغطه وننتظر الفيديو
+                    message_id = int(getattr(message, "id", 0) or 0)
+                    if message_id in clicked_ids or clicks >= MAX_AUTO_CLICKS:
+                        return
+                    clicked_ids.add(message_id)
+                    if await self._click_first_button(message):
+                        clicks += 1
+                        logger.info(
+                            "ضغطتُ زر «%s» في رسالة البوت (المعرّف %s) — بانتظار الفيديو…",
+                            label or "مشاهدة",
+                            message_id,
+                        )
+                    return
+
             subscription = detect_subscription_request(message)
             if subscription:
                 future.set_result(
@@ -665,7 +724,14 @@ class Scraper:
                     }
                 )
 
-        self.client.add_event_handler(handler, events.NewMessage(from_users=bot_entity))
+        # نسمع الرسائل الجديدة وتعديلات الرسائل معاً: قد يرسل البوت
+        # الفيديو في رسالة جديدة أو يُلحقه بالرسالة نفسها بعد الضغط.
+        self.client.add_event_handler(
+            handler, events.NewMessage(from_users=bot_entity)
+        )
+        self.client.add_event_handler(
+            handler, events.MessageEdited(from_users=bot_entity)
+        )
         try:
             if send is not None:
                 try:
@@ -683,6 +749,19 @@ class Scraper:
             return {"kind": "timeout"}
         finally:
             self.client.remove_event_handler(handler)
+
+    async def _click_first_button(self, message: Any) -> bool:
+        """الضغط على أول زر في رسالة بوت المصدر (زر «مشاهدة» عادةً)."""
+        try:
+            await message.click(0)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "تعذّر الضغط على الزر في الرسالة %s: %s",
+                getattr(message, "id", "?"),
+                exc,
+            )
+            return False
 
     async def _notify_subscription(
         self,
@@ -714,11 +793,17 @@ class Scraper:
     # وضع المراقبة (المنشورات الجديدة)
     # ------------------------------------------------------------------
     async def start_monitor(self) -> None:
-        """تسجيل مستمع المنشورات الجديدة في قنوات المصدر."""
-        entities = [entity for _, entity in self.sources]
+        """
+        تسجيل مستمع المنشورات الجديدة في قنوات المصدر.
 
-        @events.NewMessage(chats=entities)
-        async def handler(event: Any) -> None:
+        يُستخدم الديكور @self.client.on(events.NewMessage(chats=...)) — وهو
+        الشكل المعتمد في تيليجرام: يسجّل المعالج على العميل فوراً، ويحمي من
+        أخطاء حلّ الكيانات (.UpdateUserStatus) أثناء معالجة التحديثات.
+        """
+        entities = self.source_peers or [entity for _, entity in self.sources]
+
+        @self.client.on(events.NewMessage(chats=entities))
+        async def monitor_handler(event: Any) -> None:
             message = event.message
             if not is_candidate(message):
                 return
@@ -726,7 +811,7 @@ class Scraper:
             await self.queue.put((message, label))
             logger.info("منشور جديد في %s (المعرّف %s) — أُضيف للطابور", label, message.id)
 
-        self.client.add_event_handler(handler)
+        self._monitor_handler = monitor_handler
         logger.info("بدأت مراقبة المنشورات الجديدة في %d قناة.", len(entities))
 
     async def queue_worker(self) -> None:
