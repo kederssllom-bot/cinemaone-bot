@@ -37,6 +37,14 @@ SUPPORTED_LANGUAGES: tuple[str, ...] = ("ar", "en")
 DEFAULT_AI_MODEL: str = "google/gemini-2.0-flash-exp:free"
 DEFAULT_AI_BASE_URL: str = "https://openrouter.ai/api/v1"
 
+# معرّف حساب اليوزربوت (User ID) الافتراضي — مفعّل افتراضياً.
+# حساب اليوزربوت هو من يُرسل ملف الفيديو إلى البوت، فيتعرّف عليه البوت
+# على أنه صاحب النشر التلقائي (المسار في auto_publisher.py).
+# القيمة مثبّتة هنا ليعمل النشر التلقائي فوراً بعد النشر على Render
+# دون الحاجة لضبط USERBOT_ID يدوياً في لوحة التحكم.
+# (يمكن تجاوزها بمتغير البيئة USERBOT_ID أو تعطيلها بالقيمة 0.)
+DEFAULT_USERBOT_ID: int = 7935190658
+
 # ألوان الأزرار المتاحة في Bot API 7.0+ (danger = أحمر، success = أخضر، primary = أزرق)
 STYLE_DANGER: str = "danger"
 STYLE_SUCCESS: str = "success"
@@ -159,7 +167,9 @@ class Settings:
     channel_rules: str = ""
     # معرّف حساب اليوزربوت (User ID) الذي تُنشر ملفاته الفيديو تلقائياً.
     # صفر = النشر التلقائي معطّل.
-    userbot_id: int = 0
+    # القيمة الافتراضية مثبّتة (DEFAULT_USERBOT_ID) ليعمل النشر تلقائياً
+    # دون ضبط USERBOT_ID يدوياً في لوحة تحكم Render.
+    userbot_id: int = DEFAULT_USERBOT_ID
 
     # ------------------------------------------------------------------
     @property
@@ -213,8 +223,10 @@ def load_settings() -> Settings:
             "كتابةً صحيحة (مثال: 123456789)."
         )
 
-    # معرّف اليوزربوت (اختياري): من يُرسل ملفات الفيديو للنشر التلقائي.
-    userbot_id = _get_int("USERBOT_ID", 0)
+    # معرّف اليوزربوت: من يُرسل ملفات الفيديو للنشر التلقائي.
+    # القيمة الافتراضية مثبّتة في الكود (DEFAULT_USERBOT_ID) — يمكن تجاوزها
+    # بمتغير البيئة USERBOT_ID، والكتابة 0 تعطّل النشر التلقائي كلياً.
+    userbot_id = _get_int("USERBOT_ID", DEFAULT_USERBOT_ID)
 
     main_channel_id = _get("MAIN_CHANNEL_ID")
     if not main_channel_id:

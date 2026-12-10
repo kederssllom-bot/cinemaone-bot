@@ -290,6 +290,33 @@ CREATE TABLE IF NOT EXISTS bot_heartbeats (
     updated_at        TEXT NOT NULL
 );
 
+-- نقاط توقف سكرابر اليوزربوت (userbot_scraper.py):
+-- لكل قناة أرشيف آخر رسالة تمت معالجتها، فيكمل السحب من حيث توقّف
+-- في التشغيل التالي بلا إعادة معالجة ولا تكرار.
+-- النطاق 'history:daily' يُستخدم كعدّاد يومي لسقف السحب (15 فيلماً/يوم).
+CREATE TABLE IF NOT EXISTS scraper_checkpoints (
+    scope           TEXT PRIMARY KEY,   -- 'history:<القناة>' أو 'history:daily'
+    channel         TEXT,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    processed_count INTEGER NOT NULL DEFAULT 0,
+    day             TEXT,               -- يوم العدّ (YYYY-MM-DD)
+    day_count       INTEGER NOT NULL DEFAULT 0,
+    note            TEXT,
+    updated_at      TEXT NOT NULL
+);
+
+-- سجل المنشورات التي عالجها السكرابر (سواء من وضع المراقبة أو من وضع
+-- الأرشيف) — يمنع إرسال نفس المنشور مرتين إلى بوت الهدف.
+CREATE TABLE IF NOT EXISTS scraper_processed (
+    scope       TEXT NOT NULL,
+    channel     TEXT NOT NULL,
+    message_id  INTEGER NOT NULL,
+    title       TEXT,
+    status      TEXT    NOT NULL DEFAULT 'done',
+    created_at  TEXT    NOT NULL,
+    PRIMARY KEY (scope, channel, message_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_episodes_movie   ON episodes(movie_id, season, episode);
 CREATE INDEX IF NOT EXISTS idx_view_log_movie   ON view_log(movie_id);
 CREATE INDEX IF NOT EXISTS idx_view_log_user   ON view_log(user_id, movie_id);
@@ -301,6 +328,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_archive_drafts_status ON archive_drafts(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_auto_review_status ON auto_review_queue(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_archive ON episodes(archive_chat_id, archive_message_id);
+CREATE INDEX IF NOT EXISTS idx_scraper_processed_status ON scraper_processed(scope, status, created_at);
 """
 
 
@@ -2150,3 +2178,192 @@ class Database:
             "reports": await self.count_reports(only_open=False),
             "points": int(points_row["total"]) if points_row else 0,
         }
+
+    # ==================================================================
+    # سكرابر اليوزربوت (نقاط التوقف وسجل المعالجة)
+    # ==================================================================
+    # يستخدمها userbot_scraper.py فقط:
+    #   * scraper_checkpoints : نقطة التوقف لكل قناة (آخر رسالة معالجة)
+    #                          + عدّاد السقف اليومي.
+    #   * scraper_processed   : سجل المنشورات المعالجة (منع التكرار).
+    # ==================================================================
+    async def get_scraper_checkpoint(self, scope: str) -> dict[str, Any] | None:
+        """صف نقطة التوقف لمجال معيّن (مثلاً 'history:@my_channel')."""
+        return await self._fetch_one(
+            "SELECT * FROM scraper_checkpoints WHERE scope = ?", (scope,)
+        )
+
+    async def set_scraper_checkpoint(
+        self,
+        scope: str,
+        *,
+        channel: str | None = None,
+        last_message_id: int | None = None,
+        processed_count: int | None = None,
+        note: str | None = None,
+    ) -> None:
+        """
+        حفظ/تحديث نقطة التوقف.
+
+        القيم المُمرّرة بـ None لا تُغيّر الموجود (تُترك كما هي)،
+        فالعناصر المرجعية None تعني «بلا تغيير».
+        """
+        await self._execute(
+            """
+            INSERT INTO scraper_checkpoints
+                (scope, channel, last_message_id, processed_count, note, updated_at)
+            VALUES (?, ?, COALESCE(?, 0), COALESCE(?, 0), ?, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                channel = COALESCE(excluded.channel, scraper_checkpoints.channel),
+                last_message_id = CASE WHEN ? IS NULL
+                                       THEN scraper_checkpoints.last_message_id
+                                       ELSE excluded.last_message_id END,
+                processed_count = CASE WHEN ? IS NULL
+                                       THEN scraper_checkpoints.processed_count
+                                       ELSE excluded.processed_count END,
+                note = COALESCE(excluded.note, scraper_checkpoints.note),
+                updated_at = excluded.updated_at
+            """,
+            (
+                scope,
+                channel,
+                last_message_id,
+                processed_count,
+                note,
+                to_iso(utcnow()),
+                last_message_id,
+                processed_count,
+            ),
+        )
+
+    async def get_scraper_daily_count(self, scope: str, day: str) -> int:
+        """عدد ما سُجّل اليوم في هذا النطاق (صفر إن كان يوماً مختلفاً)."""
+        row = await self._fetch_one(
+            "SELECT day, day_count FROM scraper_checkpoints WHERE scope = ?", (scope,)
+        )
+        if not row or (row.get("day") or "") != day:
+            return 0
+        return int(row.get("day_count") or 0)
+
+    async def bump_scraper_daily(self, scope: str, day: str) -> int:
+        """زيادة عدّاد اليوم (يعيد العدد الجديد). تغيّر اليوم ⇒ يبدأ من 1."""
+        await self._execute(
+            """
+            INSERT INTO scraper_checkpoints (scope, day, day_count, updated_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                day_count = CASE WHEN scraper_checkpoints.day = excluded.day
+                                 THEN scraper_checkpoints.day_count + 1
+                                 ELSE 1 END,
+                day = excluded.day,
+                updated_at = excluded.updated_at
+            """,
+            (scope, day, to_iso(utcnow())),
+        )
+        row = await self._fetch_one(
+            "SELECT day_count FROM scraper_checkpoints WHERE scope = ?", (scope,)
+        )
+        return int(row["day_count"]) if row else 1
+
+    async def reserve_scraper_slot(self, scope: str, day: str, limit: int) -> bool:
+        """
+        حجز «مقعد» ضمن السقف اليومي.
+
+        يعيد True إن كان العدّ أقل من الحد (وعندها يزيد العدّاد)،
+        وFalse إن بلغ الحد — فلا يُرسل شيء اليوم.
+        """
+        current = await self.get_scraper_daily_count(scope, day)
+        if current >= limit:
+            return False
+        await self.bump_scraper_daily(scope, day)
+        return True
+
+    async def mark_scraper_processed(
+        self,
+        scope: str,
+        channel: str,
+        message_id: int,
+        *,
+        title: str | None = None,
+        status: str = "done",
+    ) -> bool:
+        """
+        تسجيل رسالة تمت معالجتها.
+
+        يعيد True إن كانت جديدة، وFalse إن كانت مسجّلة مسبقاً
+        (وهو ما يمنع إرسال نفس المنشور مرتين).
+        """
+        async with self._lock:
+            cursor = await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO scraper_processed
+                    (scope, channel, message_id, title, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scope,
+                    channel,
+                    int(message_id),
+                    (title or "")[:200] or None,
+                    status,
+                    to_iso(utcnow()),
+                ),
+            )
+            await self.conn.commit()
+            return int(cursor.rowcount or 0) > 0
+
+    async def is_scraper_processed(
+        self, scope: str, channel: str, message_id: int
+    ) -> bool:
+        """هل سبق تسجيل هذه الرسالة كمعالجة؟"""
+        row = await self._fetch_one(
+            "SELECT 1 AS x FROM scraper_processed "
+            "WHERE scope = ? AND channel = ? AND message_id = ?",
+            (scope, channel, int(message_id)),
+        )
+        return row is not None
+
+    async def get_scraper_processed_status(
+        self, scope: str, channel: str, message_id: int
+    ) -> str | None:
+        """حالة المعالجة المحفوظة لرسالة (None إن لم تُعالَج)."""
+        row = await self._fetch_one(
+            "SELECT status FROM scraper_processed "
+            "WHERE scope = ? AND channel = ? AND message_id = ?",
+            (scope, channel, int(message_id)),
+        )
+        return row.get("status") if row else None
+
+    async def count_scraper_processed(
+        self, scope: str | None = None, status: str | None = None
+    ) -> int:
+        """عدد المنشورات المعالجة (اختيارياً مفلترة بالنطاق أو الحالة)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = await self._fetch_one(
+            f"SELECT COUNT(*) AS total FROM scraper_processed{where}", tuple(params)
+        )
+        return int(row["total"]) if row else 0
+
+    async def list_scraper_processed(
+        self, scope: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """آخر المنشورات المعالجة (الأحدث أولاً) — للتشخيص والمراجعة."""
+        if scope:
+            return await self._fetch_all(
+                "SELECT * FROM scraper_processed WHERE scope = ? "
+                "ORDER BY created_at DESC, message_id DESC LIMIT ?",
+                (scope, int(limit)),
+            )
+        return await self._fetch_all(
+            "SELECT * FROM scraper_processed "
+            "ORDER BY created_at DESC, message_id DESC LIMIT ?",
+            (int(limit),),
+        )

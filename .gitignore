@@ -3,6 +3,13 @@
 .env.*
 !.env.example
 
+# --- جلسات تيليجرام (Sugar) — لا تُرفع أبداً ---
+*.session
+*.session-journal
+*.session-*
+*.session.sqlite
+*.session.sqlite3
+
 # --- قاعدة البيانات والنسخ الاحتياطية ---
 data/
 *.db
